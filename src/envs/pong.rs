@@ -354,3 +354,128 @@ pub enum PongEvent {
     OppScore,
     None,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StayOpponent;
+
+    impl OpponentPolicy for StayOpponent {
+        fn take_action(&mut self, _ball_centre: f32, _paddle_centre: f32) -> PongAction {
+            PongAction::Stay
+        }
+    }
+
+    impl Pong {
+        fn fixed_vals() -> Self {
+            Pong {
+                ball_x: 0.5,
+                ball_y: 0.5,
+                ball_vx: BALLSPEED,
+                ball_vy: 0.0,
+                agent_paddle: Paddle::new(true),
+                opp_paddle: Paddle::new(false),
+                opp_actor: Box::new(StayOpponent),
+                steps: 0,
+                terminated: false,
+                truncated: false,
+                obs_labels: vec![
+                    "ball_x".to_string(),
+                    "ball_y".to_string(),
+                    "ball_vx".to_string(),
+                    "ball_vy".to_string(),
+                    "paddle_y".to_string(),
+                    "opp_paddle_y".to_string(),
+                ],
+            }
+        }
+    }
+
+    #[test]
+    fn test_reset() {
+        let mut env = Pong::fixed_vals();
+        env.ball_x = 0.2;
+        env.ball_y = 0.8;
+        env.ball_vx = 0.0;
+        env.ball_vy = BALLSPEED;
+        env.agent_paddle.paddle_y = 0.1;
+        env.opp_paddle.paddle_y = 0.9;
+        env.steps = 10;
+        env.terminated = true;
+        env.truncated = true;
+        env.reset();
+        assert_eq!(env.steps, 0);
+        assert!(!env.terminated);
+        assert!(!env.truncated);
+        assert_eq!(env.ball_x, 0.5);
+        assert_eq!(env.ball_y, 0.5);
+        assert!(env.ball_vx == BALLSPEED || env.ball_vx == -BALLSPEED);
+        assert!(env.ball_vy >= -BALLSPEED * 0.5 && env.ball_vy < BALLSPEED * 0.5);
+        assert_eq!(env.agent_paddle.paddle_y, 0.5);
+        assert_eq!(env.opp_paddle.paddle_y, 0.5);
+    }
+
+    #[test]
+    fn test_agent_score() {
+        let mut env = Pong::fixed_vals();
+        env.ball_x = 1.0 - BALLSIZE;
+        env.ball_y = 0.5;
+        env.ball_vx = BALLSPEED;
+        env.ball_vy = 0.0;
+        let step_res = env.step(0);
+
+        assert!(step_res.terminated);
+        assert!(!step_res.truncated);
+        assert_eq!(step_res.reward, SCOREREWARD);
+    }
+
+    #[test]
+    fn test_agent_concede() {
+        let mut env = Pong::fixed_vals();
+        env.ball_x = 0.0;
+        env.ball_y = 0.5;
+        env.ball_vx = -BALLSPEED;
+        env.ball_vy = 0.0;
+        let step_res = env.step(0);
+
+        assert!(step_res.terminated);
+        assert!(!step_res.truncated);
+        assert_eq!(step_res.reward, CONCEDEREWARD);
+    }
+
+    #[test]
+    fn test_agent_hit() {
+        let mut env = Pong::fixed_vals();
+        env.ball_x = PADDLEMARGIN + PADDLEWIDTH + BALLSPEED * 0.5;
+        env.ball_y = 0.5;
+        env.ball_vx = -BALLSPEED;
+        env.ball_vy = 0.0;
+        let expected_vy = ((env.ball_y + BALLSIZE / 2.0)
+            - (env.agent_paddle.paddle_y + PADDLEHEIGHT / 2.0))
+            * 0.1;
+        let step_res = env.step(0);
+
+        assert!(!step_res.terminated);
+        assert!(!step_res.truncated);
+        assert_eq!(step_res.reward, HITREWARD);
+        assert_eq!(step_res.observation[0], PADDLEMARGIN + PADDLEWIDTH);
+        assert_eq!(step_res.observation[2], BALLSPEED);
+        assert!((step_res.observation[3] - expected_vy).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_step_count_threshold() {
+        let mut env = Pong::fixed_vals();
+        env.steps = MAXSTEPS - 2;
+
+        let before_limit = env.step(0);
+        assert!(!before_limit.truncated);
+        assert!(!before_limit.terminated);
+
+        let step_res = env.step(0);
+        assert!(step_res.truncated);
+        assert!(!step_res.terminated);
+        assert_eq!(step_res.reward, 0.0);
+    }
+}
