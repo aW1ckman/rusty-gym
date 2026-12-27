@@ -2,7 +2,7 @@ use crate::core::{
     environment::{Environment, StepResult},
     spaces::Space,
 };
-use rand::RngExt;
+use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
 const GRAVITY: f32 = 9.8;
 const CART_MASS: f32 = 1.0;
@@ -21,12 +21,13 @@ pub struct CartPole {
     terminated: bool,
     truncated: bool,
     obs_labels: Vec<String>,
+    rng: Xoshiro256PlusPlus,
 }
 
 impl CartPole {
     pub fn new() -> Self {
         let mut cart_pole = Self::default();
-        cart_pole.reset();
+        cart_pole.reset(None);
         cart_pole
     }
 
@@ -51,17 +52,20 @@ impl Default for CartPole {
                 "pole_angle".to_string(),
                 "pole_vel".to_string(),
             ],
+            rng: rand::make_rng(),
         }
     }
 }
 
 impl Environment for CartPole {
-    fn reset(&mut self) -> Vec<f32> {
-        let mut rand = rand::rng();
-        self.cart_pos = rand.random_range(-0.05..0.05);
-        self.cart_vel = rand.random_range(-0.05..0.05);
-        self.pole_angle = rand.random_range(-0.05..0.05);
-        self.pole_vel = rand.random_range(-0.05..0.05);
+    fn reset(&mut self, seed: Option<u64>) -> Vec<f32> {
+        if let Some(seed) = seed {
+            self.rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        }
+        self.cart_pos = self.rng.random_range(-0.05..0.05);
+        self.cart_vel = self.rng.random_range(-0.05..0.05);
+        self.pole_angle = self.rng.random_range(-0.05..0.05);
+        self.pole_vel = self.rng.random_range(-0.05..0.05);
         self.steps = 0;
         self.terminated = false;
         self.truncated = false;
@@ -187,6 +191,7 @@ mod test {
                     "pole_angle".to_string(),
                     "pole_vel".to_string(),
                 ],
+                rng: Xoshiro256PlusPlus::seed_from_u64(0),
             }
         }
     }
@@ -194,7 +199,7 @@ mod test {
     #[test]
     fn test_reset() {
         let mut env = CartPole::default();
-        env.reset();
+        env.reset(None);
         assert_eq!(env.steps, 0);
         assert!(!env.terminated);
         assert!(!env.truncated);
@@ -271,5 +276,65 @@ mod test {
 
         assert!(step_res.truncated);
         assert_eq!(step_res.reward, 1.0);
+    }
+
+    #[test]
+    fn test_same_seed_repeats_episode() {
+        let actions = [0, 1];
+        for seed in 0..20 {
+            let mut used = CartPole::default();
+            used.reset(Some(seed + 100));
+            for action in [0, 1, 0, 1, 0] {
+                used.step(action);
+            }
+
+            let mut fresh = CartPole::default();
+
+            let obs_used = used.reset(Some(seed));
+            let obs_fresh = fresh.reset(Some(seed));
+            assert_eq!(obs_used, obs_fresh);
+
+            let mut step = 0;
+            while !used.is_terminal() {
+                let action = actions[step % actions.len()];
+                let res_used = used.step(action);
+                let res_fresh = fresh.step(action);
+                assert_eq!(res_used.observation, res_fresh.observation);
+                assert_eq!(res_used.reward, res_fresh.reward);
+                assert_eq!(res_used.terminated, res_fresh.terminated);
+                assert_eq!(res_used.truncated, res_fresh.truncated);
+                step += 1;
+            }
+            assert!(fresh.is_terminal());
+        }
+    }
+
+    #[test]
+    fn test_different_seeds_differ() {
+        let mut env = CartPole::default();
+        let obs_one = env.reset(Some(1));
+        let obs_two = env.reset(Some(2));
+        assert_ne!(obs_one, obs_two);
+    }
+
+    #[test]
+    fn test_reset_without_seed_continues() {
+        let mut env_a = CartPole::default();
+        let first_a = env_a.reset(Some(1));
+        let second_a = env_a.reset(None);
+        assert_ne!(first_a, second_a);
+
+        let mut env_b = CartPole::default();
+        let first_b = env_b.reset(Some(1));
+        let second_b = env_b.reset(None);
+        assert_eq!(first_a, first_b);
+        assert_eq!(second_a, second_b);
+    }
+
+    #[test]
+    fn test_new_environments_vary() {
+        let env_a = CartPole::default();
+        let env_b = CartPole::default();
+        assert_ne!(env_a.rng, env_b.rng);
     }
 }

@@ -60,7 +60,7 @@ impl GridWorld {
 }
 
 impl Environment for GridWorld {
-    fn reset(&mut self) -> Vec<f32> {
+    fn reset(&mut self, _seed: Option<u64>) -> Vec<f32> {
         self.agent_pos = self.start_pos;
         self.steps = 0;
         self.terminated = false;
@@ -159,10 +159,22 @@ mod tests {
     #[test]
     fn test_reset() {
         let mut env = GridWorld::default();
-        env.reset();
+        env.reset(None);
         assert_eq!(env.steps, 0);
         assert!(!env.terminated);
         assert!(!env.truncated);
+    }
+
+    #[test]
+    fn test_seed_is_ignored() {
+        let mut env = GridWorld::default();
+        let start = env.get_observation();
+
+        for seed in [Some(1), Some(2), None] {
+            env.step(3);
+            assert_ne!(env.get_observation(), start);
+            assert_eq!(env.reset(seed), start);
+        }
     }
 
     #[test]

@@ -8,7 +8,10 @@ pub struct StepResult {
 }
 
 pub trait Environment: Send {
-    fn reset(&mut self) -> Vec<f32>;
+    /// Starts a new episode and returns the first observation.
+    /// `Some(seed)` restarts the random generator so that the episode can be repeated.
+    /// `None` carries on with the current generator. Environments without randomness ignore the seed.
+    fn reset(&mut self, seed: Option<u64>) -> Vec<f32>;
     fn step(&mut self, action: usize) -> StepResult;
     fn is_terminal(&self) -> bool;
     fn observation_bounds(&self) -> Space;

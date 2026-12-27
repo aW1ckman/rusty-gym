@@ -1,4 +1,4 @@
-use rand::{RngExt, seq::IndexedRandom};
+use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus, seq::IndexedRandom};
 
 use crate::core::{
     environment::{Environment, StepResult},
@@ -35,12 +35,13 @@ pub struct Pong {
     terminated: bool,
     truncated: bool,
     obs_labels: Vec<String>,
+    rng: Xoshiro256PlusPlus,
 }
 
 impl Pong {
     pub fn new() -> Self {
         let mut pong_game = Self::default();
-        pong_game.reset();
+        pong_game.reset(None);
         pong_game
     }
 
@@ -58,9 +59,6 @@ impl Pong {
 
 impl Default for Pong {
     fn default() -> Self {
-        let opp = TrackingOpponent {
-            rand: rand::make_rng(),
-        };
         Pong {
             ball_x: 0.5,
             ball_y: 0.5,
@@ -68,7 +66,7 @@ impl Default for Pong {
             ball_vy: 0.0,
             agent_paddle: Paddle::new(true),
             opp_paddle: Paddle::new(false),
-            opp_actor: Box::new(opp),
+            opp_actor: Box::new(TrackingOpponent),
             steps: 0,
             terminated: false,
             truncated: false,
@@ -80,6 +78,7 @@ impl Default for Pong {
                 "paddle_y".to_string(),
                 "opp_paddle_y".to_string(),
             ],
+            rng: rand::make_rng(),
         }
     }
 }
@@ -134,16 +133,26 @@ impl Default for Paddle {
 }
 
 pub trait OpponentPolicy {
-    fn take_action(&mut self, ball_centre: f32, paddle_centre: f32) -> PongAction;
+    /// Chooses an action for the opponent.
+    /// Draw every random number from `rng`, so that a seeded episode can be repeated.
+    fn take_action(
+        &mut self,
+        ball_centre: f32,
+        paddle_centre: f32,
+        rng: &mut dyn rand::Rng,
+    ) -> PongAction;
 }
 
-pub struct TrackingOpponent {
-    rand: rand::rngs::SmallRng,
-}
+pub struct TrackingOpponent;
 
 impl OpponentPolicy for TrackingOpponent {
-    fn take_action(&mut self, ball_centre: f32, paddle_centre: f32) -> PongAction {
-        if self.rand.random_range(0.0..=1.0) > OPPONENTREACTION {
+    fn take_action(
+        &mut self,
+        ball_centre: f32,
+        paddle_centre: f32,
+        rng: &mut dyn rand::Rng,
+    ) -> PongAction {
+        if rng.random_range(0.0..=1.0) > OPPONENTREACTION {
             return PongAction::Stay;
         }
         let diff = ball_centre - paddle_centre;
@@ -243,13 +252,15 @@ impl Pong {
 }
 
 impl Environment for Pong {
-    fn reset(&mut self) -> Vec<f32> {
-        let mut rand = rand::rng();
+    fn reset(&mut self, seed: Option<u64>) -> Vec<f32> {
+        if let Some(seed) = seed {
+            self.rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        }
         self.ball_x = 0.5;
         self.ball_y = 0.5;
         // Random directions
-        self.ball_vx = BALLSPEED * ([-1.0, 1.0].choose(&mut rand).unwrap());
-        self.ball_vy = rand.random_range((-BALLSPEED * 0.5)..(BALLSPEED * 0.5));
+        self.ball_vx = BALLSPEED * ([-1.0, 1.0].choose(&mut self.rng).unwrap());
+        self.ball_vy = self.rng.random_range((-BALLSPEED * 0.5)..(BALLSPEED * 0.5));
 
         self.agent_paddle.reset();
         self.opp_paddle.reset();
@@ -277,9 +288,11 @@ impl Environment for Pong {
         self.steps += 1;
         // Move padels first
         self.agent_paddle.move_paddle(pong_action);
-        let opp_action = self
-            .opp_actor
-            .take_action(self.ball_centre(), self.opp_paddle.get_paddle_centre());
+        let opp_action = self.opp_actor.take_action(
+            self.ball_centre(),
+            self.opp_paddle.get_paddle_centre(),
+            &mut self.rng,
+        );
         self.opp_paddle.move_paddle(opp_action);
 
         self.update_ball();
@@ -362,7 +375,12 @@ mod tests {
     struct StayOpponent;
 
     impl OpponentPolicy for StayOpponent {
-        fn take_action(&mut self, _ball_centre: f32, _paddle_centre: f32) -> PongAction {
+        fn take_action(
+            &mut self,
+            _ball_centre: f32,
+            _paddle_centre: f32,
+            _rng: &mut dyn rand::Rng,
+        ) -> PongAction {
             PongAction::Stay
         }
     }
@@ -388,6 +406,7 @@ mod tests {
                     "paddle_y".to_string(),
                     "opp_paddle_y".to_string(),
                 ],
+                rng: Xoshiro256PlusPlus::seed_from_u64(0),
             }
         }
     }
@@ -404,7 +423,7 @@ mod tests {
         env.steps = 10;
         env.terminated = true;
         env.truncated = true;
-        env.reset();
+        env.reset(None);
         assert_eq!(env.steps, 0);
         assert!(!env.terminated);
         assert!(!env.truncated);
@@ -477,5 +496,72 @@ mod tests {
         assert!(step_res.truncated);
         assert!(!step_res.terminated);
         assert_eq!(step_res.reward, 0.0);
+    }
+
+    #[test]
+    fn test_same_seed_repeats_episode() {
+        let actions = [0, 1, 2];
+        let mut opp_moved = false;
+
+        for seed in 0..20 {
+            let mut used = Pong::default();
+            used.reset(Some(seed + 100));
+            for action in [0, 1, 2, 1, 0] {
+                used.step(action);
+            }
+
+            let mut fresh = Pong::default();
+
+            let obs_used = used.reset(Some(seed));
+            let obs_fresh = fresh.reset(Some(seed));
+            assert_eq!(obs_used, obs_fresh);
+
+            let mut step = 0;
+            while !used.is_terminal() {
+                let action = actions[step % actions.len()];
+                let res_used = used.step(action);
+                let res_fresh = fresh.step(action);
+                assert_eq!(res_used.observation, res_fresh.observation);
+                assert_eq!(res_used.reward, res_fresh.reward);
+                assert_eq!(res_used.terminated, res_fresh.terminated);
+                assert_eq!(res_used.truncated, res_fresh.truncated);
+                if res_used.observation[5] != 0.5 {
+                    opp_moved = true;
+                }
+                step += 1;
+            }
+            assert!(fresh.is_terminal());
+        }
+
+        assert!(opp_moved);
+    }
+
+    #[test]
+    fn test_different_seeds_differ() {
+        let mut env = Pong::default();
+        let obs_one = env.reset(Some(1));
+        let obs_two = env.reset(Some(2));
+        assert_ne!(obs_one, obs_two);
+    }
+
+    #[test]
+    fn test_reset_without_seed_continues() {
+        let mut env_a = Pong::default();
+        let first_a = env_a.reset(Some(1));
+        let second_a = env_a.reset(None);
+        assert_ne!(first_a, second_a);
+
+        let mut env_b = Pong::default();
+        let first_b = env_b.reset(Some(1));
+        let second_b = env_b.reset(None);
+        assert_eq!(first_a, first_b);
+        assert_eq!(second_a, second_b);
+    }
+
+    #[test]
+    fn test_new_environments_vary() {
+        let env_a = Pong::default();
+        let env_b = Pong::default();
+        assert_ne!(env_a.rng, env_b.rng);
     }
 }
