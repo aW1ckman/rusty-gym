@@ -6,3 +6,10 @@ edition = "2024"
 [dependencies]
 rand = "0.10.5"
 socket2 = "0.6.7"
+
+[workspace]
+members = ["python"]
+
+[[example]]
+name = "python_reference"
+path = "python/tests/reference.rs"

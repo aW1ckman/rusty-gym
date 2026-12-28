@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rusty-gym"
+version = "0.1.0"
+description = "Steps large batches of reinforcement learning environments"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2"]
+
+[project.optional-dependencies]
+gymnasium = ["gymnasium>=1.1"]
+
+[dependency-groups]
+dev = ["gymnasium>=1.1", "pytest>=8"]
+
+[tool.maturin]
+manifest-path = "python/Cargo.toml"
+python-source = "python/py"
+module-name = "rusty_gym._native"
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+filterwarnings = ["error"]
+
+[tool.uv]
+# Rebuilds the compiled module when any of its sources change.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.lock" },
+    { file = "**/Cargo.toml" },
+    { file = "src/**/*.rs" },
+    { file = "python/src/**/*.rs" },
+]

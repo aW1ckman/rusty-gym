@@ -1,0 +1,17 @@
+[package]
+name = "rusty-gym-python"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+# Without Python to load it, the crate has nothing that cargo can test. See python/tests.
+test = false
+doctest = false
+
+[dependencies]
+numpy = "0.30"
+pyo3 = "0.30"
+rusty-gym = { path = ".." }

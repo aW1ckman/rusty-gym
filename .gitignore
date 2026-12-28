@@ -27,3 +27,9 @@ target
 
 AGENTS.md
 CLAUDE.md
+
+# Python
+.venv
+__pycache__
+.pytest_cache
+*.so
