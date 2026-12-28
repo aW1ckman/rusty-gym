@@ -136,9 +136,9 @@ These are the results with the default settings, as the mean and standard deviat
 |---|---|---|---|
 | CartPole | Steps balanced, at most 500 | 500 ± 0 | 22.3 ± 0.2 |
 | GridWorld, 5 by 5 | Episodes that reach the goal | 100% ± 0 | 61% ± 2 |
-| Pong | Games won | 35% ± 6 | 24% ± 2 |
+| Pong | Games won | 38% ± 13 | 25% ± 1 |
 
-Trained GridWorld agents take the shortest path, which is 8 steps. Trained Pong agents lose about 2% of games, against 76% for random play. Most of the rest run out of time, because the opponent returns most balls.
+Trained GridWorld agents take the shortest path, which is 8 steps. Trained Pong agents lose about 5% of games, against 75% for random play. Most of the rest run out of time, because the opponent returns most balls.
 
 Learning takes most of the time, so a GPU helps with large batches. On one laptop with an RTX 4090, 4,096 CartPoles trained at 870,000 steps a second on the GPU and 330,000 on the processor. With 16 environments the GPU was 18 times slower.
 
