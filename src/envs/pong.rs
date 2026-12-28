@@ -1,7 +1,7 @@
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus, seq::IndexedRandom};
 
 use crate::core::{
-    environment::{Environment, StepResult},
+    environment::{Environment, StepError, StepResult},
     spaces::Space,
 };
 
@@ -21,7 +21,9 @@ const SCOREREWARD: f32 = 1.0;
 const CONCEDEREWARD: f32 = -1.0;
 
 const OPPONENTREACTION: f32 = 0.4;
-const OPPONENTERROR: f32 = 0.08;
+// Must stay below (PADDLEHEIGHT + BALLSIZE) / 2, where the paddle still touches the ball,
+// or the opponent stands still while the ball passes.
+const OPPONENTERROR: f32 = 0.04;
 
 pub struct Pong {
     ball_x: f32,
@@ -231,9 +233,11 @@ impl Pong {
 
     fn scoring(&mut self) -> PongEvent {
         if self.ball_x < 0.0 {
+            self.ball_x = 0.0;
             self.terminated = true;
             return PongEvent::OppScore;
         } else if self.ball_x > 1.0 - BALLSIZE {
+            self.ball_x = 1.0 - BALLSIZE;
             self.terminated = true;
             return PongEvent::AgentScore;
         }
@@ -272,19 +276,12 @@ impl Environment for Pong {
         self.get_observation()
     }
 
-    fn step(&mut self, action: usize) -> StepResult {
-        let pong_action_option = PongAction::try_from(action);
-        let pong_action = match pong_action_option {
-            Ok(action) => action,
-            Err(_) => {
-                return StepResult {
-                    observation: self.get_observation(),
-                    reward: 0.0,
-                    terminated: self.terminated,
-                    truncated: self.truncated,
-                };
-            }
-        };
+    fn step(&mut self, action: usize) -> Result<StepResult, StepError> {
+        if self.is_terminal() {
+            return Err(StepError::EpisodeEnded);
+        }
+        let pong_action =
+            PongAction::try_from(action).map_err(|_| StepError::InvalidAction(action))?;
         self.steps += 1;
         // Move padels first
         self.agent_paddle.move_paddle(pong_action);
@@ -311,12 +308,12 @@ impl Environment for Pong {
             self.truncated = true
         }
 
-        StepResult {
+        Ok(StepResult {
             observation: self.get_observation(),
             reward,
             terminated: self.terminated,
             truncated: self.truncated,
-        }
+        })
     }
 
     fn is_terminal(&self) -> bool {
@@ -442,11 +439,12 @@ mod tests {
         env.ball_y = 0.5;
         env.ball_vx = BALLSPEED;
         env.ball_vy = 0.0;
-        let step_res = env.step(0);
+        let step_res = env.step(0).unwrap();
 
         assert!(step_res.terminated);
         assert!(!step_res.truncated);
         assert_eq!(step_res.reward, SCOREREWARD);
+        assert_eq!(step_res.observation[0], 1.0 - BALLSIZE);
     }
 
     #[test]
@@ -456,11 +454,12 @@ mod tests {
         env.ball_y = 0.5;
         env.ball_vx = -BALLSPEED;
         env.ball_vy = 0.0;
-        let step_res = env.step(0);
+        let step_res = env.step(0).unwrap();
 
         assert!(step_res.terminated);
         assert!(!step_res.truncated);
         assert_eq!(step_res.reward, CONCEDEREWARD);
+        assert_eq!(step_res.observation[0], 0.0);
     }
 
     #[test]
@@ -473,7 +472,7 @@ mod tests {
         let expected_vy = ((env.ball_y + BALLSIZE / 2.0)
             - (env.agent_paddle.paddle_y + PADDLEHEIGHT / 2.0))
             * 0.1;
-        let step_res = env.step(0);
+        let step_res = env.step(0).unwrap();
 
         assert!(!step_res.terminated);
         assert!(!step_res.truncated);
@@ -488,14 +487,50 @@ mod tests {
         let mut env = Pong::fixed_vals();
         env.steps = MAXSTEPS - 2;
 
-        let before_limit = env.step(0);
+        let before_limit = env.step(0).unwrap();
         assert!(!before_limit.truncated);
         assert!(!before_limit.terminated);
 
-        let step_res = env.step(0);
+        let step_res = env.step(0).unwrap();
         assert!(step_res.truncated);
         assert!(!step_res.terminated);
         assert_eq!(step_res.reward, 0.0);
+        assert_eq!(env.step(0), Err(StepError::EpisodeEnded));
+    }
+
+    #[test]
+    fn test_opponent_follows_ball_out_of_reach() {
+        let mut opponent = TrackingOpponent;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0);
+        let paddle_centre = 0.5;
+        let just_out_of_reach = (PADDLEHEIGHT + BALLSIZE) / 2.0 + 0.001;
+
+        let mut chose_down = false;
+        for _ in 0..100 {
+            let action =
+                opponent.take_action(paddle_centre + just_out_of_reach, paddle_centre, &mut rng);
+            assert!(!matches!(action, PongAction::Up));
+            if matches!(action, PongAction::Down) {
+                chose_down = true;
+            }
+        }
+        assert!(chose_down);
+
+        let mut chose_up = false;
+        for _ in 0..100 {
+            let action =
+                opponent.take_action(paddle_centre - just_out_of_reach, paddle_centre, &mut rng);
+            assert!(!matches!(action, PongAction::Down));
+            if matches!(action, PongAction::Up) {
+                chose_up = true;
+            }
+        }
+        assert!(chose_up);
+
+        for _ in 0..100 {
+            let action = opponent.take_action(paddle_centre, paddle_centre, &mut rng);
+            assert!(matches!(action, PongAction::Stay));
+        }
     }
 
     #[test]
@@ -507,7 +542,7 @@ mod tests {
             let mut used = Pong::default();
             used.reset(Some(seed + 100));
             for action in [0, 1, 2, 1, 0] {
-                used.step(action);
+                used.step(action).unwrap();
             }
 
             let mut fresh = Pong::default();
@@ -519,8 +554,8 @@ mod tests {
             let mut step = 0;
             while !used.is_terminal() {
                 let action = actions[step % actions.len()];
-                let res_used = used.step(action);
-                let res_fresh = fresh.step(action);
+                let res_used = used.step(action).unwrap();
+                let res_fresh = fresh.step(action).unwrap();
                 assert_eq!(res_used.observation, res_fresh.observation);
                 assert_eq!(res_used.reward, res_fresh.reward);
                 assert_eq!(res_used.terminated, res_fresh.terminated);

@@ -1,5 +1,5 @@
 use crate::core::{
-    environment::{Environment, StepResult},
+    environment::{Environment, StepError, StepResult},
     spaces::Space,
 };
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
@@ -72,20 +72,13 @@ impl Environment for CartPole {
         self.get_observation()
     }
 
-    fn step(&mut self, action: usize) -> StepResult {
+    fn step(&mut self, action: usize) -> Result<StepResult, StepError> {
+        if self.is_terminal() {
+            return Err(StepError::EpisodeEnded);
+        }
         let reward: f32;
-        let cartpole_action_option = CartPoleAction::try_from(action);
-        let cartpole_action = match cartpole_action_option {
-            Ok(action) => action,
-            Err(_) => {
-                return StepResult {
-                    observation: self.get_observation(),
-                    reward: 0.0,
-                    terminated: self.terminated,
-                    truncated: self.truncated,
-                };
-            }
-        };
+        let cartpole_action =
+            CartPoleAction::try_from(action).map_err(|_| StepError::InvalidAction(action))?;
         self.steps += 1;
 
         let force = match cartpole_action {
@@ -124,12 +117,12 @@ impl Environment for CartPole {
             reward = 1.0;
         }
 
-        StepResult {
+        Ok(StepResult {
             observation: self.get_observation(),
             reward,
             terminated: self.terminated,
             truncated: self.truncated,
-        }
+        })
     }
 
     fn is_terminal(&self) -> bool {
@@ -217,7 +210,7 @@ mod test {
     fn test_step_result() {
         let mut env = CartPole::fixed_vals();
         // Left
-        let step_res = env.step(0);
+        let step_res = env.step(0).unwrap();
         assert!(step_res.observation[0] == 1.01);
         assert!(step_res.observation[2] == 0.01);
         assert!((step_res.observation[1] - 0.3049).abs() < 1e-4);
@@ -231,7 +224,7 @@ mod test {
     fn test_invalid_action() {
         let mut env = CartPole::fixed_vals();
 
-        let step_res = env.step(10);
+        assert_eq!(env.step(10), Err(StepError::InvalidAction(10)));
 
         /*
         cart_pos: 1.0,
@@ -239,20 +232,18 @@ mod test {
         pole_angle: 0.0,
         pole_vel: 0.5,
         */
-        assert!(step_res.observation[0] == 1.0);
-        assert!(step_res.observation[1] == 0.5);
-        assert!(step_res.observation[2] == 0.0);
-        assert!(step_res.observation[3] == 0.5);
-        assert!(!step_res.truncated);
-        assert!(!step_res.terminated);
-        assert_eq!(step_res.reward, 0.0);
+        assert_eq!(env.cart_pos, 1.0);
+        assert_eq!(env.cart_vel, 0.5);
+        assert_eq!(env.pole_angle, 0.0);
+        assert_eq!(env.pole_vel, 0.5);
+        assert_eq!(env.steps, 0);
     }
 
     #[test]
     fn test_angle_threshold() {
         let mut env = CartPole::fixed_vals();
         env.pole_angle = 11.9_f32.to_radians();
-        let step_res = env.step(1);
+        let step_res = env.step(1).unwrap();
 
         assert!(step_res.terminated);
         assert_eq!(step_res.reward, 0.0);
@@ -262,7 +253,7 @@ mod test {
     fn test_cart_pos_threshold() {
         let mut env = CartPole::fixed_vals();
         env.cart_pos = 2.399;
-        let step_res = env.step(1);
+        let step_res = env.step(1).unwrap();
 
         assert!(step_res.terminated);
         assert_eq!(step_res.reward, 0.0);
@@ -272,10 +263,11 @@ mod test {
     fn test_step_count_threshold() {
         let mut env = CartPole::fixed_vals();
         env.steps = 499;
-        let step_res = env.step(0);
+        let step_res = env.step(0).unwrap();
 
         assert!(step_res.truncated);
         assert_eq!(step_res.reward, 1.0);
+        assert_eq!(env.step(0), Err(StepError::EpisodeEnded));
     }
 
     #[test]
@@ -285,7 +277,7 @@ mod test {
             let mut used = CartPole::default();
             used.reset(Some(seed + 100));
             for action in [0, 1, 0, 1, 0] {
-                used.step(action);
+                used.step(action).unwrap();
             }
 
             let mut fresh = CartPole::default();
@@ -297,8 +289,8 @@ mod test {
             let mut step = 0;
             while !used.is_terminal() {
                 let action = actions[step % actions.len()];
-                let res_used = used.step(action);
-                let res_fresh = fresh.step(action);
+                let res_used = used.step(action).unwrap();
+                let res_fresh = fresh.step(action).unwrap();
                 assert_eq!(res_used.observation, res_fresh.observation);
                 assert_eq!(res_used.reward, res_fresh.reward);
                 assert_eq!(res_used.terminated, res_fresh.terminated);
