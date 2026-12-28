@@ -1,0 +1,224 @@
+# Python bindings
+
+Status: approved, not built yet.
+
+Python training code can open a batch in its own process or on a server, and use it through NumPy arrays or through Gymnasium. Both ways lead to the same Rust code, so the same seed and actions give the same results as in Rust.
+
+## Scope
+
+The bindings wrap the interface in [the server design](server.md) and use its Rust client, so Python has no second copy of the messages. They leave out the following.
+
+- Environments written in Python
+- `gymnasium.make_vec` and single Gymnasium environments
+- Resetting only some of the environments in a batch
+- Starting a server from Python
+- Ready-built packages on PyPI
+
+## Structure
+
+```mermaid
+flowchart LR
+    numpy["Training loop<br/>with NumPy"]
+    gym["Gymnasium<br/>training code"]
+
+    subgraph package["rusty_gym Python package"]
+        adaptor["VectorEnv<br/>Python, needs Gymnasium"]
+        batch["Batch<br/>compiled, needs NumPy"]
+    end
+
+    subgraph library["rusty-gym library"]
+        open["open(spec, location)"]
+        local["BatchEnv<br/>in-process"]
+        remote["RemoteBatch<br/>client"]
+    end
+
+    server["rusty-gym server"]
+
+    gym --> adaptor
+    adaptor --> batch
+    numpy --> batch
+    batch --> open
+    open --> local
+    open --> remote
+    remote <-->|TCP| server
+```
+
+| Part | File | Purpose |
+|---|---|---|
+| `Batch`, `BatchStep` | `python/src/lib.rs` | Turn NumPy arrays and Python errors into Rust ones and back |
+| `VectorEnv` | `python/py/rusty_gym/gymnasium.py` | Presents a `Batch` as a Gymnasium vector environment |
+| Type hints | `python/py/rusty_gym/_native.pyi` | Describe the compiled classes to editors and type checkers |
+| `Autoreset` | `src/core/batch.rs` | Chooses when a finished environment restarts |
+| Package settings | `pyproject.toml` | Tell pip and uv how to build the package |
+
+## Python interface
+
+```python
+class Batch:
+    def __init__(
+        self,
+        env: str,                       # "CartPole", "Pong" or "GridWorld"
+        count: int,
+        *,
+        address: str | None = None,     # None runs in-process
+        timeout: float = 30.0,          # seconds, used only with an address
+        autoreset: str = "same_step",   # or "next_step"
+        **settings,                     # such as grid_size for GridWorld
+    ) -> None: ...
+
+    # Read-only
+    env_count: int
+    observation_len: int
+    action_count: int
+    autoreset: str                      # "same_step" or "next_step"
+    observation_low: np.ndarray         # one value for each part of an observation
+    observation_high: np.ndarray
+    observation_labels: list[str]
+
+    def reset(self, seed: int | None = None) -> np.ndarray: ...
+    def step(self, actions: np.ndarray) -> BatchStep: ...
+    def close(self) -> None: ...        # also called at the end of a `with` block
+
+
+class BatchStep:
+    observations: np.ndarray            # float32, (env_count, observation_len)
+    rewards: np.ndarray                 # float32, (env_count,)
+    terminated: np.ndarray              # bool, (env_count,)
+    truncated: np.ndarray               # bool, (env_count,)
+    final_indices: np.ndarray           # int64, (finished,)
+    final_observations: np.ndarray      # float32, (finished, observation_len)
+
+
+# In rusty_gym.gymnasium
+class VectorEnv(gymnasium.vector.VectorEnv):
+    def __init__(
+        self,
+        env: str,
+        num_envs: int,
+        *,
+        address: str | None = None,
+        timeout: float = 30.0,
+        autoreset: str = "next_step",
+        **settings,
+    ) -> None: ...
+```
+
+`Batch` follows the Rust interface name for name. `VectorEnv` follows Gymnasium, and its `reset` rejects any `options`. A misspelt or missing setting raises `TypeError`. Code that is handed a `Batch` can read `autoreset` to find out which mode it uses. `VectorEnv` reports its mode in `metadata["autoreset_mode"]`, where Gymnasium expects it.
+
+Both classes are public. Offering only `VectorEnv` would leave one interface to document, but it would make every user install Gymnasium. It would also lose the compact `final_observations`, because Gymnasium puts the last observations in an array of Python objects. Reconsider if nobody uses `Batch` directly.
+
+## Restarting finished environments
+
+`BatchEnv` restarts a finished environment within the same step. Gymnasium's own vector environments wait until the next step, and four of its observation wrappers, including `NormalizeObservation`, refuse anything that restarts within the same step. An adaptor cannot imitate the wait, because `BatchEnv` always moves every environment. The choice therefore belongs in Rust.
+
+```rust
+pub enum Autoreset {
+    SameStep,
+    NextStep,
+}
+
+pub struct BatchSpec {
+    pub env: EnvSpec,
+    pub count: usize,
+    pub autoreset: Autoreset,
+}
+
+impl BatchEnv {
+    pub fn new(
+        envs: Vec<Box<dyn Environment>>,
+        autoreset: Autoreset,
+    ) -> Result<Self, BatchCreateError>;
+}
+```
+
+| | `SameStep` | `NextStep` |
+|---|---|---|
+| `observations` when an episode ends | Start of the next episode | Last observation of the old one |
+| The following step | An ordinary step | Ignores the action, restarts, and gives a reward of 0 and no flags |
+| `final_observations` | Last observation of each finished episode | The same |
+
+An ignored action must still be valid, so that one check covers every step. `final_observations` means the same in both modes, which leaves the reply from the server unchanged. `Open` gains one byte for the mode, and that raises the message version to 2.
+
+In next-step mode, the rows to skip are the previous step's `final_indices`. Those environments restarted instead of acting, so their rows are not transitions and must stay out of the training data. After a call to `reset` there is nothing to skip.
+
+```python
+batch.reset(seed=42)
+skip = np.empty(0, dtype=np.int64)
+while training:
+    step = batch.step(actions)
+    is_transition = np.ones(batch.env_count, dtype=bool)
+    is_transition[skip] = False
+    ...  # learn only from the rows where is_transition is true
+    skip = step.final_indices
+```
+
+The docstring of `Batch.step`, the comment on `Autoreset::NextStep` and the README all state this rule, because a loop that misses it trains on false data without an error.
+
+`Batch` defaults to the same step, as Rust does today, because every row is then a real step and a custom loop has nothing to skip. `VectorEnv` defaults to the next step, as Gymnasium does. The cost is two defaults in one package, which the documentation has to state next to both classes.
+
+## Arrays and actions
+
+Every call returns new arrays, which the caller owns and may keep. Returning views of Rust's buffers would save up to about 10 µs a step at 4,096 environments, but a stored observation would change on the next step without an error.
+
+`step` accepts a one-dimensional array of any integer type. Booleans and floats raise `TypeError`. A wrong length, a negative number or an action that is too large raises `ValueError`, and the batch does not change.
+
+## Threads
+
+Python lets one thread run at a time, under a lock. The bindings release that lock while Rust opens, resets or steps a batch. Other threads can then run during a wait for the server, and two batches can step at once on two threads. A Python thread that computes without pause can still delay each step by several milliseconds, because Python hands the lock back slowly.
+
+Two threads cannot use one batch at the same time. The second call raises `RuntimeError` at once. In a prototype, making it wait froze both threads for good, because each held a lock that the other needed.
+
+## Errors
+
+| Cause | Python error |
+|---|---|
+| Invalid count, setting value, seed or action | `ValueError` |
+| Wrong type, or an unknown or missing setting | `TypeError` |
+| Any `ConnectionError` in Rust | `ConnectionError`, with the same message |
+| A closed batch, or one in use by another thread | `RuntimeError` |
+| A panic in Rust | `pyo3_runtime.PanicException`, and `RuntimeError` on later calls |
+
+A failed connection ends the batch, and later calls raise the same error, as in Rust. Python's built-in `ConnectionError` is enough while callers only need to open a new batch. If they need to tell a full server from a lost one, a subclass can be added without breaking existing code.
+
+## Building and installing
+
+The bindings are a second crate in a Cargo workspace. The root package stays the default, so `cargo test` and `cargo run` do not need Python, and the Rust library gains no dependency. The new crate uses PyO3 for the bindings and `numpy` for the arrays, and maturin builds the package.
+
+`pyproject.toml` is at the root of the repository, so this command is enough on a machine with Rust.
+
+```bash
+pip install "rusty-gym[gymnasium] @ git+https://github.com/aW1ckman/rusty-gym"
+```
+
+Without `[gymnasium]`, only NumPy is installed with it. The package needs Python 3.11 or later. The same layout can build ready-made packages later. At that point people will upgrade clients and servers at different times, so the exact version match in the messages should be reconsidered.
+
+## Measured cost
+
+These figures are the median microseconds for one step of a whole batch of CartPoles. They come from a prototype in a release build on one Linux machine (WSL2), with any server on the same machine.
+
+| Environments | Rust | `Batch` | `Batch` on a server | `VectorEnv`, next step | `VectorEnv`, same step |
+|---|---|---|---|---|---|
+| 1 | 0.02 | 0.64 | 36 | | |
+| 256 | 4.3 | 6.6 | 52 | 4.7 | 21.5 |
+| 4,096 | 56 | 74 | 182 | 61 | 375 |
+
+The `VectorEnv` figures come from a separate run, so small differences from `Batch` mean nothing. The same-step mode is slower in Gymnasium because each finished environment needs its own Python object. The new mode costs in-process Rust callers at most about 0.6 ns for each environment step, close to the variation between identical runs.
+
+## Testing
+
+Python tests use pytest and start a real server on a free port. They cover the following.
+
+- The same results as Rust for a fixed seed and actions, for every environment, both restart modes and both locations
+- The `autoreset` property in both modes, in-process and on a server
+- In next-step mode, a reward of 0, no flags and an ignored action in the rows named by the previous step's `final_indices`, and an ordinary first step after a `reset`
+- Stored arrays that stay the same after later steps
+- Rejected actions, including negative and floating-point ones, that leave the batch unchanged
+- The same error on every call after the server stops, and errors after `close` or from a second thread
+- Gymnasium wrappers over `VectorEnv`, including `NormalizeObservation`
+- An import of `rusty_gym` without Gymnasium installed
+
+Rust tests cover the next-step mode in `BatchEnv` and over a connection.
+
+## Effect on the server design
+
+[The server design](server.md) stays as it is, apart from the `autoreset` field, message version 2 and its notes that Python comes later. Those edits belong with the code that makes them true.
