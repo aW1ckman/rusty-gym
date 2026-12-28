@@ -226,6 +226,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::core::batch::Autoreset;
     use crate::core::batch::RefusalCode;
     use crate::envs::spec::EnvSpec;
     use crate::remote::protocol::{
@@ -254,6 +255,7 @@ mod tests {
         let spec = BatchSpec {
             env: EnvSpec::CartPole,
             count,
+            autoreset: Autoreset::SameStep,
         };
         let first = spec.validate().unwrap();
         let config = RemoteConfig {

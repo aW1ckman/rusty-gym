@@ -31,9 +31,24 @@ pub trait Batch: Send {
     /// Fails with [`BatchError::Connection`] if the connection fails. A connection error ends the
     /// batch, and every later call to `reset` or `step` returns the same error, before checking
     /// `actions`.
-    /// Finished environments are recorded in `final_indices` and `final_observations`, then
-    /// reset without a seed so that `observations` holds the start of their next episode.
+    /// Finished environments are recorded in `final_indices` and `final_observations`. They are
+    /// reset without a seed, in this step or the next one as the batch's [`Autoreset`] says.
     fn step(&mut self, actions: &[usize]) -> Result<BatchStep<'_>, BatchError>;
+}
+
+/// When a [`Batch`] restarts an environment whose episode has ended.
+///
+/// `final_indices` and `final_observations` describe the finished episodes in both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Autoreset {
+    /// Restarts within the step that ends the episode, so `observations` already holds the start of
+    /// the next one. Every row is then a real step.
+    SameStep,
+    /// Leaves the last observation in `observations` and restarts on the next step. That step
+    /// ignores the environment's action and gives a reward of 0 and no flags. Its row is not a
+    /// transition, so training code must skip the rows named by the previous step's
+    /// `final_indices`. After a call to [`Batch::reset`] there is nothing to skip.
+    NextStep,
 }
 
 /// Steps a group of environments in-process, reusing buffers and restarting finished episodes.
@@ -44,6 +59,7 @@ pub trait Batch: Send {
 /// `action_space` allows.
 pub struct BatchEnv {
     envs: Vec<Box<dyn Environment>>,
+    autoreset: Autoreset,
     obs_len: usize,
     num_actions: usize,
     observations: Vec<f32>,
@@ -56,9 +72,9 @@ pub struct BatchEnv {
 
 /// Results from one call to [`Batch::step`].
 ///
-/// Finished environments are reset immediately, so `observations` holds the first observation of
-/// their next episode. Estimate the value of a truncated episode from `final_observations`, not
-/// from `observations`.
+/// With [`Autoreset::SameStep`], `observations` holds the first observation of the next episode for
+/// each finished environment. Estimate the value of a truncated episode from
+/// `final_observations`, which holds its last observation in both modes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BatchStep<'a> {
     pub observations: &'a [f32],
@@ -236,10 +252,14 @@ pub(crate) fn validate_actions(
 
 impl BatchEnv {
     /// Creates a new batch from `envs` and resets every environment without a seed.
+    /// `autoreset` chooses when a finished environment restarts.
     /// Fails if `envs` is empty, if environment 0 does not have a `Space::Discrete` action space,
     /// or if any later environment has a different `action_space`, `observation_bounds` or
     /// `observation_len` from environment 0.
-    pub fn new(envs: Vec<Box<dyn Environment>>) -> Result<Self, BatchCreateError> {
+    pub fn new(
+        envs: Vec<Box<dyn Environment>>,
+        autoreset: Autoreset,
+    ) -> Result<Self, BatchCreateError> {
         if envs.is_empty() {
             return Err(BatchCreateError::Empty);
         }
@@ -263,6 +283,7 @@ impl BatchEnv {
         let count = envs.len();
         let mut batch = BatchEnv {
             envs,
+            autoreset,
             obs_len,
             num_actions,
             observations: vec![0.0; count * obs_len],
@@ -285,6 +306,9 @@ impl BatchEnv {
             let obs_row = &mut self.observations[start..start + self.obs_len];
             env.reset_into(seeds.as_mut().map(|rng| rng.random()), obs_row);
         }
+        // Otherwise `NextStep` would restart these environments again on the next step.
+        self.terminated.fill(false);
+        self.truncated.fill(false);
         &self.observations
     }
 }
@@ -319,6 +343,15 @@ impl Batch for BatchEnv {
         for (i, (env, &action)) in self.envs.iter_mut().zip(actions.iter()).enumerate() {
             let start = i * self.obs_len;
             let obs_row = &mut self.observations[start..start + self.obs_len];
+
+            if self.autoreset == Autoreset::NextStep && (self.terminated[i] || self.truncated[i]) {
+                env.reset_into(None, obs_row);
+                self.rewards[i] = 0.0;
+                self.terminated[i] = false;
+                self.truncated[i] = false;
+                continue;
+            }
+
             let outcome = env.step_into(action, obs_row).unwrap_or_else(|err| {
                 panic!(
                     "environment {i} ({}) refused action {action} allowed by its action_space: {err}",
@@ -333,7 +366,9 @@ impl Batch for BatchEnv {
             if outcome.terminated || outcome.truncated {
                 self.final_indices.push(i);
                 self.final_observations.extend_from_slice(obs_row);
-                env.reset_into(None, obs_row);
+                if self.autoreset == Autoreset::SameStep {
+                    env.reset_into(None, obs_row);
+                }
             }
         }
 
@@ -426,7 +461,7 @@ mod tests {
         }
     }
 
-    fn check_matches_single<F>(make_env: F)
+    fn check_matches_single<F>(autoreset: Autoreset, make_env: F)
     where
         F: Fn() -> Box<dyn Environment>,
     {
@@ -434,7 +469,7 @@ mod tests {
         const SEED: u64 = 42;
         const STEPS: usize = 2000;
 
-        let mut batch = BatchEnv::new((0..COUNT).map(|_| make_env()).collect()).unwrap();
+        let mut batch = BatchEnv::new((0..COUNT).map(|_| make_env()).collect(), autoreset).unwrap();
         let mut singles: Vec<Box<dyn Environment>> = (0..COUNT).map(|_| make_env()).collect();
         let Space::Discrete(num_actions) = batch.action_space() else {
             panic!("expected discrete action space");
@@ -448,6 +483,7 @@ mod tests {
             .collect();
         assert_eq!(batch.reset(Some(SEED)).unwrap(), expected_init.as_slice());
 
+        let mut restarting = [false; COUNT];
         let mut saw_partial_finish = false;
         let mut saw_no_finish = false;
 
@@ -464,6 +500,14 @@ mod tests {
             let mut expected_final_obs = Vec::new();
 
             for (env_idx, (env, &action)) in singles.iter_mut().zip(actions.iter()).enumerate() {
+                if std::mem::take(&mut restarting[env_idx]) {
+                    expected_obs.extend_from_slice(&env.reset(None));
+                    expected_rewards.push(0.0);
+                    expected_terminated.push(false);
+                    expected_truncated.push(false);
+                    continue;
+                }
+
                 let res = env.step(action).unwrap();
                 expected_rewards.push(res.reward);
                 expected_terminated.push(res.terminated);
@@ -472,11 +516,13 @@ mod tests {
                 if res.terminated || res.truncated {
                     expected_final_indices.push(env_idx);
                     expected_final_obs.extend_from_slice(&res.observation);
-                    let next_obs = env.reset(None);
-                    expected_obs.extend_from_slice(&next_obs);
-                } else {
-                    expected_obs.extend_from_slice(&res.observation);
+                    if autoreset == Autoreset::SameStep {
+                        expected_obs.extend_from_slice(&env.reset(None));
+                        continue;
+                    }
+                    restarting[env_idx] = true;
                 }
+                expected_obs.extend_from_slice(&res.observation);
             }
 
             let step = batch.step(&actions).unwrap();
@@ -504,9 +550,13 @@ mod tests {
 
     #[test]
     fn test_matches_single_environments() {
-        check_matches_single(|| Box::new(GridWorld::new((3, 3), (0, 0), (2, 2), 12).unwrap()));
-        check_matches_single(|| Box::new(CartPole::default()));
-        check_matches_single(|| Box::new(Pong::default()));
+        for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+            check_matches_single(autoreset, || {
+                Box::new(GridWorld::new((3, 3), (0, 0), (2, 2), 12).unwrap())
+            });
+            check_matches_single(autoreset, || Box::new(CartPole::default()));
+            check_matches_single(autoreset, || Box::new(Pong::default()));
+        }
     }
 
     #[test]
@@ -516,6 +566,7 @@ mod tests {
             (0..COUNT)
                 .map(|_| Box::new(Pong::default()) as Box<dyn Environment>)
                 .collect(),
+            Autoreset::SameStep,
         )
         .unwrap();
         used.reset(Some(99)).unwrap();
@@ -528,6 +579,7 @@ mod tests {
             (0..COUNT)
                 .map(|_| Box::new(Pong::default()) as Box<dyn Environment>)
                 .collect(),
+            Autoreset::SameStep,
         )
         .unwrap();
 
@@ -548,6 +600,7 @@ mod tests {
             (0..COUNT)
                 .map(|_| Box::new(CartPole::default()) as Box<dyn Environment>)
                 .collect(),
+            Autoreset::SameStep,
         )
         .unwrap();
         let obs_len = batch.observation_len();
@@ -586,12 +639,14 @@ mod tests {
             (0..COUNT)
                 .map(|_| Box::new(Pong::default()) as Box<dyn Environment>)
                 .collect(),
+            Autoreset::SameStep,
         )
         .unwrap();
         let mut batch_b = BatchEnv::new(
             (0..COUNT)
                 .map(|_| Box::new(Pong::default()) as Box<dyn Environment>)
                 .collect(),
+            Autoreset::SameStep,
         )
         .unwrap();
 
@@ -644,7 +699,7 @@ mod tests {
             truncated: true,
         });
 
-        let mut batch = BatchEnv::new(vec![Box::new(stub)]).unwrap();
+        let mut batch = BatchEnv::new(vec![Box::new(stub)], Autoreset::SameStep).unwrap();
         let step = batch.step(&[0]).unwrap();
 
         assert_eq!(step.rewards, &[3.5]);
@@ -657,8 +712,56 @@ mod tests {
     }
 
     #[test]
+    fn test_next_step_restarts_one_step_later() {
+        let mut stub = StubEnv::simple(0.0, 10.0);
+        stub.reset_value = 2.0;
+        stub.step_value = 7.0;
+        stub.outcome = Ok(StepOutcome {
+            reward: 3.5,
+            terminated: false,
+            truncated: true,
+        });
+        let mut batch = BatchEnv::new(vec![Box::new(stub)], Autoreset::NextStep).unwrap();
+        let finished = BatchStep {
+            observations: &[7.0, 7.0],
+            rewards: &[3.5],
+            terminated: &[false],
+            truncated: &[true],
+            final_indices: &[0],
+            final_observations: &[7.0, 7.0],
+        };
+        let restarted = BatchStep {
+            observations: &[2.0, 2.0],
+            rewards: &[0.0],
+            terminated: &[false],
+            truncated: &[false],
+            final_indices: &[],
+            final_observations: &[],
+        };
+
+        assert_eq!(batch.step(&[0]).unwrap(), finished);
+        // The restart ignores its action, but an invalid one still fails and leaves the restart due.
+        assert_eq!(
+            batch.step(&[2]),
+            Err(BatchError::InvalidAction {
+                index: 0,
+                action: 2,
+            })
+        );
+        assert_eq!(batch.step(&[0]).unwrap(), restarted);
+
+        // A reset in between takes the place of the restart, so the next step is an ordinary one.
+        assert_eq!(batch.step(&[0]).unwrap(), finished);
+        assert_eq!(batch.reset(None).unwrap(), &[2.0, 2.0]);
+        assert_eq!(batch.step(&[0]).unwrap(), finished);
+    }
+
+    #[test]
     fn test_new_rejects_bad_batches() {
-        assert_eq!(BatchEnv::new(vec![]).err(), Some(BatchCreateError::Empty));
+        assert_eq!(
+            BatchEnv::new(vec![], Autoreset::SameStep).err(),
+            Some(BatchCreateError::Empty)
+        );
 
         let mut box_action_stub = StubEnv::simple(0.0, 1.0);
         box_action_stub.action_space = Space::Box {
@@ -667,16 +770,19 @@ mod tests {
             labels: vec!["a".to_string()],
         };
         assert_eq!(
-            BatchEnv::new(vec![Box::new(box_action_stub)]).err(),
+            BatchEnv::new(vec![Box::new(box_action_stub)], Autoreset::SameStep).err(),
             Some(BatchCreateError::UnsupportedActionSpace)
         );
 
         assert_eq!(
-            BatchEnv::new(vec![
-                Box::new(GridWorld::default()),
-                Box::new(GridWorld::default()),
-                Box::new(CartPole::default()),
-            ])
+            BatchEnv::new(
+                vec![
+                    Box::new(GridWorld::default()),
+                    Box::new(GridWorld::default()),
+                    Box::new(CartPole::default()),
+                ],
+                Autoreset::SameStep
+            )
             .err(),
             Some(BatchCreateError::MismatchedSpaces { index: 2 })
         );
@@ -688,7 +794,11 @@ mod tests {
         other_len.obs_len = 3;
         for other in [other_bounds, other_actions, other_len] {
             assert_eq!(
-                BatchEnv::new(vec![Box::new(StubEnv::simple(0.0, 1.0)), Box::new(other)]).err(),
+                BatchEnv::new(
+                    vec![Box::new(StubEnv::simple(0.0, 1.0)), Box::new(other)],
+                    Autoreset::SameStep
+                )
+                .err(),
                 Some(BatchCreateError::MismatchedSpaces { index: 1 })
             );
         }
@@ -699,7 +809,7 @@ mod tests {
     fn test_refused_action_panics() {
         let mut stub = StubEnv::simple(0.0, 1.0);
         stub.outcome = Err(StepError::InvalidAction(0));
-        let mut batch = BatchEnv::new(vec![Box::new(stub)]).unwrap();
+        let mut batch = BatchEnv::new(vec![Box::new(stub)], Autoreset::SameStep).unwrap();
         let _ = batch.step(&[0]);
     }
 
@@ -713,6 +823,7 @@ mod tests {
                 (0..COUNT)
                     .map(|_| Box::new(CartPole::default()) as Box<dyn Environment>)
                     .collect(),
+                Autoreset::SameStep,
             )
             .unwrap()
         };

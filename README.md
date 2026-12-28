@@ -20,11 +20,16 @@ rusty-gym = { git = "https://github.com/aW1ckman/rusty-gym" }
 This example steps 1,024 CartPoles for 500 steps, and pushes every cart to the right.
 
 ```rust
+use rusty_gym::core::batch::Autoreset;
 use rusty_gym::envs::spec::{BatchSpec, EnvSpec};
 use rusty_gym::open::{Location, open};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let spec = BatchSpec { env: EnvSpec::CartPole, count: 1024 };
+    let spec = BatchSpec {
+        env: EnvSpec::CartPole,
+        count: 1024,
+        autoreset: Autoreset::SameStep,
+    };
     let mut batch = open(&spec, &Location::InProcess)?;
 
     let _first_observations = batch.reset(Some(42))?;
@@ -54,12 +59,17 @@ cargo run --release
 It listens on `127.0.0.1:7450`, which only the same machine can reach. To use the server from the example above, change only the location.
 
 ```rust,no_run
+use rusty_gym::core::batch::Autoreset;
 use rusty_gym::envs::spec::{BatchSpec, EnvSpec};
 use rusty_gym::open::{Location, open};
 use rusty_gym::remote::client::RemoteConfig;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let spec = BatchSpec { env: EnvSpec::CartPole, count: 1024 };
+    let spec = BatchSpec {
+        env: EnvSpec::CartPole,
+        count: 1024,
+        autoreset: Autoreset::SameStep,
+    };
     let location = Location::Remote(RemoteConfig::new("127.0.0.1:7450"));
     let mut batch = open(&spec, &location)?;
 

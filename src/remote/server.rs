@@ -326,6 +326,7 @@ mod tests {
 
     use super::*;
     use crate::core::{
+        batch::Autoreset,
         environment::{StepError, StepOutcome},
         spaces::Space,
     };
@@ -357,6 +358,7 @@ mod tests {
         let spec = BatchSpec {
             env: EnvSpec::CartPole,
             count,
+            autoreset: Autoreset::SameStep,
         };
         let mut out = Vec::new();
         let mut body = Vec::new();
@@ -416,6 +418,7 @@ mod tests {
         let spec = BatchSpec {
             env: EnvSpec::CartPole,
             count,
+            autoreset: Autoreset::SameStep,
         };
         let first = spec.validate().unwrap();
         let config = RemoteConfig {
@@ -444,6 +447,7 @@ mod tests {
                 &BatchSpec {
                     env: EnvSpec::CartPole,
                     count: 2,
+                    autoreset: Autoreset::SameStep,
                 },
                 &mut out,
             );
@@ -483,6 +487,7 @@ mod tests {
                         max_steps: 10,
                     },
                     count: 2,
+                    autoreset: Autoreset::SameStep,
                 },
                 &mut out,
             );
@@ -507,6 +512,7 @@ mod tests {
                 &BatchSpec {
                     env: EnvSpec::CartPole,
                     count: 2,
+                    autoreset: Autoreset::SameStep,
                 },
                 &mut out,
             );
@@ -577,6 +583,7 @@ mod tests {
                 &BatchSpec {
                     env: EnvSpec::CartPole,
                     count: 5,
+                    autoreset: Autoreset::SameStep,
                 },
                 &mut out,
             );
@@ -593,6 +600,7 @@ mod tests {
                 &BatchSpec {
                     env: EnvSpec::CartPole,
                     count: 3,
+                    autoreset: Autoreset::SameStep,
                 },
                 &mut out,
             );
@@ -610,6 +618,7 @@ mod tests {
                 &BatchSpec {
                     env: EnvSpec::CartPole,
                     count: 2,
+                    autoreset: Autoreset::SameStep,
                 },
                 &mut out,
             );
@@ -672,6 +681,7 @@ mod tests {
                 &BatchSpec {
                     env: EnvSpec::CartPole,
                     count: 2,
+                    autoreset: Autoreset::SameStep,
                 },
                 &mut open_msg,
             );
@@ -694,6 +704,7 @@ mod tests {
                     &BatchSpec {
                         env: EnvSpec::CartPole,
                         count: 2,
+                        autoreset: Autoreset::SameStep,
                     },
                     &mut open_msg,
                 );
@@ -730,6 +741,7 @@ mod tests {
                     &BatchSpec {
                         env: EnvSpec::CartPole,
                         count: TRICKLE_COUNT,
+                        autoreset: Autoreset::SameStep,
                     },
                     &mut open_msg,
                 );
@@ -828,7 +840,8 @@ mod tests {
         first: Box<dyn Environment>,
     ) -> Result<BatchEnv, BatchSpecError> {
         if spec.count == 1 {
-            return BatchEnv::new(vec![Box::new(PanickingEnv)]).map_err(BatchSpecError::Batch);
+            return BatchEnv::new(vec![Box::new(PanickingEnv)], Autoreset::SameStep)
+                .map_err(BatchSpecError::Batch);
         }
         spec.build_from(first)
     }
@@ -879,6 +892,7 @@ mod tests {
         let mut reference = BatchSpec {
             env: EnvSpec::CartPole,
             count: COUNT,
+            autoreset: Autoreset::SameStep,
         }
         .build()
         .unwrap();

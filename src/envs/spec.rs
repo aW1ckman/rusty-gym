@@ -1,7 +1,7 @@
 use std::fmt;
 
 use crate::core::{
-    batch::{BatchCreateError, BatchEnv},
+    batch::{Autoreset, BatchCreateError, BatchEnv},
     environment::Environment,
 };
 use crate::envs::{
@@ -28,6 +28,8 @@ pub enum EnvSpec {
 pub struct BatchSpec {
     pub env: EnvSpec,
     pub count: usize,
+    /// When a finished environment restarts.
+    pub autoreset: Autoreset,
 }
 
 /// Errors returned when building an environment from an [`EnvSpec`].
@@ -134,7 +136,7 @@ impl BatchSpec {
         for _ in 1..self.count {
             envs.push(self.env.build().map_err(BatchSpecError::Environment)?);
         }
-        BatchEnv::new(envs).map_err(BatchSpecError::Batch)
+        BatchEnv::new(envs, self.autoreset).map_err(BatchSpecError::Batch)
     }
 
     /// Validates this specification and builds a [`BatchEnv`] containing `count` environments.
@@ -186,7 +188,7 @@ mod tests {
         assert!(last.truncated);
     }
 
-    fn check_spec_matches_hand<F>(env_spec: EnvSpec, make_env: F)
+    fn check_spec_matches_hand<F>(env_spec: EnvSpec, autoreset: Autoreset, make_env: F)
     where
         F: Fn() -> Box<dyn Environment>,
     {
@@ -197,10 +199,12 @@ mod tests {
         let mut from_spec = BatchSpec {
             env: env_spec,
             count: COUNT,
+            autoreset,
         }
         .build()
         .unwrap();
-        let mut by_hand = BatchEnv::new((0..COUNT).map(|_| make_env()).collect()).unwrap();
+        let mut by_hand =
+            BatchEnv::new((0..COUNT).map(|_| make_env()).collect(), autoreset).unwrap();
 
         assert_eq!(from_spec.env_count(), by_hand.env_count());
         assert_eq!(from_spec.observation_len(), by_hand.observation_len());
@@ -234,17 +238,20 @@ mod tests {
 
     #[test]
     fn test_specs_match_batches_built_by_hand() {
-        check_spec_matches_hand(
-            EnvSpec::GridWorld {
-                grid_size: (4, 4),
-                start_pos: (0, 0),
-                goal_pos: (3, 3),
-                max_steps: 20,
-            },
-            || Box::new(GridWorld::new((4, 4), (0, 0), (3, 3), 20).unwrap()),
-        );
-        check_spec_matches_hand(EnvSpec::CartPole, || Box::new(CartPole::new()));
-        check_spec_matches_hand(EnvSpec::Pong, || Box::new(Pong::new()));
+        for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+            check_spec_matches_hand(
+                EnvSpec::GridWorld {
+                    grid_size: (4, 4),
+                    start_pos: (0, 0),
+                    goal_pos: (3, 3),
+                    max_steps: 20,
+                },
+                autoreset,
+                || Box::new(GridWorld::new((4, 4), (0, 0), (3, 3), 20).unwrap()),
+            );
+            check_spec_matches_hand(EnvSpec::CartPole, autoreset, || Box::new(CartPole::new()));
+            check_spec_matches_hand(EnvSpec::Pong, autoreset, || Box::new(Pong::new()));
+        }
     }
 
     #[test]
@@ -252,6 +259,7 @@ mod tests {
         let zero = BatchSpec {
             env: EnvSpec::CartPole,
             count: 0,
+            autoreset: Autoreset::SameStep,
         };
         assert_eq!(
             zero.validate().err(),
@@ -268,6 +276,7 @@ mod tests {
             let too_many = BatchSpec {
                 env: EnvSpec::CartPole,
                 count: too_many_count,
+                autoreset: Autoreset::SameStep,
             };
             let expected = Some(BatchSpecError::Batch(
                 BatchCreateError::TooManyEnvironments {
@@ -287,6 +296,7 @@ mod tests {
         let bad_settings = BatchSpec {
             env: bad_grid,
             count: 2,
+            autoreset: Autoreset::SameStep,
         };
         let expected_env_err = Some(BatchSpecError::Environment(EnvSpecError::GridWorld(
             GridWorldError::StartIsGoal,
@@ -297,6 +307,7 @@ mod tests {
         let zero_and_bad = BatchSpec {
             env: bad_grid,
             count: 0,
+            autoreset: Autoreset::SameStep,
         };
         assert_eq!(
             zero_and_bad.validate().err(),

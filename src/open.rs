@@ -69,7 +69,7 @@ mod tests {
 
     use super::*;
     use crate::core::{
-        batch::{BatchCreateError, BatchError, RefusalCode},
+        batch::{Autoreset, BatchCreateError, BatchError, RefusalCode},
         spaces::Space,
     };
     use crate::envs::{
@@ -122,8 +122,14 @@ mod tests {
             EnvSpec::Pong,
         ];
 
-        for env in env_specs {
-            let spec = BatchSpec { env, count: COUNT };
+        let specs = env_specs.into_iter().flat_map(|env| {
+            [Autoreset::SameStep, Autoreset::NextStep].map(|autoreset| BatchSpec {
+                env,
+                count: COUNT,
+                autoreset,
+            })
+        });
+        for spec in specs {
             let mut local = open(&spec, &Location::InProcess).unwrap();
             let mut remote = open(&spec, &remote_loc).unwrap();
 
@@ -185,7 +191,7 @@ mod tests {
             assert!(
                 any_finished,
                 "expected at least one episode to finish for {}",
-                env.name()
+                spec.env.name()
             );
             assert_eq!(local.reset(None).unwrap(), remote.reset(None).unwrap());
         }
@@ -202,6 +208,7 @@ mod tests {
         let zero = BatchSpec {
             env: EnvSpec::CartPole,
             count: 0,
+            autoreset: Autoreset::SameStep,
         };
         let local_zero = open(&zero, &Location::InProcess).err().unwrap();
         let remote_zero = open(&zero, &remote_loc).err().unwrap();
@@ -219,6 +226,7 @@ mod tests {
                 max_steps: 10,
             },
             count: 2,
+            autoreset: Autoreset::SameStep,
         };
         let local_grid = open(&bad_grid, &Location::InProcess).err().unwrap();
         let remote_grid = open(&bad_grid, &remote_loc).err().unwrap();
@@ -237,6 +245,7 @@ mod tests {
         let spec = BatchSpec {
             env: EnvSpec::CartPole,
             count: 2,
+            autoreset: Autoreset::SameStep,
         };
 
         let refused_loc = Location::Remote(RemoteConfig {

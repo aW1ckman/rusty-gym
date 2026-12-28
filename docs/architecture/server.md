@@ -47,7 +47,7 @@ flowchart LR
 
 | Part | File | Purpose |
 |---|---|---|
-| `Batch`, `BatchEnv`, `BatchStep`, `BatchCreateError`, `BatchError`, `ConnectionError`, `RefusalCode` | `src/core/batch.rs` | The shared interface, and the in-process version |
+| `Batch`, `BatchEnv`, `Autoreset`, `BatchStep`, `BatchCreateError`, `BatchError`, `ConnectionError`, `RefusalCode` | `src/core/batch.rs` | The shared interface, and the in-process version |
 | `EnvSpec`, `BatchSpec`, `EnvSpecError`, `BatchSpecError` | `src/envs/spec.rs` | Describe environments as plain data and build them |
 | `Location`, `OpenError`, `open` | `src/open.rs` | Choose between in-process and remote |
 | Messages | `src/remote/protocol.rs` | Turn messages into bytes and back, private to the crate |
@@ -82,6 +82,7 @@ pub enum EnvSpec {
 pub struct BatchSpec {
     pub env: EnvSpec,
     pub count: usize,
+    pub autoreset: Autoreset, // SameStep or NextStep
 }
 
 pub struct RemoteConfig {
@@ -97,7 +98,7 @@ pub enum Location {
 pub fn open(spec: &BatchSpec, location: &Location) -> Result<Box<dyn Batch>, OpenError>;
 ```
 
-`BatchEnv` keeps its present behaviour and moves these methods into the trait. Its constructor stays separate, so a caller can still batch environments of their own. `RemoteBatch` holds its own buffers and returns slices borrowed from them, as `BatchEnv` does. It takes the spaces from an environment built on the client, so only `reset` and `step` use the network.
+`Autoreset` chooses whether a finished environment restarts in the same step or the next one, as [the Python design](python.md) explains. The `BatchEnv` constructor stays separate, so a caller can still batch environments of their own. `RemoteBatch` holds its own buffers and returns slices borrowed from them, as `BatchEnv` does. It takes the spaces from an environment built on the client, so only `reset` and `step` use the network.
 
 The interface sits at the batch and not at `Environment`, because a call for one environment takes about 0.03 µs in-process and 56 µs over a local socket.
 
@@ -146,7 +147,7 @@ Each message is a four-byte length, a one-byte kind and a body. Numbers are litt
 
 | Request | Body | Reply | Body |
 |---|---|---|---|
-| `Open` | Marker, version, environment name, settings, count | `Opened` | Observation length, action count |
+| `Open` | Marker, version, environment name, settings, count, restart mode | `Opened` | Observation length, action count |
 | `Reset` | Optional seed | `Observations` | First observations |
 | `Step` | One action per environment | `Stepped` | Every field of `BatchStep`, including the final observations |
 
@@ -223,6 +224,6 @@ One set of tests runs against both `BatchEnv` and `RemoteBatch`, and checks that
 
 ## Room for later changes
 
-- Python bindings wrap `Box<dyn Batch>`. Gymnasium restarts a finished environment on the next step by default, so full compatibility needs a restart option in `BatchEnv` and `BatchSpec`.
+- Python bindings wrap `Box<dyn Batch>`. [Their design](python.md) covers them.
 - Requests are answered in order, so a client could later send one before reading the last reply without a change to the messages.
 - Login and encryption would wrap the connection and leave the messages alone.

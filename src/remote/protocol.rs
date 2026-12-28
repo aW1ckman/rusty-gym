@@ -12,7 +12,7 @@
 //!
 //! | Kind | Byte | Body |
 //! |---|---|---|
-//! | `Open` | 1 | marker `b"RGYM"` (4 bytes), version `u32`, name length `u32`, name in UTF-8, settings, count `u32` |
+//! | `Open` | 1 | marker `b"RGYM"` (4 bytes), version `u32`, name length `u32`, name in UTF-8, settings, count `u32`, restart mode `u8` |
 //! | `Reset` | 2 | one byte `0` for no seed, or one byte `1` followed by the seed as `u64` |
 //! | `Step` | 3 | one action per environment as `u32` |
 //! | `Opened` | 129 | observation length `u32`, number of actions `u32` |
@@ -25,6 +25,7 @@
 //! - Settings are empty for `CartPole` and `Pong`.
 //! - For `GridWorld`, settings are seven `u64` values in order: grid width, grid height,
 //!   start x, start y, goal x, goal y, step limit.
+//! - The restart mode is `0` for `Autoreset::SameStep` or `1` for `Autoreset::NextStep`.
 //! - Each flag in `Stepped` is one byte: `0` for false or `1` for true.
 //! - In `Stepped`, the finished indices are the exact environments with `terminated` or
 //!   `truncated` set, in ascending order. Each final observation has `observation_len` `f32` values.
@@ -50,13 +51,13 @@
 use std::fmt;
 
 use crate::core::{
-    batch::{BatchStep, RefusalCode},
+    batch::{Autoreset, BatchStep, RefusalCode},
     environment::Environment,
     spaces::Space,
 };
 use crate::envs::spec::{BatchSpec, EnvSpec};
 
-pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 2;
 pub(super) const HEADER_LEN: usize = 5;
 pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
 
@@ -451,7 +452,7 @@ pub(super) fn encode_open(spec: &BatchSpec, out: &mut Vec<u8>) {
         EnvSpec::GridWorld { .. } => 7 * 8,
         EnvSpec::CartPole | EnvSpec::Pong => 0,
     };
-    begin_message(out, 4 + 4 + 4 + name.len() + settings_len + 4);
+    begin_message(out, 4 + 4 + 4 + name.len() + settings_len + 4 + 1);
 
     out.extend_from_slice(MARKER);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -481,6 +482,10 @@ pub(super) fn encode_open(spec: &BatchSpec, out: &mut Vec<u8>) {
     }
 
     out.extend_from_slice(&usize_to_u32(spec.count, "batch count").to_le_bytes());
+    out.push(match spec.autoreset {
+        Autoreset::SameStep => 0,
+        Autoreset::NextStep => 1,
+    });
     finish_message(MessageKind::Open, out);
 }
 
@@ -705,9 +710,22 @@ pub(super) fn decode_open(body: &[u8]) -> Result<BatchSpec, MessageError> {
     };
 
     let count = u32_to_usize(reader.read_u32()?)?;
+    let autoreset = match reader.read_u8()? {
+        0 => Autoreset::SameStep,
+        1 => Autoreset::NextStep,
+        _ => {
+            return Err(MessageError::Malformed(
+                "restart mode must be 0 or 1; send a valid mode",
+            ));
+        }
+    };
     reader.finish()?;
 
-    Ok(BatchSpec { env, count })
+    Ok(BatchSpec {
+        env,
+        count,
+        autoreset,
+    })
 }
 
 /// Decodes a `Reset` request body into an optional seed.
@@ -919,12 +937,13 @@ mod tests {
                 max_steps: 99,
             },
             count: 6,
+            autoreset: Autoreset::NextStep,
         };
-        // Body: 4 (marker) + 4 (version) + 4 (name_len) + 9 ("GridWorld") + 56 (7 * u64) + 4 (count) = 81 (0x51)
+        // Body: 4 (marker) + 4 (version) + 4 (name_len) + 9 ("GridWorld") + 56 (7 * u64) + 4 (count) + 1 (restart mode) = 82 (0x52)
         let open_bytes = vec![
-            81, 0, 0, 0, 1, // header: len=81, kind=Open(1)
+            82, 0, 0, 0, 1, // header: len=82, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            1, 0, 0, 0, // version=1
+            2, 0, 0, 0, // version=2
             9, 0, 0, 0, // name_len=9
             b'G', b'r', b'i', b'd', b'W', b'o', b'r', b'l', b'd', // name
             5, 0, 0, 0, 0, 0, 0, 0, // grid_size.0 = 5
@@ -935,6 +954,7 @@ mod tests {
             4, 0, 0, 0, 0, 0, 0, 0, // goal_pos.1 = 4
             99, 0, 0, 0, 0, 0, 0, 0, // max_steps = 99
             6, 0, 0, 0, // count = 6
+            1, // restart mode = NextStep
         ];
 
         let reset_none_bytes = vec![
@@ -1121,14 +1141,17 @@ mod tests {
                     max_steps: 55,
                 },
                 count: u32::MAX as usize,
+                autoreset: Autoreset::SameStep,
             },
             BatchSpec {
                 env: EnvSpec::CartPole,
                 count: u32::MAX as usize,
+                autoreset: Autoreset::SameStep,
             },
             BatchSpec {
                 env: EnvSpec::Pong,
                 count: u32::MAX as usize,
+                autoreset: Autoreset::SameStep,
             },
         ];
 
@@ -1159,10 +1182,14 @@ mod tests {
             EnvSpec::Pong,
         ];
 
-        for env_spec in specs {
+        let cases = specs.into_iter().flat_map(|env_spec| {
+            [Autoreset::SameStep, Autoreset::NextStep].map(|autoreset| (env_spec, autoreset))
+        });
+        for (env_spec, autoreset) in cases {
             let mut batch = BatchSpec {
                 env: env_spec,
                 count: COUNT,
+                autoreset,
             }
             .build()
             .unwrap();
@@ -1327,6 +1354,14 @@ mod tests {
         huge_name_len.extend_from_slice(b"ab");
         assert!(matches!(
             decode_open(&huge_name_len),
+            Err(MessageError::Malformed(_))
+        ));
+
+        // Restart mode of 2
+        let mut bad_autoreset = ex.open_bytes[HEADER_LEN..].to_vec();
+        *bad_autoreset.last_mut().unwrap() = 2;
+        assert!(matches!(
+            decode_open(&bad_autoreset),
             Err(MessageError::Malformed(_))
         ));
 
