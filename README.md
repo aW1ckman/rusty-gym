@@ -120,6 +120,32 @@ for _ in range(100):
 
 `VectorEnv` has no `final_indices`. There, the rows to skip are those where the previous step set `terminated` or `truncated`.
 
+## Train an agent
+
+`python/examples/train.py` trains agents with PPO, a common reinforcement learning algorithm, in one file. It uses JAX, which `uv run` installs for this script only, so the package itself does not depend on it. Run it from a copy of this repository, with Rust and [uv](https://docs.astral.sh/uv/) installed.
+
+```bash
+uv run python/examples/train.py CartPole
+```
+
+The other names are `GridWorld` and `Pong`. The script trains one agent for each of five seeds, and compares them with random play over 1,000 new episodes. It also reports how the training time was divided. With `--address 127.0.0.1:7450` it trains on a server, and `--help` lists the other options.
+
+These are the results with the default settings, as the mean and standard deviation over the five seeds.
+
+| Environment | Measure | Trained | Random |
+|---|---|---|---|
+| CartPole | Steps balanced, at most 500 | 500 ± 0 | 22.3 ± 0.2 |
+| GridWorld, 5 by 5 | Episodes that reach the goal | 100% ± 0 | 61% ± 2 |
+| Pong | Games won | 35% ± 6 | 24% ± 2 |
+
+Trained GridWorld agents take the shortest path, which is 8 steps. Trained Pong agents lose about 2% of games, against 76% for random play. Most of the rest run out of time, because the opponent returns most balls.
+
+Learning takes most of the time, so a GPU helps with large batches. On one laptop with an RTX 4090, 4,096 CartPoles trained at 870,000 steps a second on the GPU and 330,000 on the processor. With 16 environments the GPU was 18 times slower.
+
+```bash
+uv run --with "jax[cuda13]" python/examples/train.py CartPole --envs 4096 --steps 5000000
+```
+
 ## Use a server
 
 Start the server from a copy of this repository.
