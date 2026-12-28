@@ -134,7 +134,7 @@ impl fmt::Display for ConnectionError {
             ConnectionError::Lost(kind) => {
                 write!(
                     f,
-                    "connection lost ({kind}); check the server and open a new batch"
+                    "connection failed ({kind}); check the server and open a new batch"
                 )
             }
             ConnectionError::TimedOut => {

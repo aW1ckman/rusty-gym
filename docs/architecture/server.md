@@ -1,8 +1,8 @@
 # Server
 
-Status: approved, not yet built.
+Status: built.
 
-Training code steps a batch of environments through one Rust interface, whether the environments run inside its own process or on a server. The server exists for callers that cannot link the library, or that need the environments on another machine. The calls are the same in both cases, but their cost is not. A call over a socket adds roughly 30 to 260 µs, so small batches run much more slowly through the server.
+Training code steps a batch of environments through one Rust interface, whether the environments run inside its own process or on a server. The server exists for callers that cannot link the library, or that need the environments on another machine. The calls are the same in both cases, but their cost is not. A call over a local socket added roughly 50 to 600 µs in the measurements below, so small batches run much more slowly through the server.
 
 ## Scope
 
@@ -99,11 +99,11 @@ pub fn open(spec: &BatchSpec, location: &Location) -> Result<Box<dyn Batch>, Ope
 
 `BatchEnv` keeps its present behaviour and moves these methods into the trait. Its constructor stays separate, so a caller can still batch environments of their own. `RemoteBatch` holds its own buffers and returns slices borrowed from them, as `BatchEnv` does. It takes the spaces from an environment built on the client, so only `reset` and `step` use the network.
 
-The interface sits at the batch and not at `Environment`, because a call for one environment takes about 0.03 µs in-process and 28 µs over a local socket.
+The interface sits at the batch and not at `Environment`, because a call for one environment takes about 0.03 µs in-process and 56 µs over a local socket.
 
 The cost to in-process callers is that `reset` now returns a `Result`, and that `BatchError` has a connection case they never meet.
 
-`Server::bind(config)` opens the port, `local_addr` reports the address in use, and `run` serves until the process ends.
+`Server::bind(config)` opens the port, `local_addr` reports the address in use, and `run` serves until the process ends. The server program takes an address as its only argument, and prints a warning if other machines can reach it.
 
 ## Errors
 
@@ -152,11 +152,11 @@ Each message is a four-byte length, a one-byte kind and a body. Numbers are litt
 
 Seeds and environment settings are sent as `u64`. Counts, indices, lengths and actions are `u32`, observations and rewards are `f32`, and flags are one byte. A value that does not fit its type is an error and is never cut short.
 
-The server can answer any request with `Failed`, which holds a code and a readable message and is always the last message on a connection. The codes are wrong version, unknown environment, invalid settings, batch too large, server full and invalid request. The client reports each one as `ConnectionError::Refused`.
+The server can answer any request with `Failed`, which holds a code and a readable message and is always the last message on a connection. The codes are wrong version, unknown environment, invalid settings, batch too large, server full and invalid request. The client reports each one as `ConnectionError::Refused`. On some systems, a client that sends more before it reads the reply may see a lost connection instead. The Rust client never does this.
 
 `Open` begins with a fixed marker and a version number, whose layout never changes. `Failed` keeps its layout too, so an older client can read why it was refused. Any other change to the messages raises the version, and so does a change to the spaces or behaviour of an environment. The server refuses a client with a different version, so the two must be upgraded together. The client also compares `Opened` with the environment it built, and treats a difference as an invalid reply.
 
-The receiver checks each length before it reserves memory. `Open` and `Failed` may be at most 64 KiB. Both sides know the largest valid size of every other message from the count and the observation length. Flags and indices are checked before use.
+The receiver checks the kind and length of each message before it reserves memory. `Open` and `Failed` may be at most 64 KiB. Both sides know the largest valid size of every other message from the count and the observation length. Flags and indices are checked before use.
 
 Each message is built in one buffer and sent with one write, and both ends turn on `TCP_NODELAY`. Without this, a message sent in two parts took 86 ms for each exchange in a test, compared with 38 µs.
 
@@ -197,19 +197,19 @@ The same seed and actions give the same results in-process and remotely when bot
 
 ## Measured cost
 
-These figures come from a prototype of this message layout, with the client and server on one Linux machine (WSL2, 32 logical cores). They are microseconds per step of a whole batch, as the median of five runs. Performance between two machines has not been measured and will be slower.
+These figures come from the release build, with the client and server in one process on one Linux machine (WSL2, 32 logical cores). They are microseconds per step of a whole batch, as the median of five runs. Speed varies with the state of the machine. An early prototype took about a third less time on one occasion than on another, so treat these as a guide. Performance between two machines has not been measured and will be slower.
 
 | Environment | Count | In-process | Local TCP |
 |---|---|---|---|
-| CartPole | 1 | 0.029 | 28 |
-| CartPole | 256 | 2.9 | 33 |
-| CartPole | 4,096 | 47 | 95 |
-| CartPole | 32,768 | 386 | 539 |
-| Pong | 256 | 5.0 | 37 |
-| Pong | 4,096 | 84 | 136 |
-| Pong | 32,768 | 634 | 895 |
+| CartPole | 1 | 0.034 | 56 |
+| CartPole | 256 | 4.1 | 67 |
+| CartPole | 4,096 | 57 | 162 |
+| CartPole | 32,768 | 503 | 1,024 |
+| Pong | 256 | 6.6 | 71 |
+| Pong | 4,096 | 102 | 229 |
+| Pong | 32,768 | 848 | 1,455 |
 
-With 4,096 CartPole environments for each client, one client reached 44 million environment steps a second, and 16 clients reached 204 million between them.
+With 4,096 CartPole environments for each client, one client reached 22 million environment steps a second, and 16 clients reached 133 million between them.
 
 ## Testing
 
