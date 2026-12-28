@@ -1,5 +1,5 @@
 use crate::core::{
-    environment::{Environment, StepError, StepResult},
+    environment::{Environment, StepError, StepOutcome},
     spaces::Space,
 };
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
@@ -31,8 +31,13 @@ impl CartPole {
         cart_pole
     }
 
-    fn get_observation(&self) -> Vec<f32> {
-        vec![self.cart_pos, self.cart_vel, self.pole_angle, self.pole_vel]
+    fn write_observation(&self, observation: &mut [f32]) {
+        observation.copy_from_slice(&[
+            self.cart_pos,
+            self.cart_vel,
+            self.pole_angle,
+            self.pole_vel,
+        ]);
     }
 }
 
@@ -58,7 +63,16 @@ impl Default for CartPole {
 }
 
 impl Environment for CartPole {
-    fn reset(&mut self, seed: Option<u64>) -> Vec<f32> {
+    fn observation_len(&self) -> usize {
+        4
+    }
+
+    fn reset_into(&mut self, seed: Option<u64>, observation: &mut [f32]) {
+        assert_eq!(
+            observation.len(),
+            self.observation_len(),
+            "observation slice has the wrong length"
+        );
         if let Some(seed) = seed {
             self.rng = Xoshiro256PlusPlus::seed_from_u64(seed);
         }
@@ -69,10 +83,19 @@ impl Environment for CartPole {
         self.steps = 0;
         self.terminated = false;
         self.truncated = false;
-        self.get_observation()
+        self.write_observation(observation);
     }
 
-    fn step(&mut self, action: usize) -> Result<StepResult, StepError> {
+    fn step_into(
+        &mut self,
+        action: usize,
+        observation: &mut [f32],
+    ) -> Result<StepOutcome, StepError> {
+        assert_eq!(
+            observation.len(),
+            self.observation_len(),
+            "observation slice has the wrong length"
+        );
         if self.is_terminal() {
             return Err(StepError::EpisodeEnded);
         }
@@ -117,8 +140,9 @@ impl Environment for CartPole {
             reward = 1.0;
         }
 
-        Ok(StepResult {
-            observation: self.get_observation(),
+        self.write_observation(observation);
+
+        Ok(StepOutcome {
             reward,
             terminated: self.terminated,
             truncated: self.truncated,

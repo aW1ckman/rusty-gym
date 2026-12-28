@@ -9,6 +9,7 @@ mod tests {
         environment::{Environment, StepError},
         spaces::Space,
     };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn all_envs() -> Vec<Box<dyn Environment>> {
         vec![
@@ -110,6 +111,65 @@ mod tests {
                     assert_within_bounds(env.as_ref(), &res.observation);
                     step += 1;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_observation_len_matches_bounds() {
+        for env in all_envs() {
+            let Space::Box { low, high, .. } = env.observation_bounds() else {
+                panic!("expected box observation bounds for {}", env.name());
+            };
+            assert_eq!(env.observation_len(), low.len(), "{} low len", env.name());
+            assert_eq!(env.observation_len(), high.len(), "{} high len", env.name());
+        }
+    }
+
+    #[test]
+    fn test_failed_step_leaves_buffer_alone() {
+        const MARKER: f32 = -999.25;
+        for mut env in all_envs() {
+            let n = num_actions(env.as_ref());
+            let len = env.observation_len();
+            let expected = vec![MARKER; len];
+
+            env.reset(Some(1));
+            let mut buf = expected.clone();
+            assert_eq!(env.step_into(n, &mut buf), Err(StepError::InvalidAction(n)));
+            assert_eq!(buf, expected);
+
+            let mut step = 0;
+            while !env.is_terminal() {
+                env.step(step % n).unwrap();
+                step += 1;
+            }
+
+            let mut buf = expected.clone();
+            assert_eq!(env.step_into(0, &mut buf), Err(StepError::EpisodeEnded));
+            assert_eq!(buf, expected);
+        }
+    }
+
+    #[test]
+    fn test_wrong_buffer_length_panics() {
+        for make in 0..all_envs().len() {
+            for extra in [-1, 1] {
+                let call = |step: bool| {
+                    let mut env = all_envs().swap_remove(make);
+                    env.reset(Some(1));
+                    let len = env.observation_len().checked_add_signed(extra).unwrap();
+                    let mut buf = vec![0.0; len];
+                    catch_unwind(AssertUnwindSafe(|| {
+                        if step {
+                            let _ = env.step_into(0, &mut buf);
+                        } else {
+                            env.reset_into(None, &mut buf);
+                        }
+                    }))
+                };
+                assert!(call(true).is_err());
+                assert!(call(false).is_err());
             }
         }
     }

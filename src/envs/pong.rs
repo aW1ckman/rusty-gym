@@ -1,7 +1,7 @@
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus, seq::IndexedRandom};
 
 use crate::core::{
-    environment::{Environment, StepError, StepResult},
+    environment::{Environment, StepError, StepOutcome},
     spaces::Space,
 };
 
@@ -47,15 +47,15 @@ impl Pong {
         pong_game
     }
 
-    fn get_observation(&self) -> Vec<f32> {
-        vec![
+    fn write_observation(&self, observation: &mut [f32]) {
+        observation.copy_from_slice(&[
             self.ball_x,
             self.ball_y,
             self.ball_vx,
             self.ball_vy,
             self.agent_paddle.paddle_y,
             self.opp_paddle.paddle_y,
-        ]
+        ]);
     }
 }
 
@@ -256,7 +256,16 @@ impl Pong {
 }
 
 impl Environment for Pong {
-    fn reset(&mut self, seed: Option<u64>) -> Vec<f32> {
+    fn observation_len(&self) -> usize {
+        6
+    }
+
+    fn reset_into(&mut self, seed: Option<u64>, observation: &mut [f32]) {
+        assert_eq!(
+            observation.len(),
+            self.observation_len(),
+            "observation slice has the wrong length"
+        );
         if let Some(seed) = seed {
             self.rng = Xoshiro256PlusPlus::seed_from_u64(seed);
         }
@@ -273,10 +282,19 @@ impl Environment for Pong {
         self.terminated = false;
         self.truncated = false;
 
-        self.get_observation()
+        self.write_observation(observation);
     }
 
-    fn step(&mut self, action: usize) -> Result<StepResult, StepError> {
+    fn step_into(
+        &mut self,
+        action: usize,
+        observation: &mut [f32],
+    ) -> Result<StepOutcome, StepError> {
+        assert_eq!(
+            observation.len(),
+            self.observation_len(),
+            "observation slice has the wrong length"
+        );
         if self.is_terminal() {
             return Err(StepError::EpisodeEnded);
         }
@@ -308,8 +326,9 @@ impl Environment for Pong {
             self.truncated = true
         }
 
-        Ok(StepResult {
-            observation: self.get_observation(),
+        self.write_observation(observation);
+
+        Ok(StepOutcome {
             reward,
             terminated: self.terminated,
             truncated: self.truncated,

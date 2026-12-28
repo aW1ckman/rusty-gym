@@ -1,5 +1,5 @@
 use crate::core::{
-    environment::{Environment, StepError, StepResult},
+    environment::{Environment, StepError, StepOutcome},
     spaces::Space,
 };
 use std::convert::TryFrom;
@@ -109,21 +109,31 @@ impl GridWorld {
         })
     }
 
-    fn get_observation(&self) -> Vec<f32> {
-        let norm_x: f32 = self.agent_pos.0 as f32 / (self.grid_size.0 - 1) as f32;
-        let norm_y: f32 = self.agent_pos.1 as f32 / (self.grid_size.1 - 1) as f32;
-        vec![norm_x, norm_y]
+    fn write_observation(&self, observation: &mut [f32]) {
+        observation.copy_from_slice(&[
+            self.agent_pos.0 as f32 / (self.grid_size.0 - 1) as f32,
+            self.agent_pos.1 as f32 / (self.grid_size.1 - 1) as f32,
+        ]);
     }
 }
 
 impl Environment for GridWorld {
-    fn reset(&mut self, _seed: Option<u64>) -> Vec<f32> {
+    fn observation_len(&self) -> usize {
+        2
+    }
+
+    fn reset_into(&mut self, _seed: Option<u64>, observation: &mut [f32]) {
+        assert_eq!(
+            observation.len(),
+            self.observation_len(),
+            "observation slice has the wrong length"
+        );
         self.agent_pos = self.start_pos;
         self.steps = 0;
         self.terminated = false;
         self.truncated = false;
 
-        self.get_observation()
+        self.write_observation(observation);
     }
 
     fn is_terminal(&self) -> bool {
@@ -142,7 +152,16 @@ impl Environment for GridWorld {
             labels: self.obs_labels.clone(),
         }
     }
-    fn step(&mut self, action: usize) -> Result<StepResult, StepError> {
+    fn step_into(
+        &mut self,
+        action: usize,
+        observation: &mut [f32],
+    ) -> Result<StepOutcome, StepError> {
+        assert_eq!(
+            observation.len(),
+            self.observation_len(),
+            "observation slice has the wrong length"
+        );
         if self.is_terminal() {
             return Err(StepError::EpisodeEnded);
         }
@@ -172,8 +191,9 @@ impl Environment for GridWorld {
             reward = -0.01;
         }
 
-        Ok(StepResult {
-            observation: self.get_observation(),
+        self.write_observation(observation);
+
+        Ok(StepOutcome {
             reward,
             terminated: self.terminated,
             truncated: self.truncated,
@@ -218,11 +238,12 @@ mod tests {
     #[test]
     fn test_seed_is_ignored() {
         let mut env = GridWorld::default();
-        let start = env.get_observation();
+        let mut start = vec![0.0; env.observation_len()];
+        env.write_observation(&mut start);
 
         for seed in [Some(1), Some(2), None] {
-            env.step(3).unwrap();
-            assert_ne!(env.get_observation(), start);
+            let res = env.step(3).unwrap();
+            assert_ne!(res.observation, start);
             assert_eq!(env.reset(seed), start);
         }
     }
