@@ -57,7 +57,7 @@ use crate::core::{
 };
 use crate::envs::spec::{BatchSpec, EnvSpec};
 
-pub(super) const VERSION: u32 = 2;
+pub(super) const VERSION: u32 = 3;
 pub(super) const HEADER_LEN: usize = 5;
 pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
 
@@ -943,7 +943,7 @@ mod tests {
         let open_bytes = vec![
             82, 0, 0, 0, 1, // header: len=82, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            2, 0, 0, 0, // version=2
+            3, 0, 0, 0, // version=3
             9, 0, 0, 0, // name_len=9
             b'G', b'r', b'i', b'd', b'W', b'o', b'r', b'l', b'd', // name
             5, 0, 0, 0, 0, 0, 0, 0, // grid_size.0 = 5
