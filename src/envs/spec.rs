@@ -78,6 +78,15 @@ impl std::error::Error for BatchSpecError {
 }
 
 impl EnvSpec {
+    /// Returns the name of the environment this specification builds, matching [`Environment::name`].
+    pub fn name(&self) -> &'static str {
+        match self {
+            EnvSpec::GridWorld { .. } => "GridWorld",
+            EnvSpec::CartPole => "CartPole",
+            EnvSpec::Pong => "Pong",
+        }
+    }
+
     /// Builds one environment from this specification, ready to step.
     /// Fails if the environment settings are invalid.
     pub fn build(&self) -> Result<Box<dyn Environment>, EnvSpecError> {
@@ -295,5 +304,23 @@ mod tests {
         let wrapped = BatchSpecError::Environment(EnvSpecError::GridWorld(inner));
         assert_eq!(wrapped.to_string(), inner.to_string());
         assert!(wrapped.source().is_none());
+    }
+
+    #[test]
+    fn test_spec_names_match_environment_names() {
+        let specs = [
+            EnvSpec::GridWorld {
+                grid_size: (4, 4),
+                start_pos: (0, 0),
+                goal_pos: (3, 3),
+                max_steps: 20,
+            },
+            EnvSpec::CartPole,
+            EnvSpec::Pong,
+        ];
+        for spec in specs {
+            let env = spec.build().unwrap();
+            assert_eq!(spec.name(), env.name());
+        }
     }
 }

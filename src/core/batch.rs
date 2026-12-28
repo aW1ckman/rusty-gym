@@ -143,6 +143,17 @@ impl fmt::Display for BatchError {
 
 impl std::error::Error for BatchError {}
 
+/// Why a server refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCode {
+    WrongVersion,
+    UnknownEnvironment,
+    InvalidSettings,
+    BatchTooLarge,
+    ServerFull,
+    InvalidRequest,
+}
+
 pub(crate) fn validate_actions(
     actions: &[usize],
     env_count: usize,
