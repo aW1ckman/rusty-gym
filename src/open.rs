@@ -1,0 +1,288 @@
+use std::fmt;
+
+use crate::core::batch::{Batch, ConnectionError};
+use crate::envs::spec::{BatchSpec, BatchSpecError};
+use crate::remote::client::{RemoteBatch, RemoteConfig};
+
+/// Where a batch opened with [`open`] runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Location {
+    InProcess,
+    Remote(RemoteConfig),
+}
+
+/// Errors returned by [`open`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    Spec(BatchSpecError),
+    Connection(ConnectionError),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenError::Spec(err) => err.fmt(f),
+            OpenError::Connection(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            OpenError::Spec(err) => err.source(),
+            OpenError::Connection(err) => err.source(),
+        }
+    }
+}
+
+/// Opens a [`Batch`] described by `spec`, either in-process or on a remote server.
+/// Validates `spec` before connecting so invalid settings fail the same way in both locations.
+/// Fails with [`OpenError::Spec`] if `spec` is invalid or [`OpenError::Connection`] if a remote
+/// connection cannot be opened.
+pub fn open(spec: &BatchSpec, location: &Location) -> Result<Box<dyn Batch>, OpenError> {
+    let first = spec.validate().map_err(OpenError::Spec)?;
+    match location {
+        Location::InProcess => {
+            let batch = spec.build_from(first).map_err(OpenError::Spec)?;
+            Ok(Box::new(batch))
+        }
+        Location::Remote(config) => {
+            let batch = RemoteBatch::connect(spec, first.as_ref(), config)
+                .map_err(OpenError::Connection)?;
+            Ok(Box::new(batch))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        error::Error,
+        io,
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        thread,
+        time::Duration,
+    };
+
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    use super::*;
+    use crate::core::{
+        batch::{BatchCreateError, BatchError, RefusalCode},
+        spaces::Space,
+    };
+    use crate::envs::{
+        gridworld::GridWorldError,
+        spec::{EnvSpec, EnvSpecError},
+    };
+    use crate::remote::server::{Server, ServerConfig};
+
+    fn start_server() -> SocketAddr {
+        let server = Server::bind(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            timeout: Duration::from_secs(5),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || server.run());
+        addr
+    }
+
+    fn refused_socket() -> (Socket, SocketAddr) {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        socket.bind(&addr.into()).unwrap();
+        let bound = socket.local_addr().unwrap().as_socket().unwrap();
+        (socket, bound)
+    }
+
+    #[test]
+    fn test_both_locations_give_the_same_results() {
+        const COUNT: usize = 6;
+        const STEPS: usize = 1000;
+        const HALFWAY: usize = 500;
+        const SEED: u64 = 5;
+
+        let addr = start_server();
+        let remote_loc = Location::Remote(RemoteConfig {
+            address: addr.to_string(),
+            timeout: Duration::from_secs(5),
+        });
+
+        let env_specs = [
+            EnvSpec::GridWorld {
+                grid_size: (4, 5),
+                start_pos: (0, 0),
+                goal_pos: (3, 4),
+                max_steps: 20,
+            },
+            EnvSpec::CartPole,
+            EnvSpec::Pong,
+        ];
+
+        for env in env_specs {
+            let spec = BatchSpec { env, count: COUNT };
+            let mut local = open(&spec, &Location::InProcess).unwrap();
+            let mut remote = open(&spec, &remote_loc).unwrap();
+
+            assert_eq!(local.env_count(), remote.env_count());
+            assert_eq!(local.observation_len(), remote.observation_len());
+            assert_eq!(local.observation_bounds(), remote.observation_bounds());
+            assert_eq!(local.action_space(), remote.action_space());
+
+            let Space::Discrete(num_actions) = local.action_space() else {
+                panic!("expected discrete action space");
+            };
+
+            assert_eq!(
+                local.reset(Some(SEED)).unwrap(),
+                remote.reset(Some(SEED)).unwrap()
+            );
+
+            let mut any_finished = false;
+            for step_idx in 0..STEPS {
+                if step_idx == HALFWAY {
+                    let short_actions = [0usize; COUNT - 1];
+                    let local_short = local.step(&short_actions);
+                    let remote_short = remote.step(&short_actions);
+                    assert_eq!(
+                        local_short,
+                        Err(BatchError::WrongActionCount {
+                            expected: COUNT,
+                            got: COUNT - 1,
+                        })
+                    );
+                    assert_eq!(local_short, remote_short);
+
+                    let mut invalid_actions = [0usize; COUNT];
+                    invalid_actions[COUNT - 1] = num_actions;
+                    let local_invalid = local.step(&invalid_actions);
+                    let remote_invalid = remote.step(&invalid_actions);
+                    assert_eq!(
+                        local_invalid,
+                        Err(BatchError::InvalidAction {
+                            index: COUNT - 1,
+                            action: num_actions,
+                        })
+                    );
+                    assert_eq!(local_invalid, remote_invalid);
+                }
+
+                let actions: Vec<usize> = (0..COUNT)
+                    .map(|env_idx| ((step_idx % 3) * 2 + env_idx + step_idx) % num_actions)
+                    .collect();
+                let local_step = local.step(&actions).unwrap();
+                let remote_step = remote.step(&actions).unwrap();
+                assert_eq!(local_step, remote_step);
+
+                if !local_step.final_indices.is_empty() {
+                    any_finished = true;
+                }
+            }
+
+            assert!(
+                any_finished,
+                "expected at least one episode to finish for {}",
+                env.name()
+            );
+            assert_eq!(local.reset(None).unwrap(), remote.reset(None).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_bad_specs_fail_the_same_way() {
+        let (_guard, refused_addr) = refused_socket();
+        let remote_loc = Location::Remote(RemoteConfig {
+            address: refused_addr.to_string(),
+            timeout: Duration::from_secs(5),
+        });
+
+        let zero = BatchSpec {
+            env: EnvSpec::CartPole,
+            count: 0,
+        };
+        let local_zero = open(&zero, &Location::InProcess).err().unwrap();
+        let remote_zero = open(&zero, &remote_loc).err().unwrap();
+        assert_eq!(
+            local_zero,
+            OpenError::Spec(BatchSpecError::Batch(BatchCreateError::Empty))
+        );
+        assert_eq!(local_zero, remote_zero);
+
+        let bad_grid = BatchSpec {
+            env: EnvSpec::GridWorld {
+                grid_size: (4, 4),
+                start_pos: (1, 1),
+                goal_pos: (1, 1),
+                max_steps: 10,
+            },
+            count: 2,
+        };
+        let local_grid = open(&bad_grid, &Location::InProcess).err().unwrap();
+        let remote_grid = open(&bad_grid, &remote_loc).err().unwrap();
+        assert_eq!(
+            local_grid,
+            OpenError::Spec(BatchSpecError::Environment(EnvSpecError::GridWorld(
+                GridWorldError::StartIsGoal,
+            )))
+        );
+        assert_eq!(local_grid, remote_grid);
+    }
+
+    #[test]
+    fn test_connection_failures_are_reported() {
+        let (_guard, refused_addr) = refused_socket();
+        let spec = BatchSpec {
+            env: EnvSpec::CartPole,
+            count: 2,
+        };
+
+        let refused_loc = Location::Remote(RemoteConfig {
+            address: refused_addr.to_string(),
+            timeout: Duration::from_secs(5),
+        });
+        assert_eq!(
+            open(&spec, &refused_loc).err(),
+            Some(OpenError::Connection(ConnectionError::Lost(
+                io::ErrorKind::ConnectionRefused,
+            )))
+        );
+
+        let missing_port = Location::Remote(RemoteConfig {
+            address: "127.0.0.1".to_string(),
+            timeout: Duration::from_secs(5),
+        });
+        assert_eq!(
+            open(&spec, &missing_port).err(),
+            Some(OpenError::Connection(ConnectionError::Lost(
+                io::ErrorKind::InvalidInput,
+            )))
+        );
+    }
+
+    #[test]
+    fn test_open_error_displays_inner_error() {
+        let spec_err =
+            BatchSpecError::Environment(EnvSpecError::GridWorld(GridWorldError::StartIsGoal));
+        let open_spec = OpenError::Spec(spec_err);
+        assert_eq!(open_spec.to_string(), spec_err.to_string());
+        assert!(open_spec.source().is_none());
+
+        let conn_cases = [
+            ConnectionError::Lost(io::ErrorKind::ConnectionRefused),
+            ConnectionError::TimedOut,
+            ConnectionError::Refused {
+                code: RefusalCode::BatchTooLarge,
+                message: "too many environments; request fewer".to_string(),
+            },
+            ConnectionError::InvalidReply,
+        ];
+        for conn_err in conn_cases {
+            let open_conn = OpenError::Connection(conn_err.clone());
+            assert_eq!(open_conn.to_string(), conn_err.to_string());
+            assert!(open_conn.source().is_none());
+        }
+    }
+}

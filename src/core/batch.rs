@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, io};
 
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
@@ -21,12 +21,16 @@ pub trait Batch: Send {
     /// Resets every environment in the batch and returns their first observations.
     /// `Some(seed)` reseeds the batch so that episodes can be repeated. `None` resets each
     /// environment without reseeding it.
-    /// Fails if the batch can no longer be used.
+    /// Fails with [`BatchError::Connection`] if the connection fails. A connection error ends the
+    /// batch, and every later call to `reset` or `step` returns the same error.
     fn reset(&mut self, seed: Option<u64>) -> Result<&[f32], BatchError>;
 
     /// Steps every environment in order with the matching action in `actions`.
     /// Fails if `actions.len()` differs from `env_count()` or any action is outside
     /// `action_space()`, leaving every environment unchanged.
+    /// Fails with [`BatchError::Connection`] if the connection fails. A connection error ends the
+    /// batch, and every later call to `reset` or `step` returns the same error, before checking
+    /// `actions`.
     /// Finished environments are recorded in `final_indices` and `final_observations`, then
     /// reset without a seed so that `observations` holds the start of their next episode.
     fn step(&mut self, actions: &[usize]) -> Result<BatchStep<'_>, BatchError>;
@@ -115,11 +119,58 @@ impl fmt::Display for BatchCreateError {
 
 impl std::error::Error for BatchCreateError {}
 
+/// Errors returned when a remote batch cannot talk to its server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionError {
+    Lost(io::ErrorKind),
+    TimedOut,
+    Refused { code: RefusalCode, message: String },
+    InvalidReply,
+}
+
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectionError::Lost(kind) => {
+                write!(
+                    f,
+                    "connection lost ({kind}); check the server and open a new batch"
+                )
+            }
+            ConnectionError::TimedOut => {
+                write!(
+                    f,
+                    "connection timed out; check the server or raise the timeout and open a new batch"
+                )
+            }
+            ConnectionError::Refused { message, .. } => {
+                if message.is_empty() {
+                    write!(
+                        f,
+                        "server refused the request; check the request and open a new batch"
+                    )
+                } else {
+                    write!(f, "server refused the request: {message}")
+                }
+            }
+            ConnectionError::InvalidReply => {
+                write!(
+                    f,
+                    "server sent an invalid reply; check that client and server match and open a new batch"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConnectionError {}
+
 /// Errors returned when resetting or stepping a [`Batch`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchError {
     WrongActionCount { expected: usize, got: usize },
     InvalidAction { index: usize, action: usize },
+    Connection(ConnectionError),
 }
 
 impl fmt::Display for BatchError {
@@ -137,11 +188,19 @@ impl fmt::Display for BatchError {
                     "invalid action {action} for environment at index {index}; choose one that `action_space` allows"
                 )
             }
+            BatchError::Connection(err) => err.fmt(f),
         }
     }
 }
 
-impl std::error::Error for BatchError {}
+impl std::error::Error for BatchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            BatchError::Connection(err) => err.source(),
+            BatchError::WrongActionCount { .. } | BatchError::InvalidAction { .. } => None,
+        }
+    }
+}
 
 /// Why a server refused a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,5 +756,35 @@ mod tests {
         }
 
         assert_eq!(via_trait.reset(None).unwrap(), direct.reset(None).unwrap());
+    }
+
+    #[test]
+    fn test_batch_connection_error_displays_inner_error() {
+        use std::error::Error;
+
+        let cases = [
+            ConnectionError::Lost(io::ErrorKind::ConnectionReset),
+            ConnectionError::TimedOut,
+            ConnectionError::Refused {
+                code: RefusalCode::ServerFull,
+                message: "limit reached; try again later".to_string(),
+            },
+            ConnectionError::Refused {
+                code: RefusalCode::InvalidRequest,
+                message: String::new(),
+            },
+            ConnectionError::InvalidReply,
+        ];
+
+        for inner in cases {
+            if let ConnectionError::Refused { ref message, .. } = inner
+                && !message.is_empty()
+            {
+                assert!(inner.to_string().contains(message));
+            }
+            let wrapped = BatchError::Connection(inner.clone());
+            assert_eq!(wrapped.to_string(), inner.to_string());
+            assert!(wrapped.source().is_none());
+        }
     }
 }

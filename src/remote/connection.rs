@@ -1,0 +1,202 @@
+use std::{
+    io::{self, Read, Write},
+    net::TcpStream,
+    time::{Duration, Instant},
+};
+
+use crate::core::batch::ConnectionError;
+use crate::remote::protocol::{BatchShape, HEADER_LEN, Header, MessageError, MessageKind};
+
+/// Deadline derived from a timeout, treating overflows as no limit.
+pub(super) enum Deadline {
+    None,
+    At(Instant),
+}
+
+impl Deadline {
+    /// Creates a deadline `timeout` from now, or no limit if `Instant::now() + timeout` overflows.
+    pub(super) fn from_timeout(timeout: Duration) -> Self {
+        match Instant::now().checked_add(timeout) {
+            Some(instant) => Deadline::At(instant),
+            None => Deadline::None,
+        }
+    }
+
+    /// Returns the time remaining before the deadline, or `None` when there is no limit.
+    /// Fails with [`ConnectionError::TimedOut`] once no time is left.
+    pub(super) fn remaining(&self) -> Result<Option<Duration>, ConnectionError> {
+        match self {
+            Deadline::None => Ok(None),
+            Deadline::At(instant) => {
+                let left = instant.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    Err(ConnectionError::TimedOut)
+                } else {
+                    Ok(Some(left))
+                }
+            }
+        }
+    }
+}
+
+/// Converts a socket I/O error into a [`ConnectionError`].
+pub(super) fn map_io_error(err: io::Error) -> ConnectionError {
+    match err.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => ConnectionError::TimedOut,
+        kind => ConnectionError::Lost(kind),
+    }
+}
+
+/// Framed TCP connection that enforces one deadline across each sent or received message.
+pub(super) struct Connection {
+    stream: TcpStream,
+    timeout: Duration,
+}
+
+/// Errors produced while receiving a framed message.
+#[derive(Debug)]
+pub(super) enum ReceiveError {
+    Connection(ConnectionError),
+    Message(MessageError),
+}
+
+impl Connection {
+    /// Wraps `stream` with a per-message `timeout` and turns on `TCP_NODELAY`.
+    /// Fails if enabling `TCP_NODELAY` fails.
+    pub(super) fn new(stream: TcpStream, timeout: Duration) -> io::Result<Self> {
+        stream.set_nodelay(true)?;
+        Ok(Connection { stream, timeout })
+    }
+
+    /// Sends `message` within one deadline across every write call.
+    /// Fails with [`ConnectionError::TimedOut`] if the deadline runs out or
+    /// [`ConnectionError::Lost`] on any other socket error.
+    pub(super) fn send(&mut self, message: &[u8]) -> Result<(), ConnectionError> {
+        let deadline = Deadline::from_timeout(self.timeout);
+        if message.is_empty() {
+            deadline.remaining()?;
+            return Ok(());
+        }
+        let mut written = 0;
+        while written < message.len() {
+            let remaining = deadline.remaining()?;
+            self.stream
+                .set_write_timeout(remaining)
+                .map_err(map_io_error)?;
+            match self.stream.write(&message[written..]) {
+                Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::WriteZero)),
+                Ok(n) => written += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(map_io_error(err)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits without a time limit until at least one byte can be read, without consuming it.
+    /// Fails with [`ConnectionError::Lost`] if the peer closes or the socket errors.
+    pub(super) fn wait_for_message(&mut self) -> Result<(), ConnectionError> {
+        self.stream.set_read_timeout(None).map_err(map_io_error)?;
+        let mut byte = [0u8; 1];
+        loop {
+            match self.stream.peek(&mut byte) {
+                Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::UnexpectedEof)),
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(map_io_error(err)),
+            }
+        }
+    }
+
+    /// Receives one message within a single deadline. Checks that its kind is one of `allowed` and
+    /// that its length is possible before making room for it in `body`.
+    /// Reuses `body`'s allocation across calls. Fails with [`ReceiveError::Connection`] on socket
+    /// or timeout errors and [`ReceiveError::Message`] on an invalid header, a kind that is not allowed or an
+    /// impossible length.
+    pub(super) fn receive(
+        &mut self,
+        allowed: &[MessageKind],
+        shape: Option<&BatchShape>,
+        body: &mut Vec<u8>,
+    ) -> Result<MessageKind, ReceiveError> {
+        let deadline = Deadline::from_timeout(self.timeout);
+        let mut header_bytes = [0u8; HEADER_LEN];
+        self.read_exact_deadline(&mut header_bytes, &deadline)
+            .map_err(ReceiveError::Connection)?;
+
+        let header = Header::decode(&header_bytes).map_err(ReceiveError::Message)?;
+        if !allowed.contains(&header.kind) {
+            return Err(ReceiveError::Message(MessageError::Malformed(
+                "this kind of message is not allowed here; send Open first, then only Reset or Step",
+            )));
+        }
+        header.check_length(shape).map_err(ReceiveError::Message)?;
+
+        body.resize(header.len, 0);
+        self.read_exact_deadline(body, &deadline)
+            .map_err(ReceiveError::Connection)?;
+
+        Ok(header.kind)
+    }
+
+    fn read_exact_deadline(
+        &mut self,
+        mut buf: &mut [u8],
+        deadline: &Deadline,
+    ) -> Result<(), ConnectionError> {
+        while !buf.is_empty() {
+            let remaining = deadline.remaining()?;
+            self.stream
+                .set_read_timeout(remaining)
+                .map_err(map_io_error)?;
+            match self.stream.read(buf) {
+                Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::UnexpectedEof)),
+                Ok(n) => buf = &mut buf[n..],
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(map_io_error(err)),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::TcpListener, thread};
+
+    use super::*;
+
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (far, _) = listener.accept().unwrap();
+        (near, far)
+    }
+
+    #[test]
+    fn test_small_messages_are_not_delayed() {
+        let (near, _far) = connected_pair();
+        assert!(!near.nodelay().unwrap());
+        let conn = Connection::new(near, Duration::from_secs(5)).unwrap();
+        assert!(conn.stream.nodelay().unwrap());
+    }
+
+    #[test]
+    fn test_sending_to_a_slow_reader_times_out() {
+        let (near, mut far) = connected_pair();
+        // The reader always takes something well inside the time limit, but would need far longer
+        // than the limit for the whole message.
+        thread::spawn(move || {
+            let mut chunk = vec![0; 64 * 1024];
+            while matches!(far.read(&mut chunk), Ok(n) if n > 0) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let mut conn = Connection::new(near, Duration::from_millis(300)).unwrap();
+        let start = Instant::now();
+        let result = conn.send(&vec![0; 64 * 1024 * 1024]);
+        assert_eq!(result, Err(ConnectionError::TimedOut));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+}

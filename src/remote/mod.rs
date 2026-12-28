@@ -1,5 +1,4 @@
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only the client and server use this module")
-)]
+pub mod client;
+mod connection;
 mod protocol;
+pub mod server;

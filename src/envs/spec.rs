@@ -122,16 +122,26 @@ impl BatchSpec {
         self.env.build().map_err(BatchSpecError::Environment)
     }
 
-    /// Validates this specification and builds a [`BatchEnv`] containing `count` environments.
-    /// Fails if validation fails or if [`BatchEnv::new`] rejects the built environments.
-    pub fn build(&self) -> Result<BatchEnv, BatchSpecError> {
-        let first = self.validate()?;
+    /// Builds a [`BatchEnv`] of `count` environments whose first is `first`.
+    /// Expects `first` to come from [`Self::validate`], which has checked the count.
+    /// Fails if building another environment fails or if [`BatchEnv::new`] rejects them.
+    pub(crate) fn build_from(
+        &self,
+        first: Box<dyn Environment>,
+    ) -> Result<BatchEnv, BatchSpecError> {
         let mut envs = Vec::with_capacity(self.count);
         envs.push(first);
         for _ in 1..self.count {
             envs.push(self.env.build().map_err(BatchSpecError::Environment)?);
         }
         BatchEnv::new(envs).map_err(BatchSpecError::Batch)
+    }
+
+    /// Validates this specification and builds a [`BatchEnv`] containing `count` environments.
+    /// Fails if validation fails or if [`BatchEnv::new`] rejects the built environments.
+    pub fn build(&self) -> Result<BatchEnv, BatchSpecError> {
+        let first = self.validate()?;
+        self.build_from(first)
     }
 }
 

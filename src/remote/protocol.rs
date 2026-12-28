@@ -49,7 +49,11 @@
 
 use std::fmt;
 
-use crate::core::batch::{BatchStep, RefusalCode};
+use crate::core::{
+    batch::{BatchStep, RefusalCode},
+    environment::Environment,
+    spaces::Space,
+};
 use crate::envs::spec::{BatchSpec, EnvSpec};
 
 pub(super) const VERSION: u32 = 1;
@@ -80,6 +84,17 @@ pub(super) enum MessageKind {
     Stepped = 131,
     Failed = 255,
 }
+
+#[cfg(test)]
+pub(super) const ANY_KIND: &[MessageKind] = &[
+    MessageKind::Open,
+    MessageKind::Reset,
+    MessageKind::Step,
+    MessageKind::Opened,
+    MessageKind::Observations,
+    MessageKind::Stepped,
+    MessageKind::Failed,
+];
 
 impl MessageKind {
     fn from_byte(byte: u8) -> Result<Self, MessageError> {
@@ -207,6 +222,15 @@ impl BatchShape {
             observation_len,
             num_actions,
         })
+    }
+
+    /// Works out the shape of a batch of `env_count` environments like `env`.
+    /// Returns `None` where [`BatchShape::new`] does, or if the action space is not discrete.
+    pub(super) fn for_batch(env_count: usize, env: &dyn Environment) -> Option<Self> {
+        let Space::Discrete(num_actions) = env.action_space() else {
+            return None;
+        };
+        BatchShape::new(env_count, env.observation_len(), num_actions)
     }
 
     /// Returns the number of environments in the batch.
@@ -864,7 +888,7 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
     use super::*;
-    use crate::core::{batch::Batch, spaces::Space};
+    use crate::core::batch::Batch;
 
     struct FixedExamples {
         shape: BatchShape,
