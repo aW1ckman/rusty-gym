@@ -4,7 +4,40 @@ use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
 use crate::core::{environment::Environment, spaces::Space};
 
-/// Steps a group of environments together, reusing buffers and restarting finished episodes.
+/// Interface for stepping a batch of environments together.
+pub trait Batch: Send {
+    /// Returns the number of environments in the batch.
+    fn env_count(&self) -> usize;
+
+    /// Returns the number of values in each environment's observation.
+    fn observation_len(&self) -> usize;
+
+    /// Returns the observation bounds shared by every environment in the batch.
+    fn observation_bounds(&self) -> Space;
+
+    /// Returns the action space shared by every environment in the batch.
+    fn action_space(&self) -> Space;
+
+    /// Resets every environment in the batch and returns their first observations.
+    /// `Some(seed)` reseeds the batch so that episodes can be repeated. `None` resets each
+    /// environment without reseeding it.
+    /// Fails if the batch can no longer be used.
+    fn reset(&mut self, seed: Option<u64>) -> Result<&[f32], BatchError>;
+
+    /// Steps every environment in order with the matching action in `actions`.
+    /// Fails if `actions.len()` differs from `env_count()` or any action is outside
+    /// `action_space()`, leaving every environment unchanged.
+    /// Finished environments are recorded in `final_indices` and `final_observations`, then
+    /// reset without a seed so that `observations` holds the start of their next episode.
+    fn step(&mut self, actions: &[usize]) -> Result<BatchStep<'_>, BatchError>;
+}
+
+/// Steps a group of environments in-process, reusing buffers and restarting finished episodes.
+///
+/// Calling [`Batch::reset`] with `Some(seed)` draws one seed per environment from a single
+/// generator, so batches with neighbouring seeds share no episodes, and never fails.
+/// Calling [`Batch::step`] panics if an environment refuses an action that its own
+/// `action_space` allows.
 pub struct BatchEnv {
     envs: Vec<Box<dyn Environment>>,
     obs_len: usize,
@@ -17,7 +50,7 @@ pub struct BatchEnv {
     final_observations: Vec<f32>,
 }
 
-/// Results from one call to [`BatchEnv::step`].
+/// Results from one call to [`Batch::step`].
 ///
 /// Finished environments are reset immediately, so `observations` holds the first observation of
 /// their next episode. Estimate the value of a truncated episode from `final_observations`, not
@@ -32,12 +65,59 @@ pub struct BatchStep<'a> {
     pub final_observations: &'a [f32],
 }
 
-/// Errors returned when constructing or stepping a [`BatchEnv`].
+/// Errors returned when creating a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchCreateError {
+    Empty,
+    /// Returned from a `BatchSpec` whose count does not fit in a `u32`; `BatchEnv::new` never
+    /// returns this.
+    TooManyEnvironments {
+        count: usize,
+    },
+    UnsupportedActionSpace,
+    MismatchedSpaces {
+        index: usize,
+    },
+}
+
+impl fmt::Display for BatchCreateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BatchCreateError::Empty => {
+                write!(
+                    f,
+                    "batch has no environments; pass at least one environment"
+                )
+            }
+            BatchCreateError::TooManyEnvironments { count } => {
+                write!(
+                    f,
+                    "batch count {count} exceeds the maximum of {}; use at most {} environments",
+                    u32::MAX,
+                    u32::MAX
+                )
+            }
+            BatchCreateError::UnsupportedActionSpace => {
+                write!(
+                    f,
+                    "action space is not discrete; use environments with a `Space::Discrete` action space"
+                )
+            }
+            BatchCreateError::MismatchedSpaces { index } => {
+                write!(
+                    f,
+                    "environment at index {index} has different spaces from environment 0; batch only environments with matching spaces"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for BatchCreateError {}
+
+/// Errors returned when resetting or stepping a [`Batch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchError {
-    Empty,
-    UnsupportedActionSpace,
-    MismatchedSpaces { index: usize },
     WrongActionCount { expected: usize, got: usize },
     InvalidAction { index: usize, action: usize },
 }
@@ -45,24 +125,6 @@ pub enum BatchError {
 impl fmt::Display for BatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BatchError::Empty => {
-                write!(
-                    f,
-                    "batch has no environments; pass at least one environment"
-                )
-            }
-            BatchError::UnsupportedActionSpace => {
-                write!(
-                    f,
-                    "action space is not discrete; use environments with a `Space::Discrete` action space"
-                )
-            }
-            BatchError::MismatchedSpaces { index } => {
-                write!(
-                    f,
-                    "environment at index {index} has different spaces from environment 0; batch only environments with matching spaces"
-                )
-            }
             BatchError::WrongActionCount { expected, got } => {
                 write!(
                     f,
@@ -81,19 +143,40 @@ impl fmt::Display for BatchError {
 
 impl std::error::Error for BatchError {}
 
+pub(crate) fn validate_actions(
+    actions: &[usize],
+    env_count: usize,
+    num_actions: usize,
+) -> Result<(), BatchError> {
+    if actions.len() != env_count {
+        return Err(BatchError::WrongActionCount {
+            expected: env_count,
+            got: actions.len(),
+        });
+    }
+
+    for (index, &action) in actions.iter().enumerate() {
+        if action >= num_actions {
+            return Err(BatchError::InvalidAction { index, action });
+        }
+    }
+
+    Ok(())
+}
+
 impl BatchEnv {
     /// Creates a new batch from `envs` and resets every environment without a seed.
     /// Fails if `envs` is empty, if environment 0 does not have a `Space::Discrete` action space,
     /// or if any later environment has a different `action_space`, `observation_bounds` or
     /// `observation_len` from environment 0.
-    pub fn new(envs: Vec<Box<dyn Environment>>) -> Result<Self, BatchError> {
+    pub fn new(envs: Vec<Box<dyn Environment>>) -> Result<Self, BatchCreateError> {
         if envs.is_empty() {
-            return Err(BatchError::Empty);
+            return Err(BatchCreateError::Empty);
         }
 
         let action_space = envs[0].action_space();
         let Space::Discrete(num_actions) = action_space else {
-            return Err(BatchError::UnsupportedActionSpace);
+            return Err(BatchCreateError::UnsupportedActionSpace);
         };
         let obs_bounds = envs[0].observation_bounds();
         let obs_len = envs[0].observation_len();
@@ -103,7 +186,7 @@ impl BatchEnv {
                 || env.observation_bounds() != obs_bounds
                 || env.observation_len() != obs_len
             {
-                return Err(BatchError::MismatchedSpaces { index });
+                return Err(BatchCreateError::MismatchedSpaces { index });
             }
         }
 
@@ -119,34 +202,11 @@ impl BatchEnv {
             final_indices: Vec::with_capacity(count),
             final_observations: Vec::with_capacity(count * obs_len),
         };
-        batch.reset(None);
+        batch.reset_all(None);
         Ok(batch)
     }
 
-    /// Returns the number of environments in the batch.
-    pub fn env_count(&self) -> usize {
-        self.envs.len()
-    }
-
-    /// Returns the number of values in each environment's observation.
-    pub fn observation_len(&self) -> usize {
-        self.obs_len
-    }
-
-    /// Returns the observation bounds shared by every environment in the batch.
-    pub fn observation_bounds(&self) -> Space {
-        self.envs[0].observation_bounds()
-    }
-
-    /// Returns the action space shared by every environment in the batch.
-    pub fn action_space(&self) -> Space {
-        self.envs[0].action_space()
-    }
-
-    /// Resets every environment in the batch and returns their first observations.
-    /// `Some(seed)` draws one seed per environment from a seeded generator so that the batch can
-    /// be repeated. `None` resets each environment without reseeding it.
-    pub fn reset(&mut self, seed: Option<u64>) -> &[f32] {
+    fn reset_all(&mut self, seed: Option<u64>) -> &[f32] {
         // Draw seeds from one generator instead of using `seed + index`,
         // because batches with neighbouring seeds would share most of their episodes.
         let mut seeds = seed.map(Xoshiro256PlusPlus::seed_from_u64);
@@ -157,26 +217,31 @@ impl BatchEnv {
         }
         &self.observations
     }
+}
 
-    /// Steps every environment in order with the matching action in `actions`.
-    /// Fails if `actions.len()` differs from `env_count()` or any action is outside
-    /// `action_space()`, leaving every environment unchanged.
-    /// Finished environments are recorded in `final_indices` and `final_observations`, then
-    /// reset without a seed so that `observations` holds the start of their next episode.
-    /// Panics if an environment refuses an action that its own `action_space` allows.
-    pub fn step(&mut self, actions: &[usize]) -> Result<BatchStep<'_>, BatchError> {
-        if actions.len() != self.envs.len() {
-            return Err(BatchError::WrongActionCount {
-                expected: self.envs.len(),
-                got: actions.len(),
-            });
-        }
+impl Batch for BatchEnv {
+    fn env_count(&self) -> usize {
+        self.envs.len()
+    }
 
-        for (index, &action) in actions.iter().enumerate() {
-            if action >= self.num_actions {
-                return Err(BatchError::InvalidAction { index, action });
-            }
-        }
+    fn observation_len(&self) -> usize {
+        self.obs_len
+    }
+
+    fn observation_bounds(&self) -> Space {
+        self.envs[0].observation_bounds()
+    }
+
+    fn action_space(&self) -> Space {
+        self.envs[0].action_space()
+    }
+
+    fn reset(&mut self, seed: Option<u64>) -> Result<&[f32], BatchError> {
+        Ok(self.reset_all(seed))
+    }
+
+    fn step(&mut self, actions: &[usize]) -> Result<BatchStep<'_>, BatchError> {
+        validate_actions(actions, self.envs.len(), self.num_actions)?;
 
         self.final_indices.clear();
         self.final_observations.clear();
@@ -311,7 +376,7 @@ mod tests {
             .iter_mut()
             .flat_map(|env| env.reset(Some(seed_rng.random())))
             .collect();
-        assert_eq!(batch.reset(Some(SEED)), expected_init.as_slice());
+        assert_eq!(batch.reset(Some(SEED)).unwrap(), expected_init.as_slice());
 
         let mut saw_partial_finish = false;
         let mut saw_no_finish = false;
@@ -361,7 +426,7 @@ mod tests {
 
         let expected_restart: Vec<f32> =
             singles.iter_mut().flat_map(|env| env.reset(None)).collect();
-        assert_eq!(batch.reset(None), expected_restart.as_slice());
+        assert_eq!(batch.reset(None).unwrap(), expected_restart.as_slice());
 
         assert!(saw_partial_finish, "expected at least one partial finish");
         assert!(saw_no_finish, "expected at least one step with no finish");
@@ -383,7 +448,7 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        used.reset(Some(99));
+        used.reset(Some(99)).unwrap();
         for step_idx in 0..25 {
             let actions: Vec<usize> = (0..COUNT).map(|i| (step_idx + i) % 3).collect();
             used.step(&actions).unwrap();
@@ -396,14 +461,14 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(used.reset(Some(7)), fresh.reset(Some(7)));
+        assert_eq!(used.reset(Some(7)).unwrap(), fresh.reset(Some(7)).unwrap());
 
         for step_idx in 0..500 {
             let actions: Vec<usize> = (0..COUNT).map(|i| (step_idx * 2 + i) % 3).collect();
             assert_eq!(used.step(&actions).unwrap(), fresh.step(&actions).unwrap());
         }
 
-        assert_eq!(used.reset(None), fresh.reset(None));
+        assert_eq!(used.reset(None).unwrap(), fresh.reset(None).unwrap());
     }
 
     #[test]
@@ -419,11 +484,13 @@ mod tests {
 
         let rows_zero: Vec<Vec<f32>> = batch
             .reset(Some(0))
+            .unwrap()
             .chunks_exact(obs_len)
             .map(|row| row.to_vec())
             .collect();
         let rows_one: Vec<Vec<f32>> = batch
             .reset(Some(1))
+            .unwrap()
             .chunks_exact(obs_len)
             .map(|row| row.to_vec())
             .collect();
@@ -458,7 +525,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(batch_a.reset(Some(123)), batch_b.reset(Some(123)));
+        assert_eq!(
+            batch_a.reset(Some(123)).unwrap(),
+            batch_b.reset(Some(123)).unwrap()
+        );
 
         assert_eq!(
             batch_a.step(&[0, 1, 2]),
@@ -490,7 +560,7 @@ mod tests {
             );
         }
 
-        assert_eq!(batch_a.reset(None), batch_b.reset(None));
+        assert_eq!(batch_a.reset(None).unwrap(), batch_b.reset(None).unwrap());
     }
 
     #[test]
@@ -518,7 +588,7 @@ mod tests {
 
     #[test]
     fn test_new_rejects_bad_batches() {
-        assert_eq!(BatchEnv::new(vec![]).err(), Some(BatchError::Empty));
+        assert_eq!(BatchEnv::new(vec![]).err(), Some(BatchCreateError::Empty));
 
         let mut box_action_stub = StubEnv::simple(0.0, 1.0);
         box_action_stub.action_space = Space::Box {
@@ -528,7 +598,7 @@ mod tests {
         };
         assert_eq!(
             BatchEnv::new(vec![Box::new(box_action_stub)]).err(),
-            Some(BatchError::UnsupportedActionSpace)
+            Some(BatchCreateError::UnsupportedActionSpace)
         );
 
         assert_eq!(
@@ -538,7 +608,7 @@ mod tests {
                 Box::new(CartPole::default()),
             ])
             .err(),
-            Some(BatchError::MismatchedSpaces { index: 2 })
+            Some(BatchCreateError::MismatchedSpaces { index: 2 })
         );
 
         let other_bounds = StubEnv::simple(0.0, 2.0);
@@ -549,7 +619,7 @@ mod tests {
         for other in [other_bounds, other_actions, other_len] {
             assert_eq!(
                 BatchEnv::new(vec![Box::new(StubEnv::simple(0.0, 1.0)), Box::new(other)]).err(),
-                Some(BatchError::MismatchedSpaces { index: 1 })
+                Some(BatchCreateError::MismatchedSpaces { index: 1 })
             );
         }
     }
@@ -561,5 +631,60 @@ mod tests {
         stub.outcome = Err(StepError::InvalidAction(0));
         let mut batch = BatchEnv::new(vec![Box::new(stub)]).unwrap();
         let _ = batch.step(&[0]);
+    }
+
+    #[test]
+    fn test_batch_works_through_the_trait() {
+        const COUNT: usize = 3;
+        const SEED: u64 = 17;
+
+        let make_batch = || {
+            BatchEnv::new(
+                (0..COUNT)
+                    .map(|_| Box::new(CartPole::default()) as Box<dyn Environment>)
+                    .collect(),
+            )
+            .unwrap()
+        };
+
+        let mut via_trait: Box<dyn Batch> = Box::new(make_batch());
+        let mut direct = make_batch();
+
+        assert_eq!(via_trait.env_count(), direct.env_count());
+        assert_eq!(via_trait.observation_len(), direct.observation_len());
+        assert_eq!(via_trait.observation_bounds(), direct.observation_bounds());
+        assert_eq!(via_trait.action_space(), direct.action_space());
+
+        assert_eq!(
+            via_trait.reset(Some(SEED)).unwrap(),
+            direct.reset(Some(SEED)).unwrap()
+        );
+
+        assert_eq!(
+            via_trait.step(&[0, 1]),
+            Err(BatchError::WrongActionCount {
+                expected: COUNT,
+                got: 2,
+            })
+        );
+        assert_eq!(via_trait.step(&[0, 1]), direct.step(&[0, 1]));
+        assert_eq!(
+            via_trait.step(&[0, 1, 2]),
+            Err(BatchError::InvalidAction {
+                index: 2,
+                action: 2,
+            })
+        );
+        assert_eq!(via_trait.step(&[0, 1, 2]), direct.step(&[0, 1, 2]));
+
+        for step_idx in 0..300 {
+            let actions = [step_idx % 2, (step_idx + 1) % 2, (step_idx / 2) % 2];
+            assert_eq!(
+                via_trait.step(&actions).unwrap(),
+                direct.step(&actions).unwrap()
+            );
+        }
+
+        assert_eq!(via_trait.reset(None).unwrap(), direct.reset(None).unwrap());
     }
 }
