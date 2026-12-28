@@ -14,6 +14,8 @@ const PADDLESPEED: f32 = 0.02;
 const PADDLEHEIGHT: f32 = 20.0 / 240.0;
 const PADDLEWIDTH: f32 = 0.025;
 const PADDLEMARGIN: f32 = 0.04;
+// A paddle's position is its top edge, so this puts its middle halfway down the court.
+const PADDLESTART: f32 = 0.5 - PADDLEHEIGHT / 2.0;
 
 const MAXSTEPS: usize = 1000;
 const HITREWARD: f32 = 0.1;
@@ -102,7 +104,7 @@ impl Paddle {
     }
 
     fn reset(&mut self) {
-        self.paddle_y = 0.5;
+        self.paddle_y = PADDLESTART;
     }
 
     fn move_paddle(&mut self, action: PongAction) {
@@ -128,7 +130,7 @@ impl Paddle {
 impl Default for Paddle {
     fn default() -> Self {
         Paddle {
-            paddle_y: 0.5,
+            paddle_y: PADDLESTART,
             paddle_x: 0.0,
         }
     }
@@ -447,8 +449,16 @@ mod tests {
         assert_eq!(env.ball_y, 0.5);
         assert!(env.ball_vx == BALLSPEED || env.ball_vx == -BALLSPEED);
         assert!(env.ball_vy >= -BALLSPEED * 0.5 && env.ball_vy < BALLSPEED * 0.5);
-        assert_eq!(env.agent_paddle.paddle_y, 0.5);
-        assert_eq!(env.opp_paddle.paddle_y, 0.5);
+        assert!((env.agent_paddle.get_paddle_centre() - 0.5).abs() < 1e-6);
+        assert!((env.opp_paddle.get_paddle_centre() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_new_paddles_are_centred() {
+        for agent in [true, false] {
+            let paddle = Paddle::new(agent);
+            assert!((paddle.get_paddle_centre() - 0.5).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -579,7 +589,7 @@ mod tests {
                 assert_eq!(res_used.reward, res_fresh.reward);
                 assert_eq!(res_used.terminated, res_fresh.terminated);
                 assert_eq!(res_used.truncated, res_fresh.truncated);
-                if res_used.observation[5] != 0.5 {
+                if res_used.observation[5] != obs_used[5] {
                     opp_moved = true;
                 }
                 step += 1;
