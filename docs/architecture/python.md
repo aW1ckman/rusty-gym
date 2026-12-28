@@ -1,6 +1,6 @@
 # Python bindings
 
-Status: approved, not built yet.
+Status: built.
 
 Python training code can open a batch in its own process or on a server, and use it through NumPy arrays or through Gymnasium. Both ways lead to the same Rust code, so the same seed and actions give the same results as in Rust.
 
@@ -47,6 +47,7 @@ flowchart LR
 |---|---|---|
 | `Batch`, `BatchStep` | `python/src/lib.rs` | Turn NumPy arrays and Python errors into Rust ones and back |
 | `VectorEnv` | `python/py/rusty_gym/gymnasium.py` | Presents a `Batch` as a Gymnasium vector environment |
+| Argument checks | `python/src/arguments.rs` | Turn names, settings and time limits into Rust types |
 | Type hints | `python/py/rusty_gym/_native.pyi` | Describe the compiled classes to editors and type checkers |
 | `Autoreset` | `src/core/batch.rs` | Chooses when a finished environment restarts |
 | Package settings | `pyproject.toml` | Tell pip and uv how to build the package |
@@ -190,23 +191,25 @@ The bindings are a second crate in a Cargo workspace. The root package stays the
 pip install "rusty-gym[gymnasium] @ git+https://github.com/aW1ckman/rusty-gym"
 ```
 
-Without `[gymnasium]`, only NumPy is installed with it. The package needs Python 3.11 or later. The same layout can build ready-made packages later. At that point people will upgrade clients and servers at different times, so the exact version match in the messages should be reconsidered.
+Without `[gymnasium]`, only NumPy is installed with it. The package needs Python 3.11 or later, and Gymnasium 1.1 or later for `VectorEnv`. Before version 1.4, Gymnasium's `RecordEpisodeStatistics` miscounts episodes in same-step mode. The same layout can build ready-made packages later. At that point people will upgrade clients and servers at different times, so the exact version match in the messages should be reconsidered.
 
 ## Measured cost
 
-These figures are the median microseconds for one step of a whole batch of CartPoles. They come from a prototype in a release build on one Linux machine (WSL2), with any server on the same machine.
+These figures are the median microseconds for one step of a whole batch of CartPoles. They come from the release build on one Linux machine (WSL2), with any server on the same machine. The Rust column was measured in an earlier run, so small differences from it mean nothing.
 
 | Environments | Rust | `Batch` | `Batch` on a server | `VectorEnv`, next step | `VectorEnv`, same step |
 |---|---|---|---|---|---|
-| 1 | 0.02 | 0.64 | 36 | | |
-| 256 | 4.3 | 6.6 | 52 | 4.7 | 21.5 |
-| 4,096 | 56 | 74 | 182 | 61 | 375 |
+| 1 | 0.02 | 0.76 | 40 | 0.77 | 1.1 |
+| 256 | 4.3 | 4.7 | 46 | 4.7 | 12 |
+| 4,096 | 56 | 68 | 145 | 66 | 138 |
 
-The `VectorEnv` figures come from a separate run, so small differences from `Batch` mean nothing. The same-step mode is slower in Gymnasium because each finished environment needs its own Python object. The new mode costs in-process Rust callers at most about 0.6 ns for each environment step, close to the variation between identical runs.
+Same-step mode is slower in Gymnasium because each finished environment needs its own Python object. In-process Rust callers pay at most about 0.6 ns for each environment step to have the choice of modes, close to the variation between identical runs.
+
+Gymnasium's `SyncVectorEnv` took about 1,000 µs for 256 of its own CartPoles. Its rules differ slightly from these, so the comparison only shows the scale.
 
 ## Testing
 
-Python tests use pytest and start a real server on a free port. They cover the following.
+Python tests use pytest and start a real server on a free port. A small Rust program, `python/tests/reference.rs`, prints the results that the Python ones must match byte for byte. The tests cover the following.
 
 - The same results as Rust for a fixed seed and actions, for every environment, both restart modes and both locations
 - The `autoreset` property in both modes, in-process and on a server
@@ -218,7 +221,3 @@ Python tests use pytest and start a real server on a free port. They cover the f
 - An import of `rusty_gym` without Gymnasium installed
 
 Rust tests cover the next-step mode in `BatchEnv` and over a connection.
-
-## Effect on the server design
-
-[The server design](server.md) stays as it is, apart from the `autoreset` field, message version 2 and its notes that Python comes later. Those edits belong with the code that makes them true.

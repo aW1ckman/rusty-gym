@@ -11,7 +11,7 @@ This design covers the shared interface, a client, a server and the messages bet
 It leaves out the following.
 
 - Login and encryption. The server listens only on its own machine unless told otherwise. Anyone who can reach an open server can use it, so open it only on a trusted network or reach it through an SSH tunnel.
-- Python. The bindings come next and wrap the Rust interface, so they need no second client.
+- Python. [The bindings](python.md) wrap the Rust interface, so they need no second client.
 - Custom environments on a server. They work in-process, but a server can only build the environments compiled into it.
 - Resuming a batch after a lost connection.
 
@@ -20,7 +20,7 @@ It leaves out the following.
 ```mermaid
 flowchart LR
     trainer["Training code"]
-    python["Python bindings<br/>(later)"]
+    python["Python bindings"]
 
     subgraph library["rusty-gym library"]
         open["open(spec, location)"]
@@ -35,7 +35,7 @@ flowchart LR
         served["BatchEnv<br/>one per connection"]
     end
 
-    python -.-> open
+    python --> open
     trainer --> open
     open --> batch
     batch --> local
@@ -161,7 +161,7 @@ The receiver checks the kind and length of each message before it reserves memor
 
 Each message is built in one buffer and sent with one write, and both ends turn on `TCP_NODELAY`. Without this, a message sent in two parts took 86 ms for each exchange in a test, compared with 38 µs.
 
-The format is written by hand and adds no dependency. The main alternative is gRPC, which would give other languages a ready-made client, but it brings in an asynchronous runtime and generated code. Python will use the Rust client, so nothing planned needs that. The cost is that each new environment with settings needs a few lines to encode and decode them.
+The format is written by hand and adds no dependency. The main alternative is gRPC, which would give other languages a ready-made client, but it brings in an asynchronous runtime and generated code. Python uses the Rust client, so nothing planned needs that. The cost is that each new environment with settings needs a few lines to encode and decode them.
 
 ## Server behaviour
 
@@ -224,6 +224,5 @@ One set of tests runs against both `BatchEnv` and `RemoteBatch`, and checks that
 
 ## Room for later changes
 
-- Python bindings wrap `Box<dyn Batch>`. [Their design](python.md) covers them.
 - Requests are answered in order, so a client could later send one before reading the last reply without a change to the messages.
 - Login and encryption would wrap the connection and leave the messages alone.

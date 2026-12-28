@@ -1,6 +1,6 @@
 # rusty-gym
 
-rusty-gym steps large batches of reinforcement learning environments, for people training agents. Training code uses the same Rust interface whether the environments run inside its own process or on a server. The project is at an early stage, and its interface may still change.
+rusty-gym steps large batches of reinforcement learning environments, for people training agents. Training code in Rust or Python uses the same interface whether the environments run inside its own process or on a server. The project is at an early stage, and its interface may still change.
 
 It includes three environments.
 
@@ -8,7 +8,7 @@ It includes three environments.
 - CartPole, where it balances a pole on a cart
 - Pong, against a scripted opponent
 
-## Step a batch
+## Step a batch from Rust
 
 Add the library to `Cargo.toml`.
 
@@ -46,7 +46,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Observations are one flat slice with a row for each environment. A finished environment restarts within the same step, so `observations` already holds the start of its next episode. The last observation of the old episode is in `final_observations`, and `final_indices` says which environments finished. Use `final_observations` to estimate the value of an episode that was cut off by its step limit.
 
+With `Autoreset::NextStep`, a finished environment waits and restarts on the next step instead. [Restart modes](#restart-modes) explains what that means for training.
+
 The same seed and actions repeat a run exactly on the same build and platform.
+
+## Step a batch from Python
+
+The package is built from source, so it needs [Rust](https://rustup.rs) as well as Python 3.11 or later. Leave out `[gymnasium]` if you only want the NumPy interface.
+
+```bash
+pip install "rusty-gym[gymnasium] @ git+https://github.com/aW1ckman/rusty-gym"
+```
+
+`Batch` takes and returns NumPy arrays, with one row for each environment.
+
+```python
+import numpy as np
+from rusty_gym import Batch
+
+batch = Batch("CartPole", 1024)
+observations = batch.reset(seed=42)
+total_reward = 0.0
+for _ in range(500):
+    actions = (observations[:, 2] > 0).astype(np.int64)  # push towards the lean
+    step = batch.step(actions)
+    total_reward += step.rewards.sum()
+    observations = step.observations
+print("total reward:", total_reward)
+```
+
+`VectorEnv` offers the same environments to code written for Gymnasium, including its wrappers.
+
+```python
+from gymnasium.wrappers.vector import NormalizeObservation
+from rusty_gym.gymnasium import VectorEnv
+
+envs = NormalizeObservation(VectorEnv("CartPole", 1024))
+observations, infos = envs.reset(seed=42)
+actions = envs.action_space.sample()
+observations, rewards, terminated, truncated, infos = envs.step(actions)
+```
+
+GridWorld needs settings, such as `Batch("GridWorld", 64, grid_size=(5, 5), start_pos=(0, 0), goal_pos=(4, 4), max_steps=100)`.
+
+## Restart modes
+
+A batch restarts each finished environment by itself, in one of two ways.
+
+| | Same step | Next step |
+|---|---|---|
+| Rust | `Autoreset::SameStep` | `Autoreset::NextStep` |
+| Python | `autoreset="same_step"` | `autoreset="next_step"` |
+| Default for | `Batch` in Python | `VectorEnv`, as in Gymnasium |
+| When an episode ends | `observations` already holds the start of the next one | `observations` holds the last one of the old episode |
+| On the following step | The environment acts as usual | It ignores its action, restarts, and gives a reward of 0 |
+
+In next-step mode, the rows to skip when training are the previous step's `final_indices`. Those environments restarted instead of acting, so learning from their rows teaches the agent something false. After a call to `reset` there is nothing to skip.
+
+```python
+import numpy as np
+from rusty_gym import Batch
+
+batch = Batch("CartPole", 1024, autoreset="next_step")
+batch.reset(seed=42)
+skip = np.empty(0, dtype=np.int64)
+for _ in range(100):
+    step = batch.step(np.ones(1024, dtype=np.int64))
+    is_transition = np.ones(1024, dtype=bool)
+    is_transition[skip] = False
+    rewards = step.rewards[is_transition]  # learn only from these rows
+    skip = step.final_indices
+```
+
+`VectorEnv` has no `final_indices`. There, the rows to skip are those where the previous step set `terminated` or `truncated`.
 
 ## Use a server
 
@@ -79,6 +151,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+In Python, pass the address as `Batch("CartPole", 1024, address="127.0.0.1:7450")`. `VectorEnv` takes it too.
+
 To accept other machines, give an address.
 
 ```bash
@@ -87,7 +161,7 @@ cargo run --release -- 0.0.0.0:7450
 
 The server has no login or encryption, so do this only on a network you trust. Build the client and server from the same version, because the server refuses a client whose message version differs.
 
-If the connection fails, the batch ends and every later call returns the same error. Open a new batch to carry on.
+If the connection fails, the batch ends and every later call returns the same error, which is a `ConnectionError` in Python. Open a new batch to carry on.
 
 ## Choose between them
 
@@ -100,7 +174,9 @@ Run in-process where you can. A server adds a delay to every step, which matters
 | 4,096 | 57 | 162 |
 | 32,768 | 503 | 1,024 |
 
-[The server design](docs/architecture/server.md) explains how these figures were measured, how the client and server talk, and what the server limits.
+Calling from Python adds about 1 µs to each step of a small batch.
+
+[The server design](docs/architecture/server.md) explains how these figures were measured, how the client and server talk, and what the server limits. [The Python design](docs/architecture/python.md) covers the bindings.
 
 ## Work on the project
 
@@ -110,4 +186,10 @@ cargo test
 
 ```bash
 cargo clippy --all-targets
+```
+
+The Python tests need [uv](https://docs.astral.sh/uv/), which builds the package first.
+
+```bash
+uv run pytest
 ```
