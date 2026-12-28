@@ -127,6 +127,14 @@ def test_episode_statistics_leave_out_restarts(autoreset):
     assert set(env.length_queue) == {20}
 
 
+def test_seed_can_be_a_numpy_integer():
+    env = VectorEnv("CartPole", 2)
+    expected, _ = env.reset(seed=7)
+    observations, _ = env.reset(seed=np.int64(7))
+    np.testing.assert_array_equal(observations, expected)
+    assert env.np_random_seed == 7
+
+
 def test_actions_can_be_a_list():
     env, batch = VectorEnv("CartPole", 2), Batch("CartPole", 2)
     env.reset(seed=1)

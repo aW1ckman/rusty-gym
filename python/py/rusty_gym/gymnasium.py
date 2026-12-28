@@ -69,7 +69,8 @@ class VectorEnv(vector.VectorEnv[NDArray[np.float32], ArrayLike, NDArray[Any]]):
         if options:
             raise ValueError(f"reset options {sorted(options)} are not supported; pass none")
         observations = self._batch.reset(seed)
-        super().reset(seed=seed)
+        # Gymnasium takes only Python's own integers, and `Batch` takes NumPy's as well.
+        super().reset(seed=None if seed is None else int(seed))
         return observations, {}
 
     def step(

@@ -193,6 +193,7 @@ def test_bad_actions_change_nothing(actions, error, message, address):
         (("CartPole", 1), {"autoreset": "never"}, ValueError, "unknown autoreset mode"),
         (("CartPole", 1), {"timeout": -1.0}, ValueError, "timeout is -1"),
         (("CartPole", 1), {"timeout": float("nan")}, ValueError, "timeout is NaN"),
+        (("CartPole", 1), {"timeout": float("inf")}, ValueError, "seconds from 0 to"),
         (("GridWorld", 1), {}, TypeError, 'missing the setting "grid_size"'),
         (("GridWorld", 1), SETTINGS["GridWorld"] | {"gird": 1}, TypeError, 'no setting "gird"'),
         (("GridWorld", 1), SETTINGS["GridWorld"] | {"grid_size": (1, 5)}, ValueError, "at least 2"),
@@ -203,6 +204,7 @@ def test_bad_actions_change_nothing(actions, error, message, address):
             "grid_size is",
         ),
         (("GridWorld", 1), SETTINGS["GridWorld"] | {"grid_size": 5}, TypeError, "grid_size"),
+        (("GridWorld", 1), SETTINGS["GridWorld"] | {"goal_pos": (1,)}, ValueError, "goal_pos is"),
     ],
 )
 def test_bad_arguments_are_rejected(args, settings, error, message):

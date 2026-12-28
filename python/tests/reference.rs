@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         out.extend(step.terminated.iter().map(|&flag| u8::from(flag)));
         out.extend(step.truncated.iter().map(|&flag| u8::from(flag)));
         for &index in step.final_indices {
-            out.extend_from_slice(&(index as i64).to_le_bytes());
+            out.extend_from_slice(&(index as i64).to_ne_bytes());
         }
         write_floats(&mut out, step.final_observations);
     }
@@ -70,6 +70,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn write_floats(out: &mut Vec<u8>, values: &[f32]) {
     for value in values {
-        out.extend_from_slice(&value.to_le_bytes());
+        out.extend_from_slice(&value.to_ne_bytes());
     }
 }

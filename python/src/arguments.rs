@@ -10,7 +10,7 @@ use pyo3::{
 use rusty_gym::{core::batch::Autoreset, envs::spec::EnvSpec};
 
 /// Reads whole numbers from `value`, which `name` describes in errors.
-/// Fails with `ValueError` if a number is negative or too large, and with `TypeError` if `value`
+/// Fails with `ValueError` if a number is negative or too large or a pair has the wrong length, and with `TypeError` if `value`
 /// has the wrong type.
 pub(crate) fn whole_numbers<'py, T>(value: &Bound<'py, PyAny>, name: &str) -> PyResult<T>
 where
@@ -21,9 +21,10 @@ where
         let py = value.py();
         if err.is_instance_of::<PyOverflowError>(py) {
             PyValueError::new_err(format!(
-                "{name} is {value}, which is out of range; use whole numbers from 0 to {}",
-                u64::MAX
+                "{name} is {value}, which is out of range; use whole numbers that are not negative and fit in 64 bits"
             ))
+        } else if err.is_instance_of::<PyValueError>(py) {
+            PyValueError::new_err(format!("{name} is {value}; {}", err.value(py)))
         } else if err.is_instance_of::<PyTypeError>(py) {
             PyTypeError::new_err(format!("{name} has the wrong type; {}", err.value(py)))
         } else {
@@ -57,7 +58,8 @@ pub(crate) fn autoreset_name(autoreset: Autoreset) -> &'static str {
 pub(crate) fn timeout(seconds: f64) -> PyResult<Duration> {
     Duration::try_from_secs_f64(seconds).map_err(|_| {
         PyValueError::new_err(format!(
-            "timeout is {seconds}, which is out of range; use a number of seconds that is 0 or more"
+            "timeout is {seconds}, which is out of range; use a number of seconds from 0 to {}",
+            u64::MAX
         ))
     })
 }
