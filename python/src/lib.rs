@@ -409,6 +409,7 @@ impl Batch {
             | BatchError::WrongActionKind
             | BatchError::NonFiniteAction { .. } => PyValueError::new_err(err.to_string()),
             BatchError::Connection(_) => PyConnectionError::new_err(err.to_string()),
+            BatchError::EnvironmentFailed { message } => PyRuntimeError::new_err(message),
         }
     }
 }

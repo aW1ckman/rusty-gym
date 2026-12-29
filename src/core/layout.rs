@@ -6,9 +6,6 @@ mod private {
     pub trait LayoutSealed {}
     pub trait SinglePart: LayoutSealed {}
     pub trait ActionSealed {}
-}
-
-pub(crate) mod sealed {
     pub trait PartStoreSealed {}
 }
 
@@ -21,17 +18,21 @@ pub struct Discrete;
 /// Marker for a continuous action space.
 pub struct Continuous;
 
+/// Marker for an action or observation whose types are known only at run time, from its spaces.
+pub struct Dynamic;
+
 /// Describes the memory layout of an environment's observation.
 ///
-/// Implemented only for `Array<f32>`, `Array<u8>`, `Discrete`, and tuples of two to four of them.
+/// Implemented only for `Array<f32>`, `Array<u8>`, `Discrete`, tuples of two to four of them, and
+/// [`Dynamic`].
 pub trait Layout: private::LayoutSealed + 'static {
     /// What an environment writes into for one row, such as `&mut [f32]`.
     type Row<'a>;
     /// Backing storage for one or more rows.
     type Store: Send + PartStore;
 
-    /// Allocates zeroed storage for `rows` rows whose part lengths are given by `lens`.
-    fn store(rows: usize, lens: &[usize]) -> Self::Store;
+    /// Allocates zeroed storage for `rows` rows whose parts are described by `parts`.
+    fn store(rows: usize, parts: &[Part]) -> Self::Store;
 
     /// Borrows row `row` for writing.
     fn row<'a>(store: &'a mut Self::Store, lens: &[usize], row: usize) -> Self::Row<'a>;
@@ -53,9 +54,9 @@ impl private::SinglePart for Array<u8> {}
 impl private::LayoutSealed for Discrete {}
 impl private::SinglePart for Discrete {}
 
-impl sealed::PartStoreSealed for Vec<f32> {}
-impl sealed::PartStoreSealed for Vec<u8> {}
-impl sealed::PartStoreSealed for Vec<u32> {}
+impl private::PartStoreSealed for Vec<f32> {}
+impl private::PartStoreSealed for Vec<u8> {}
+impl private::PartStoreSealed for Vec<u32> {}
 
 impl PartStore for Vec<f32> {
     fn part(&self, index: usize) -> PartData<'_> {
@@ -91,8 +92,8 @@ impl Layout for Array<f32> {
     type Row<'a> = &'a mut [f32];
     type Store = Vec<f32>;
 
-    fn store(rows: usize, lens: &[usize]) -> Vec<f32> {
-        vec![0.0; rows * lens[0]]
+    fn store(rows: usize, parts: &[Part]) -> Vec<f32> {
+        vec![0.0; rows * parts[0].space.len()]
     }
 
     #[inline]
@@ -121,8 +122,8 @@ impl Layout for Array<u8> {
     type Row<'a> = &'a mut [u8];
     type Store = Vec<u8>;
 
-    fn store(rows: usize, lens: &[usize]) -> Vec<u8> {
-        vec![0; rows * lens[0]]
+    fn store(rows: usize, parts: &[Part]) -> Vec<u8> {
+        vec![0; rows * parts[0].space.len()]
     }
 
     #[inline]
@@ -151,7 +152,7 @@ impl Layout for Discrete {
     type Row<'a> = &'a mut u32;
     type Store = Vec<u32>;
 
-    fn store(rows: usize, _lens: &[usize]) -> Vec<u32> {
+    fn store(rows: usize, _parts: &[Part]) -> Vec<u32> {
         vec![0; rows]
     }
 
@@ -179,7 +180,7 @@ macro_rules! impl_tuple_layout {
     ($count:literal; $(($ty:ident, $idx:tt)),+) => {
         impl<$($ty: Layout + private::SinglePart),+> private::LayoutSealed for ($($ty,)+) {}
 
-        impl<$($ty: PartStore + Send),+> sealed::PartStoreSealed for ($($ty,)+) {}
+        impl<$($ty: PartStore + Send),+> private::PartStoreSealed for ($($ty,)+) {}
 
         impl<$($ty: PartStore + Send),+> PartStore for ($($ty,)+) {
             fn part(&self, index: usize) -> PartData<'_> {
@@ -197,8 +198,8 @@ macro_rules! impl_tuple_layout {
             type Row<'a> = ($($ty::Row<'a>,)+);
             type Store = ($($ty::Store,)+);
 
-            fn store(rows: usize, lens: &[usize]) -> Self::Store {
-                ($($ty::store(rows, &lens[$idx..]),)+)
+            fn store(rows: usize, parts: &[Part]) -> Self::Store {
+                ($($ty::store(rows, &parts[$idx..]),)+)
             }
 
             #[inline]
@@ -227,6 +228,225 @@ impl_tuple_layout!(2; (A, 0), (B, 1));
 impl_tuple_layout!(3; (A, 0), (B, 1), (C, 2));
 impl_tuple_layout!(4; (A, 0), (B, 1), (C, 2), (D, 3));
 
+#[derive(Debug, Clone, PartialEq)]
+enum PartStorage {
+    Real { values: Vec<f32>, row_len: usize },
+    Byte { values: Vec<u8>, row_len: usize },
+    Discrete(Vec<u32>),
+}
+
+/// Part kind and row length used when pre-allocating a [`DynamicStore`] for decoded replies.
+pub(crate) enum PartKind {
+    Real(usize),
+    Byte(usize),
+    Discrete,
+}
+
+/// Mutable handle to one part's vector inside a [`DynamicStore`], for decoding in place.
+pub(crate) enum PartVecMut<'a> {
+    Real(&'a mut Vec<f32>),
+    Byte(&'a mut Vec<u8>),
+    Discrete(&'a mut Vec<u32>),
+}
+
+/// Storage for [`Dynamic`] observations, and for the replies that a client decodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynamicStore {
+    parts: Vec<PartStorage>,
+}
+
+impl DynamicStore {
+    /// Creates an empty store with room for `rows` rows of each part.
+    pub(crate) fn with_capacity(rows: usize, parts: impl IntoIterator<Item = PartKind>) -> Self {
+        let parts = parts
+            .into_iter()
+            .map(|part| match part {
+                PartKind::Real(row_len) => PartStorage::Real {
+                    values: Vec::with_capacity(rows * row_len),
+                    row_len,
+                },
+                PartKind::Byte(row_len) => PartStorage::Byte {
+                    values: Vec::with_capacity(rows * row_len),
+                    row_len,
+                },
+                PartKind::Discrete => PartStorage::Discrete(Vec::with_capacity(rows)),
+            })
+            .collect();
+        DynamicStore { parts }
+    }
+
+    pub(crate) fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    pub(crate) fn parts_mut(&mut self) -> impl Iterator<Item = PartVecMut<'_>> {
+        self.parts.iter_mut().map(|part| match part {
+            PartStorage::Real { values, .. } => PartVecMut::Real(values),
+            PartStorage::Byte { values, .. } => PartVecMut::Byte(values),
+            PartStorage::Discrete(values) => PartVecMut::Discrete(values),
+        })
+    }
+}
+
+/// One row of a [`DynamicStore`], for writing.
+#[derive(Debug)]
+pub struct DynamicRow<'a> {
+    store: &'a mut DynamicStore,
+    row: usize,
+}
+
+impl DynamicRow<'_> {
+    /// Returns the number of observation parts in this row.
+    pub fn part_count(&self) -> usize {
+        self.store.parts.len()
+    }
+
+    /// Returns the values of part `index` in this row for writing.
+    /// Panics if `index` is not below `part_count`.
+    pub fn part(&mut self, index: usize) -> PartMut<'_> {
+        let count = self.store.parts.len();
+        let Some(part) = self.store.parts.get_mut(index) else {
+            panic!("part index {index} out of bounds for {count}-part row");
+        };
+        let row = self.row;
+        match part {
+            PartStorage::Real { values, row_len } => {
+                PartMut::Real(&mut values[row * *row_len..(row + 1) * *row_len])
+            }
+            PartStorage::Byte { values, row_len } => {
+                PartMut::Byte(&mut values[row * *row_len..(row + 1) * *row_len])
+            }
+            PartStorage::Discrete(values) => PartMut::Discrete(&mut values[row]),
+        }
+    }
+}
+
+/// The values of one part in one row, for writing.
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub enum PartMut<'a> {
+    Real(&'a mut [f32]),
+    Byte(&'a mut [u8]),
+    Discrete(&'a mut u32),
+}
+
+impl private::LayoutSealed for Dynamic {}
+impl private::PartStoreSealed for DynamicStore {}
+
+impl PartStore for DynamicStore {
+    fn part(&self, index: usize) -> PartData<'_> {
+        let Some(part) = self.parts.get(index) else {
+            panic!(
+                "part index {index} out of bounds for {}-part store",
+                self.parts.len()
+            );
+        };
+        match part {
+            PartStorage::Real { values, .. } => PartData::Real(values),
+            PartStorage::Byte { values, .. } => PartData::Byte(values),
+            PartStorage::Discrete(values) => PartData::Discrete(values),
+        }
+    }
+}
+
+impl Layout for Dynamic {
+    type Row<'a> = DynamicRow<'a>;
+    type Store = DynamicStore;
+
+    fn store(rows: usize, parts: &[Part]) -> DynamicStore {
+        let parts = parts
+            .iter()
+            .map(|part| match part.space {
+                Space::Real { .. } => {
+                    let row_len = part.space.len();
+                    PartStorage::Real {
+                        values: vec![0.0; rows * row_len],
+                        row_len,
+                    }
+                }
+                Space::Byte { .. } => {
+                    let row_len = part.space.len();
+                    PartStorage::Byte {
+                        values: vec![0; rows * row_len],
+                        row_len,
+                    }
+                }
+                Space::Discrete(_) => PartStorage::Discrete(vec![0; rows]),
+            })
+            .collect();
+        DynamicStore { parts }
+    }
+
+    #[inline]
+    fn row<'a>(store: &'a mut DynamicStore, _lens: &[usize], row: usize) -> DynamicRow<'a> {
+        DynamicRow { store, row }
+    }
+
+    #[inline]
+    fn clear(store: &mut DynamicStore) {
+        for part in &mut store.parts {
+            match part {
+                PartStorage::Real { values, .. } => values.clear(),
+                PartStorage::Byte { values, .. } => values.clear(),
+                PartStorage::Discrete(values) => values.clear(),
+            }
+        }
+    }
+
+    #[inline]
+    fn push(to: &mut DynamicStore, from: &DynamicStore, _lens: &[usize], row: usize) {
+        assert_eq!(
+            to.parts.len(),
+            from.parts.len(),
+            "cannot push between dynamic stores with different part counts"
+        );
+        for (dst, src) in to.parts.iter_mut().zip(&from.parts) {
+            match (dst, src) {
+                (
+                    PartStorage::Real {
+                        values: dst,
+                        row_len: dst_len,
+                    },
+                    PartStorage::Real {
+                        values: src,
+                        row_len: src_len,
+                    },
+                ) => {
+                    assert_eq!(
+                        dst_len, src_len,
+                        "cannot push between dynamic stores with different part lengths"
+                    );
+                    dst.extend_from_slice(&src[row * *src_len..(row + 1) * *src_len]);
+                }
+                (
+                    PartStorage::Byte {
+                        values: dst,
+                        row_len: dst_len,
+                    },
+                    PartStorage::Byte {
+                        values: src,
+                        row_len: src_len,
+                    },
+                ) => {
+                    assert_eq!(
+                        dst_len, src_len,
+                        "cannot push between dynamic stores with different part lengths"
+                    );
+                    dst.extend_from_slice(&src[row * *src_len..(row + 1) * *src_len]);
+                }
+                (PartStorage::Discrete(dst), PartStorage::Discrete(src)) => {
+                    dst.push(src[row]);
+                }
+                _ => panic!("cannot push between dynamic stores with different part types"),
+            }
+        }
+    }
+
+    fn matches(spaces: &[Space]) -> bool {
+        !spaces.is_empty()
+    }
+}
+
 /// The values of one part for every row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -247,8 +467,8 @@ impl PartData<'_> {
 }
 
 /// Lets a caller read any store part by part.
-/// Implemented by each [`Layout::Store`] and by the remote client's buffers.
-pub trait PartStore: sealed::PartStoreSealed + Sync {
+/// Implemented only by each [`Layout::Store`].
+pub trait PartStore: private::PartStoreSealed + Sync {
     /// Returns the flat slice of values for part `index` across all rows.
     fn part(&self, index: usize) -> PartData<'_>;
 }
@@ -355,9 +575,17 @@ pub enum Actions<'a> {
     Continuous(&'a [f32]),
 }
 
+/// One environment's action.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum DynamicAction<'a> {
+    Discrete(u32),
+    Continuous(&'a [f32]),
+}
+
 /// Describes the type of action an environment accepts.
 ///
-/// Implemented only for [`Discrete`] and [`Continuous`].
+/// Implemented only for [`Discrete`], [`Continuous`] and [`Dynamic`].
 pub trait ActionKind: private::ActionSealed + 'static {
     /// What `Environment::step_into` receives for one environment.
     type Value<'a>: Copy;
@@ -385,6 +613,7 @@ pub trait ActionKind: private::ActionSealed + 'static {
 
 impl private::ActionSealed for Discrete {}
 impl private::ActionSealed for Continuous {}
+impl private::ActionSealed for Dynamic {}
 
 impl ActionKind for Discrete {
     type Value<'a> = u32;
@@ -453,6 +682,57 @@ impl ActionKind for Continuous {
     }
 }
 
+impl ActionKind for Dynamic {
+    type Value<'a> = DynamicAction<'a>;
+    type Buffer = Vec<f32>;
+    type Prepared<'a> = Actions<'a>;
+
+    fn matches(space: &ActionSpace) -> bool {
+        matches!(
+            space,
+            ActionSpace::Discrete(_) | ActionSpace::Continuous { .. }
+        )
+    }
+
+    fn buffer(count: usize, space: &ActionSpace) -> Vec<f32> {
+        match space {
+            ActionSpace::Discrete(_) => Vec::new(),
+            ActionSpace::Continuous { .. } => Continuous::buffer(count, space),
+        }
+    }
+
+    #[inline]
+    fn prepare<'a>(
+        actions: Actions<'a>,
+        space: &ActionSpace,
+        buffer: &'a mut Vec<f32>,
+    ) -> Actions<'a> {
+        match space {
+            ActionSpace::Discrete(_) => {
+                let Actions::Discrete(values) = actions else {
+                    unreachable!("validate_actions rejects continuous actions for a discrete batch")
+                };
+                Actions::Discrete(values)
+            }
+            ActionSpace::Continuous { .. } => {
+                Actions::Continuous(Continuous::prepare(actions, space, buffer))
+            }
+        }
+    }
+
+    #[inline]
+    fn get<'a>(prepared: Self::Prepared<'a>, action_len: usize, row: usize) -> Self::Value<'a> {
+        match prepared {
+            Actions::Discrete(values) => {
+                DynamicAction::Discrete(Discrete::get(values, action_len, row))
+            }
+            Actions::Continuous(values) => {
+                DynamicAction::Continuous(Continuous::get(values, action_len, row))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,7 +768,7 @@ mod tests {
         ));
 
         let lens = [4, 1, 2];
-        let mut store = Mixed::store(2, &lens);
+        let mut store = Mixed::store(2, &space.parts);
         let (img, dir, state) = Mixed::row(&mut store, &lens, 0);
         img.copy_from_slice(&[1, 2, 3, 4]);
         *dir = 2;
@@ -505,7 +785,7 @@ mod tests {
         assert_eq!(obs.f32("state"), &[0.5, -0.5, 1.0, -1.0]);
         assert_eq!(obs.part("missing"), None);
 
-        let mut finals = Mixed::store(2, &lens);
+        let mut finals = Mixed::store(2, &space.parts);
         Mixed::clear(&mut finals);
         Mixed::push(&mut finals, &store, &lens, 1);
         let final_obs = Observations::new(&space, &finals);
@@ -513,6 +793,116 @@ mod tests {
         assert_eq!(final_obs.discrete("dir"), &[3]);
         assert_eq!(final_obs.f32("state"), &[1.0, -1.0]);
         assert_ne!(obs, final_obs);
+    }
+
+    #[test]
+    fn test_dynamic_layout_stores_and_reads_parts() {
+        let space = ObservationSpace::new([
+            (
+                "image",
+                Space::Byte {
+                    shape: vec![2, 2],
+                    low: vec![0],
+                    high: vec![255],
+                },
+            ),
+            ("dir", Space::Discrete(4)),
+            (
+                "state",
+                Space::Real {
+                    shape: vec![2],
+                    low: vec![-1.0],
+                    high: vec![1.0],
+                    labels: vec![],
+                },
+            ),
+        ]);
+        let spaces: Vec<Space> = space.parts.iter().map(|p| p.space.clone()).collect();
+        assert!(<Dynamic as Layout>::matches(&spaces));
+        assert!(!<Dynamic as Layout>::matches(&[]));
+
+        let lens = [4, 1, 2];
+        let mut store = Dynamic::store(2, &space.parts);
+        {
+            let mut row = Dynamic::row(&mut store, &lens, 0);
+            assert_eq!(row.part_count(), 3);
+            let PartMut::Byte(img) = row.part(0) else {
+                panic!("expected byte part");
+            };
+            img.copy_from_slice(&[1, 2, 3, 4]);
+            let PartMut::Discrete(dir) = row.part(1) else {
+                panic!("expected discrete part");
+            };
+            *dir = 2;
+            let PartMut::Real(state) = row.part(2) else {
+                panic!("expected real part");
+            };
+            state.copy_from_slice(&[0.5, -0.5]);
+        }
+        {
+            let mut row = Dynamic::row(&mut store, &lens, 1);
+            let PartMut::Byte(img) = row.part(0) else {
+                panic!("expected byte part");
+            };
+            img.copy_from_slice(&[5, 6, 7, 8]);
+            let PartMut::Discrete(dir) = row.part(1) else {
+                panic!("expected discrete part");
+            };
+            *dir = 3;
+            let PartMut::Real(state) = row.part(2) else {
+                panic!("expected real part");
+            };
+            state.copy_from_slice(&[1.0, -1.0]);
+        }
+
+        let obs = Observations::new(&space, &store);
+        assert_eq!(obs.u8("image"), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(obs.discrete("dir"), &[2, 3]);
+        assert_eq!(obs.f32("state"), &[0.5, -0.5, 1.0, -1.0]);
+        assert_eq!(obs.part("missing"), None);
+
+        let mut finals = Dynamic::store(2, &space.parts);
+        Dynamic::clear(&mut finals);
+        let cleared = Observations::new(&space, &finals);
+        assert_eq!(cleared.u8("image"), &[]);
+        assert_eq!(cleared.discrete("dir"), &[]);
+        assert_eq!(cleared.f32("state"), &[]);
+
+        Dynamic::push(&mut finals, &store, &lens, 1);
+        let final_obs = Observations::new(&space, &finals);
+        assert_eq!(final_obs.u8("image"), &[5, 6, 7, 8]);
+        assert_eq!(final_obs.discrete("dir"), &[3]);
+        assert_eq!(final_obs.f32("state"), &[1.0, -1.0]);
+        assert_ne!(obs, final_obs);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn test_dynamic_row_part_out_of_bounds_panics() {
+        let space = ObservationSpace::new([
+            ("dir", Space::Discrete(4)),
+            (
+                "state",
+                Space::Real {
+                    shape: vec![2],
+                    low: vec![-1.0],
+                    high: vec![1.0],
+                    labels: vec![],
+                },
+            ),
+        ]);
+        let lens = [1, 2];
+        let mut store = Dynamic::store(1, &space.parts);
+        let mut row = Dynamic::row(&mut store, &lens, 0);
+        let _ = row.part(2);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn test_dynamic_store_part_out_of_bounds_panics() {
+        let space = ObservationSpace::single("dir", Space::Discrete(4));
+        let store = Dynamic::store(1, &space.parts);
+        let _ = store.part(1);
     }
 
     #[test]

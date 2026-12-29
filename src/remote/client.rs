@@ -9,7 +9,7 @@ use crate::core::{
         Autoreset, Batch, BatchError, BatchStep, ConnectionError, EnvDescription, RefusalCode,
         validate_actions,
     },
-    layout::{Actions, Observations},
+    layout::{Actions, DynamicStore, Observations},
     spaces::{ActionSpace, ObservationSpace},
 };
 use crate::envs::{
@@ -19,9 +19,9 @@ use crate::envs::{
 use crate::remote::{
     connection::{Connection, Deadline, ReceiveError, map_io_error},
     protocol::{
-        BatchShape, MAX_CLIENT_REPLY, MessageError, MessageKind, OpenRequest, PartBuffers, Refusal,
-        StepBuffers, decode_failed, decode_listing, decode_observations, decode_opened,
-        decode_stepped, encode_list, encode_open, encode_reset, encode_step,
+        BatchShape, MAX_CLIENT_REPLY, MessageError, MessageKind, OpenRequest, Refusal, StepBuffers,
+        decode_failed, decode_listing, decode_observations, decode_opened, decode_stepped,
+        encode_list, encode_open, encode_reset, encode_step,
     },
 };
 
@@ -51,7 +51,7 @@ pub(crate) struct RemoteBatch {
     state: Result<Connection, ConnectionError>,
     wire_out: Vec<u8>,
     wire_in: Vec<u8>,
-    observations: PartBuffers,
+    observations: DynamicStore,
     step_buffers: StepBuffers,
 }
 
@@ -220,7 +220,7 @@ impl RemoteBatch {
             version: opened.env_version,
             settings: opened.settings,
         };
-        let observations = PartBuffers::new(&shape);
+        let observations = shape.part_store();
         let step_buffers = StepBuffers::new(&shape);
 
         Ok(RemoteBatch {
