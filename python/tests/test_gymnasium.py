@@ -29,7 +29,7 @@ def test_results_match_the_batch(env, autoreset, address):
 
     finished = 0
     for step_idx in range(500):
-        actions = (step_idx * 2 + step_idx // 5 + np.arange(count)) % batch.action_count
+        actions = (step_idx * 2 + step_idx // 5 + np.arange(count)) % batch.action_space.n
         assert actions in vector_env.action_space
         observations, rewards, terminated, truncated, infos = vector_env.step(actions)
         expected = batch.step(actions)
@@ -40,12 +40,29 @@ def test_results_match_the_batch(env, autoreset, address):
         assert observations in vector_env.observation_space
 
         finished += len(expected.final_indices)
-        if autoreset == "same_step" and len(expected.final_indices):
-            rows = infos["final_obs"][infos["_final_obs"]]
-            np.testing.assert_array_equal(np.stack(rows), expected.final_observations)
-            np.testing.assert_array_equal(
-                np.flatnonzero(infos["_final_obs"]), expected.final_indices
-            )
+        if len(expected.final_indices):
+            assert "episode" not in infos
+            expected_mask = expected.terminated | expected.truncated
+            expected_returns = np.zeros(count, dtype=np.float32)
+            expected_returns[expected.final_indices] = expected.final_returns
+            expected_lengths = np.zeros(count, dtype=np.int64)
+            expected_lengths[expected.final_indices] = expected.final_lengths
+
+            assert infos["episode_return"].dtype == np.float32
+            assert infos["episode_length"].dtype == np.int64
+            np.testing.assert_array_equal(infos["episode_return"], expected_returns)
+            np.testing.assert_array_equal(infos["_episode_return"], expected_mask)
+            np.testing.assert_array_equal(infos["episode_length"], expected_lengths)
+            np.testing.assert_array_equal(infos["_episode_length"], expected_mask)
+
+            if autoreset == "same_step":
+                rows = infos["final_obs"][infos["_final_obs"]]
+                np.testing.assert_array_equal(np.stack(rows), expected.final_observations)
+                np.testing.assert_array_equal(
+                    np.flatnonzero(infos["_final_obs"]), expected.final_indices
+                )
+            else:
+                assert "final_obs" not in infos
         else:
             assert infos == {}
     assert finished > count
@@ -69,7 +86,13 @@ def test_final_infos_have_the_layout_of_gymnasium():
             vector_kwargs={"autoreset_mode": AutoresetMode.SAME_STEP},
         )
     )
-    assert ours.keys() == theirs.keys()
+    assert ours.keys() == theirs.keys() | {
+        "episode_return",
+        "_episode_return",
+        "episode_length",
+        "_episode_length",
+    }
+    assert "episode" not in ours
     for infos in (ours, theirs):
         assert infos["final_info"] == {}
         assert infos["final_obs"].shape == (3,)
@@ -210,3 +233,186 @@ except ImportError as err:
 """
     result = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True)
     assert b"install rusty-gym with the gymnasium extra" in result.stdout
+
+
+@pytest.mark.parametrize("autoreset", ["same_step", "next_step"])
+def test_mixed_vector_env_spaces_and_steps(autoreset, custom_address):
+    count = 2
+    env = VectorEnv("Mixed", count, address=custom_address, autoreset=autoreset)
+    batch = Batch("Mixed", count, address=custom_address, autoreset=autoreset)
+
+    obs_space = env.single_observation_space
+    assert isinstance(obs_space, gymnasium.spaces.Dict)
+    assert obs_space.spaces.keys() == {"image", "direction", "state"}
+    assert isinstance(obs_space["image"], gymnasium.spaces.Box)
+    assert obs_space["image"].shape == (2, 3, 2)
+    assert obs_space["image"].dtype == np.uint8
+    assert isinstance(obs_space["direction"], gymnasium.spaces.Discrete)
+    assert obs_space["direction"].n == 4
+    assert isinstance(obs_space["state"], gymnasium.spaces.Box)
+    assert obs_space["state"].shape == (2,)
+    assert obs_space["state"].dtype == np.float32
+    assert isinstance(env.single_action_space, gymnasium.spaces.Discrete)
+    assert env.single_action_space.n == 3
+
+    observations, infos = env.reset(seed=1)
+    expected_reset = batch.reset(seed=1)
+    assert infos == {}
+    assert observations in env.observation_space
+    for key in ("image", "direction", "state"):
+        np.testing.assert_array_equal(observations[key], expected_reset[key])
+
+    actions = np.array([2, 0], dtype=np.int64)
+    saw_finish = False
+    for _ in range(8):
+        observations, rewards, terminated, truncated, infos = env.step(actions)
+        expected = batch.step(actions)
+        assert observations in env.observation_space
+        for key in ("image", "direction", "state"):
+            np.testing.assert_array_equal(observations[key], expected.observations[key])
+        np.testing.assert_array_equal(rewards, expected.rewards)
+        np.testing.assert_array_equal(terminated, expected.terminated)
+        np.testing.assert_array_equal(truncated, expected.truncated)
+
+        if len(expected.final_indices):
+            saw_finish = True
+            assert "episode" not in infos
+            finished_mask = terminated | truncated
+            expected_returns = np.zeros(count, dtype=np.float32)
+            expected_returns[expected.final_indices] = expected.final_returns
+            expected_lengths = np.zeros(count, dtype=np.int64)
+            expected_lengths[expected.final_indices] = expected.final_lengths
+            np.testing.assert_array_equal(infos["episode_return"], expected_returns)
+            np.testing.assert_array_equal(infos["_episode_return"], finished_mask)
+            np.testing.assert_array_equal(infos["episode_length"], expected_lengths)
+            np.testing.assert_array_equal(infos["_episode_length"], finished_mask)
+
+            if autoreset == "same_step":
+                assert infos["final_obs"].shape == (count,)
+                for idx in range(count):
+                    if finished_mask[idx]:
+                        pos = int(np.flatnonzero(expected.final_indices == idx)[0])
+                        final_entry = infos["final_obs"][idx]
+                        assert isinstance(final_entry, dict)
+                        assert final_entry in env.single_observation_space
+                        for key in ("image", "direction", "state"):
+                            np.testing.assert_array_equal(
+                                final_entry[key], expected.final_observations[key][pos]
+                            )
+                    else:
+                        assert infos["final_obs"][idx] is None
+            else:
+                assert "final_obs" not in infos
+        else:
+            assert infos == {}
+
+    assert saw_finish
+    env.close()
+    batch.close()
+
+
+@pytest.mark.parametrize("autoreset", ["same_step", "next_step"])
+def test_continuous_vector_env_spaces_and_steps(autoreset, custom_address):
+    count = 3
+    env = VectorEnv("Continuous", count, address=custom_address, autoreset=autoreset)
+    batch = Batch("Continuous", count, address=custom_address, autoreset=autoreset)
+
+    assert isinstance(env.single_observation_space, gymnasium.spaces.Box)
+    assert env.single_observation_space.shape == (2,)
+    assert env.single_observation_space.dtype == np.float32
+    assert isinstance(env.single_action_space, gymnasium.spaces.Box)
+    assert env.single_action_space.shape == (2,)
+    assert env.single_action_space.dtype == np.float32
+    np.testing.assert_array_equal(
+        env.single_action_space.low, np.array([-1.0, -2.0], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(
+        env.single_action_space.high, np.array([2.0, 3.0], dtype=np.float32)
+    )
+
+    observations, infos = env.reset(seed=1)
+    np.testing.assert_array_equal(observations, batch.reset(seed=1))
+    assert infos == {}
+    assert observations in env.observation_space
+
+    # Sampled actions from Gymnasium's action space work directly.
+    sampled = env.action_space.sample()
+    obs_s, rew_s, term_s, trunc_s, _ = env.step(sampled)
+    exp_s = batch.step(sampled)
+    np.testing.assert_array_equal(obs_s, exp_s.observations)
+    np.testing.assert_array_equal(rew_s, exp_s.rewards)
+    np.testing.assert_array_equal(term_s, exp_s.terminated)
+    np.testing.assert_array_equal(trunc_s, exp_s.truncated)
+
+    # Out-of-bounds finite actions are clamped and trigger episode finishes.
+    actions = np.array([[5.0, 10.0], [0.0, -5.0], [2.0, 1.0]], dtype=np.float32)
+    saw_finish = False
+    for _ in range(8):
+        observations, rewards, terminated, truncated, infos = env.step(actions)
+        expected = batch.step(actions)
+        np.testing.assert_array_equal(observations, expected.observations)
+        np.testing.assert_array_equal(rewards, expected.rewards)
+        if len(expected.final_indices):
+            saw_finish = True
+            assert "episode" not in infos
+            if autoreset == "same_step":
+                rows = infos["final_obs"][infos["_final_obs"]]
+                np.testing.assert_array_equal(np.stack(rows), expected.final_observations)
+    assert saw_finish
+    env.close()
+    batch.close()
+
+
+@pytest.mark.parametrize(
+    "autoreset",
+    [
+        pytest.param(
+            "same_step",
+            marks=pytest.mark.skipif(
+                GYMNASIUM_VERSION < (1, 4), reason="Gymnasium miscounts this mode before 1.4"
+            ),
+        ),
+        "next_step",
+    ],
+)
+def test_custom_envs_with_record_episode_statistics(autoreset, custom_address):
+    mixed = wrappers.RecordEpisodeStatistics(
+        VectorEnv("Mixed", 2, address=custom_address, autoreset=autoreset)
+    )
+    mixed.reset(seed=1)
+    actions = np.array([2, 0], dtype=np.int64)
+    for _ in range(12):
+        *_, infos = mixed.step(actions)
+        if infos:
+            assert "episode" in infos
+            assert "episode_return" in infos
+            np.testing.assert_array_equal(infos["episode"]["r"], infos["episode_return"])
+            np.testing.assert_array_equal(infos["episode"]["l"], infos["episode_length"])
+    assert len(mixed.return_queue) >= 4
+    mixed.close()
+
+    cont = wrappers.RecordEpisodeStatistics(
+        VectorEnv("Continuous", 2, address=custom_address, autoreset=autoreset)
+    )
+    cont.reset(seed=1)
+    cont_actions = np.array([[2.0, 1.0], [0.0, -1.0]], dtype=np.float32)
+    for _ in range(12):
+        *_, infos = cont.step(cont_actions)
+        if infos:
+            assert "episode" in infos
+            assert "episode_return" in infos
+            np.testing.assert_array_equal(infos["episode"]["r"], infos["episode_return"])
+            np.testing.assert_array_equal(infos["episode"]["l"], infos["episode_length"])
+    assert len(cont.return_queue) >= 4
+    cont.close()
+
+
+def test_continuous_vector_env_with_normalize_observation(custom_address):
+    env = wrappers.NormalizeObservation(VectorEnv("Continuous", 3, address=custom_address))
+    observations, _ = env.reset(seed=1)
+    assert observations.shape == (3, 2)
+    for _ in range(20):
+        observations, *_ = env.step(env.action_space.sample())
+    assert observations.shape == (3, 2)
+    assert np.isfinite(observations).all()
+    env.close()

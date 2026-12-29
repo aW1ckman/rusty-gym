@@ -13,3 +13,7 @@ members = ["python"]
 [[example]]
 name = "python_reference"
 path = "python/tests/reference.rs"
+
+[[example]]
+name = "python_custom_server"
+path = "python/tests/custom_server.rs"

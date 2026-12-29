@@ -1,17 +1,16 @@
 //! Python classes over the `rusty_gym` library. `docs/architecture/python.md` holds the design.
 
 mod arguments;
+mod spaces;
 
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use numpy::{
-    Element, IntoPyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyReadonlyArray1,
-    PyUntypedArray, PyUntypedArrayMethods, ToPyArray, ndarray::ArrayView2,
+    Element, IntoPyArray, PyArray1, PyArrayDescrMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArray, PyUntypedArrayMethods, ToPyArray,
 };
 use pyo3::{
-    exceptions::{
-        PyConnectionError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
-    },
+    exceptions::{PyConnectionError, PyRuntimeError, PyTypeError, PyValueError},
     intern,
     prelude::*,
     types::PyDict,
@@ -20,22 +19,102 @@ use rusty_gym::{
     core::{
         batch::{self, Autoreset, BatchError, ConnectionError, RefusalCode},
         layout::Actions,
-        spaces::{ActionSpace, Space},
+        spaces::ActionSpace,
     },
     envs::{
+        registry,
         setting::{SettingError, Value},
         spec::BatchSpecError,
     },
-    open::{Location, OpenError, open},
+    open::{self, Location, OpenError, open},
     remote::client::RemoteConfig,
 };
 
+use spaces::Space;
+
+/// Description of one registered environment, its version, default settings and their descriptions.
+#[pyclass(frozen, eq, module = "rusty_gym")]
+#[derive(PartialEq)]
+struct EnvInfo {
+    #[pyo3(get)]
+    name: String,
+    #[pyo3(get)]
+    version: u32,
+    settings: Vec<(String, Value)>,
+    descriptions: Vec<(String, String)>,
+}
+
+impl From<registry::EnvInfo> for EnvInfo {
+    fn from(info: registry::EnvInfo) -> Self {
+        let mut settings = Vec::with_capacity(info.settings.len());
+        let mut descriptions = Vec::with_capacity(info.settings.len());
+        for setting in info.settings {
+            settings.push((setting.name.clone(), setting.default));
+            descriptions.push((setting.name, setting.description));
+        }
+        EnvInfo {
+            name: info.name,
+            version: info.version,
+            settings,
+            descriptions,
+        }
+    }
+}
+
+#[pymethods]
+impl EnvInfo {
+    /// Default value of each setting, as a new dictionary.
+    #[getter]
+    fn settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        arguments::settings_dict(py, &self.settings)
+    }
+
+    /// Description of each setting, as a new dictionary.
+    #[getter]
+    fn descriptions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        for (name, description) in &self.descriptions {
+            dict.set_item(name, description)?;
+        }
+        Ok(dict)
+    }
+}
+
+/// Lists the built-in environments, or the environments registered on the server at `address`.
+///
+/// Returns a dictionary mapping each environment name to its `EnvInfo`.
+/// Raises ValueError if `timeout` is out of range, and ConnectionError if the server cannot be
+/// reached or sends an invalid reply.
+#[pyfunction]
+#[pyo3(signature = (*, address=None, timeout=30.0))]
+fn environments<'py>(
+    py: Python<'py>,
+    address: Option<String>,
+    timeout: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let timeout = arguments::timeout(timeout)?;
+    let location = match address {
+        Some(address) => Location::Remote(RemoteConfig { address, timeout }),
+        None => Location::InProcess,
+    };
+    let infos = py
+        .detach(|| open::environments(&location))
+        .map_err(|err| PyConnectionError::new_err(err.to_string()))?;
+    let dict = PyDict::new(py);
+    for info in infos {
+        let name = info.name.clone();
+        dict.set_item(name, Py::new(py, EnvInfo::from(info))?)?;
+    }
+    Ok(dict)
+}
+
 /// Steps many copies of one environment with a single call.
 ///
-/// `env` is "CartPole", "GridWorld" or "Pong". Every environment setting is optional and passed
-/// by keyword, so `Batch("GridWorld", 64)` is valid. `settings` returns a dictionary of every
-/// setting with its value, and `Batch(env, count, **other.settings)` opens a batch like another
-/// one.
+/// `env` names an environment, such as "CartPole", "GridWorld" or "Pong", or any environment
+/// served at `address`. Call `environments()` to list the available names and settings. Every
+/// environment setting is optional and passed by keyword, so `Batch("GridWorld", 64)` is valid.
+/// `settings` returns a dictionary of every setting with its value, and
+/// `Batch(env, count, **other.settings)` opens a batch like another one.
 /// The batch runs in this process, or on the server at `address`, such as "127.0.0.1:7450".
 /// `timeout` limits each exchange with the server, in seconds.
 ///
@@ -50,16 +129,14 @@ use rusty_gym::{
 struct Batch {
     state: Mutex<State>,
     #[pyo3(get)]
+    env: String,
+    #[pyo3(get)]
+    env_version: u32,
+    #[pyo3(get)]
     env_count: usize,
-    #[pyo3(get)]
-    observation_len: usize,
-    #[pyo3(get)]
-    action_count: usize,
-    #[pyo3(get)]
-    observation_labels: Vec<String>,
-    observation_low: Vec<f32>,
-    observation_high: Vec<f32>,
-    part_name: String,
+    observation_parts: Vec<(String, Space)>,
+    action_space: ActionSpace,
+    action_space_py: Space,
     autoreset: Autoreset,
     settings: Vec<(String, Value)>,
 }
@@ -67,22 +144,33 @@ struct Batch {
 struct State {
     // `None` once the batch is closed.
     batch: Option<Box<dyn batch::Batch>>,
-    actions: Vec<u32>,
+    actions: ActionBuffer,
+    // Remembered so later calls return the same error even before checking actions.
+    connection_error: Option<String>,
+}
+
+enum ActionBuffer {
+    Discrete(Vec<u32>),
+    Continuous(Vec<f32>),
 }
 
 /// Results from one call to `Batch.step`. Each array is new and belongs to the caller.
 ///
-/// `final_indices` names the environments whose episodes ended in this step, and
-/// `final_observations` holds the last observation of each, in the same order. Use those to
-/// estimate the value of a truncated episode.
+/// `observations` and `final_observations` hold one array of shape `(n, *shape)` for a single
+/// observation part, or a dictionary of such arrays for several parts.
+/// `final_indices` names the environments whose episodes ended in this step. `final_observations`,
+/// `final_returns` and `final_lengths` describe those finished episodes in the same order. Use
+/// `final_observations` to estimate the value of a truncated episode.
 #[pyclass(frozen, get_all, module = "rusty_gym")]
 struct BatchStep {
-    observations: Py<PyArray2<f32>>,
+    observations: Py<PyAny>,
     rewards: Py<PyArray1<f32>>,
     terminated: Py<PyArray1<bool>>,
     truncated: Py<PyArray1<bool>>,
     final_indices: Py<PyArray1<i64>>,
-    final_observations: Py<PyArray2<f32>>,
+    final_observations: Py<PyAny>,
+    final_returns: Py<PyArray1<f32>>,
+    final_lengths: Py<PyArray1<i64>>,
 }
 
 #[pymethods]
@@ -106,73 +194,48 @@ impl Batch {
         };
 
         let batch = py.detach(|| open(&spec, &location)).map_err(open_error)?;
-        let unsupported = || {
-            PyNotImplementedError::new_err(format!(
-                "{env} has spaces that the Python bindings do not support; use it from Rust"
-            ))
-        };
-        let (part_name, observation_len, observation_low, observation_high, observation_labels) =
-            match batch.observation_space().parts.as_slice() {
-                [part] => match &part.space {
-                    Space::Real {
-                        shape,
-                        low,
-                        high,
-                        labels,
-                    } if shape.len() == 1 => {
-                        let len = part.space.len();
-                        let low = if low.len() == 1 {
-                            vec![low[0]; len]
-                        } else {
-                            low.clone()
-                        };
-                        let high = if high.len() == 1 {
-                            vec![high[0]; len]
-                        } else {
-                            high.clone()
-                        };
-                        (part.name.clone(), len, low, high, labels.clone())
-                    }
-                    _ => return Err(unsupported()),
-                },
-                _ => return Err(unsupported()),
-            };
-        let &ActionSpace::Discrete(action_count) = batch.action_space() else {
-            return Err(unsupported());
+        let observation_parts = spaces::observation_parts(batch.observation_space(), env)?;
+        let action_space = batch.action_space().clone();
+        let action_space_py = Space::from_action(&action_space, env)?;
+        let action_buffer = match &action_space {
+            ActionSpace::Discrete(_) => ActionBuffer::Discrete(Vec::new()),
+            ActionSpace::Continuous { .. } => ActionBuffer::Continuous(Vec::new()),
+            _ => unreachable!("Space::from_action rejected unknown action spaces"),
         };
 
-        let settings = batch
-            .env()
-            .map(|desc| desc.settings.clone())
-            .unwrap_or_default();
+        let (env_name, env_version, settings) = match batch.env() {
+            Some(desc) => (desc.name.clone(), desc.version, desc.settings.clone()),
+            None => (env.to_string(), 0, Vec::new()),
+        };
 
         Ok(Batch {
+            env: env_name,
+            env_version,
             env_count: batch.env_count(),
-            observation_len,
-            action_count: action_count as usize,
-            observation_labels,
-            observation_low,
-            observation_high,
-            part_name,
+            observation_parts,
+            action_space,
+            action_space_py,
             autoreset: spec.autoreset,
             settings,
             state: Mutex::new(State {
                 batch: Some(batch),
-                actions: Vec::new(),
+                actions: action_buffer,
+                connection_error: None,
             }),
         })
     }
 
-    /// The lowest value of each part of an observation.
+    /// Space of one environment's observation: a `Space` for one part, or a new `dict[str, Space]`
+    /// in order for several parts.
     #[getter]
-    fn observation_low<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f32>> {
-        PyArray1::from_slice(py, &self.observation_low)
+    fn observation_space<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        spaces::observation_space_to_py(py, &self.observation_parts)
     }
 
-    /// The highest value of each part of an observation.
+    /// Space of one environment's action.
     #[getter]
-    fn observation_high<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f32>> {
-        PyArray1::from_slice(py, &self.observation_high)
+    fn action_space(&self) -> Space {
+        self.action_space_py.clone()
     }
 
     /// When a finished environment restarts, as "same_step" or "next_step".
@@ -198,55 +261,95 @@ impl Batch {
         &self,
         py: Python<'py>,
         seed: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    ) -> PyResult<Bound<'py, PyAny>> {
         let seed: Option<u64> = seed
             .map(|seed| arguments::whole_numbers(seed, "seed"))
             .transpose()?;
         let mut state = self.lock()?;
-        let batch = state.batch.as_deref_mut().ok_or_else(closed)?;
-        let observations = py
-            .detach(|| batch.reset(seed))
-            .map_err(|err| PyConnectionError::new_err(err.to_string()))?;
-        self.rows(py, observations.f32(&self.part_name))
+        let State {
+            batch,
+            connection_error,
+            ..
+        } = &mut *state;
+        let batch = batch.as_deref_mut().ok_or_else(closed)?;
+        if let Some(message) = connection_error {
+            return Err(PyConnectionError::new_err(message.clone()));
+        }
+        let observations = py.detach(|| batch.reset(seed)).map_err(|err| {
+            let message = err.to_string();
+            if matches!(err, BatchError::Connection(_)) {
+                *connection_error = Some(message.clone());
+            }
+            PyConnectionError::new_err(message)
+        })?;
+        spaces::observations_to_py(py, observations, self.env_count)
     }
 
     /// Steps every environment with the matching action and returns a BatchStep.
     ///
-    /// `actions` is a one-dimensional array of whole numbers below `action_count`, with one for
-    /// each environment.
+    /// For a discrete action space, `actions` is a one-dimensional array of whole numbers below
+    /// `action_space.n`, with one for each environment. For a continuous action space, `actions`
+    /// is a two-dimensional array of shape `(env_count, k)` holding finite floats or whole
+    /// numbers. Finite values outside the action bounds are clipped by the batch.
     ///
     /// With autoreset="next_step", skip the rows named by the previous step's `final_indices`
     /// when training. Those environments ignored their action and restarted, so their rows are
     /// not transitions. After a call to `reset` there is nothing to skip.
     ///
-    /// Raises TypeError if `actions` does not hold whole numbers, and ValueError if its shape or
-    /// a value is wrong. The batch is then unchanged. Raises ConnectionError if the connection
-    /// fails, which ends the batch, and RuntimeError if the batch is closed or in use.
+    /// Raises TypeError if `actions` has the wrong type, and ValueError if its shape or a value
+    /// is wrong. The batch is then unchanged. Raises ConnectionError if the connection fails,
+    /// which ends the batch, and RuntimeError if the batch is closed or in use.
     fn step(&self, py: Python<'_>, actions: &Bound<'_, PyAny>) -> PyResult<BatchStep> {
         let mut state = self.lock()?;
         let State {
             batch,
             actions: buffer,
+            connection_error,
         } = &mut *state;
         let batch = batch.as_deref_mut().ok_or_else(closed)?;
-        read_actions(actions, buffer)?;
+        if let Some(message) = connection_error {
+            return Err(PyConnectionError::new_err(message.clone()));
+        }
+
+        match (&self.action_space, &mut *buffer) {
+            (ActionSpace::Discrete(_), ActionBuffer::Discrete(values)) => {
+                read_discrete_actions(actions, values)?;
+            }
+            (ActionSpace::Continuous { low, .. }, ActionBuffer::Continuous(values)) => {
+                read_continuous_actions(actions, self.env_count, low.len(), values)?;
+            }
+            _ => unreachable!("action buffer matches action space"),
+        }
 
         let step = py
-            .detach(|| batch.step(Actions::Discrete(buffer)))
-            .map_err(|err| self.step_error(actions, err))?;
+            .detach(|| {
+                let actions = match &*buffer {
+                    ActionBuffer::Discrete(values) => Actions::Discrete(values),
+                    ActionBuffer::Continuous(values) => Actions::Continuous(values),
+                };
+                batch.step(actions)
+            })
+            .map_err(|err| {
+                if let BatchError::Connection(conn_err) = &err {
+                    *connection_error = Some(conn_err.to_string());
+                }
+                self.step_error(actions, err)
+            })?;
 
         let final_indices: Vec<i64> = step.final_indices.iter().map(|&i| i as i64).collect();
+        let final_lengths: Vec<i64> = step.final_lengths.iter().map(|&l| i64::from(l)).collect();
+        let finished = step.final_indices.len();
         Ok(BatchStep {
-            observations: self
-                .rows(py, step.observations.f32(&self.part_name))?
+            observations: spaces::observations_to_py(py, step.observations, self.env_count)?
                 .unbind(),
             rewards: step.rewards.to_pyarray(py).unbind(),
             terminated: step.terminated.to_pyarray(py).unbind(),
             truncated: step.truncated.to_pyarray(py).unbind(),
             final_indices: final_indices.into_pyarray(py).unbind(),
-            final_observations: self
-                .rows(py, step.final_observations.f32(&self.part_name))?
+            final_observations: spaces::observations_to_py(py, step.final_observations, finished)?
                 .unbind(),
+            final_returns: step.final_returns.to_pyarray(py).unbind(),
+            final_lengths: final_lengths.into_pyarray(py).unbind(),
         })
     }
 
@@ -285,23 +388,23 @@ impl Batch {
         })
     }
 
-    fn rows<'py>(&self, py: Python<'py>, values: &[f32]) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let shape = (values.len() / self.observation_len, self.observation_len);
-        let rows = ArrayView2::from_shape(shape, values)
-            .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        Ok(rows.to_pyarray(py))
-    }
-
-    // Reports the action as the caller gave it, because `read_actions` may have replaced it.
+    // Reports the action as the caller gave it, because `read_discrete_actions` may have replaced
+    // values that did not fit in `u32`.
     fn step_error(&self, actions: &Bound<'_, PyAny>, err: BatchError) -> PyErr {
         match err {
-            BatchError::InvalidAction { index, .. } => match actions.get_item(index) {
-                Ok(action) => PyValueError::new_err(format!(
-                    "invalid action {action} for environment at index {index}; use whole numbers from 0 to {}",
-                    self.action_count - 1
-                )),
-                Err(err) => err,
-            },
+            BatchError::InvalidAction { index, .. } => {
+                let limit = match self.action_space {
+                    ActionSpace::Discrete(limit) => limit,
+                    _ => unreachable!("InvalidAction is only returned for discrete spaces"),
+                };
+                match actions.get_item(index) {
+                    Ok(action) => PyValueError::new_err(format!(
+                        "invalid action {action} for environment at index {index}; use whole numbers from 0 to {}",
+                        limit - 1
+                    )),
+                    Err(err) => err,
+                }
+            }
             BatchError::WrongActionCount { .. }
             | BatchError::WrongActionKind
             | BatchError::NonFiniteAction { .. } => PyValueError::new_err(err.to_string()),
@@ -348,16 +451,16 @@ fn closed() -> PyErr {
     PyRuntimeError::new_err("batch is closed; open a new batch")
 }
 
-// Fills `buffer` with `actions`. A number that does not fit becomes one that no environment allows,
-// so that the batch itself decides which error comes first.
-fn read_actions(actions: &Bound<'_, PyAny>, buffer: &mut Vec<u32>) -> PyResult<()> {
+// Fills `buffer` with discrete `actions`. A number that does not fit becomes one that no
+// environment allows, so that the batch itself decides which error comes first.
+fn read_discrete_actions(actions: &Bound<'_, PyAny>, buffer: &mut Vec<u32>) -> PyResult<()> {
     let py = actions.py();
     let array = actions
         .cast::<PyUntypedArray>()
-        .map_err(|_| wrong_actions_type())?;
+        .map_err(|_| wrong_discrete_actions_type())?;
     let kind = array.dtype().kind();
     if kind != b'i' && kind != b'u' {
-        return Err(wrong_actions_type());
+        return Err(wrong_discrete_actions_type());
     }
     if array.ndim() != 1 {
         return Err(PyValueError::new_err(format!(
@@ -370,7 +473,7 @@ fn read_actions(actions: &Bound<'_, PyAny>, buffer: &mut Vec<u32>) -> PyResult<(
     if let Ok(array) = actions.extract::<PyReadonlyArray1<'_, i64>>()
         && let Ok(slice) = array.as_slice()
     {
-        fill(buffer, slice);
+        fill_discrete(buffer, slice);
         return Ok(());
     }
 
@@ -379,13 +482,13 @@ fn read_actions(actions: &Bound<'_, PyAny>, buffer: &mut Vec<u32>) -> PyResult<(
         .getattr(intern!(py, "require"))?;
     if kind == b'u' {
         let array = require.call1((actions, u64::get_dtype(py), ["C", "A"]))?;
-        fill(
+        fill_discrete(
             buffer,
             array.extract::<PyReadonlyArray1<'_, u64>>()?.as_slice()?,
         );
     } else {
         let array = require.call1((actions, i64::get_dtype(py), ["C", "A"]))?;
-        fill(
+        fill_discrete(
             buffer,
             array.extract::<PyReadonlyArray1<'_, i64>>()?.as_slice()?,
         );
@@ -393,7 +496,95 @@ fn read_actions(actions: &Bound<'_, PyAny>, buffer: &mut Vec<u32>) -> PyResult<(
     Ok(())
 }
 
-fn fill<T: Copy + TryInto<u32>>(buffer: &mut Vec<u32>, actions: &[T]) {
+// Fills `buffer` with continuous `actions` of shape `(rows, cols)`.
+// Values that overflow `f32` become non-finite without triggering NumPy overflow warnings, so the
+// batch reports them as `ValueError`.
+fn read_continuous_actions(
+    actions: &Bound<'_, PyAny>,
+    rows: usize,
+    cols: usize,
+    buffer: &mut Vec<f32>,
+) -> PyResult<()> {
+    let py = actions.py();
+    let array = actions
+        .cast::<PyUntypedArray>()
+        .map_err(|_| wrong_continuous_actions_type())?;
+    let dtype = array.dtype();
+    let kind = dtype.kind();
+    if kind != b'f' && kind != b'i' && kind != b'u' {
+        return Err(wrong_continuous_actions_type());
+    }
+    let shape = array.shape();
+    if shape != [rows, cols] {
+        return Err(PyValueError::new_err(format!(
+            "actions have shape {}; pass a two-dimensional array of shape ({rows}, {cols})",
+            format_shape(shape)
+        )));
+    }
+
+    buffer.clear();
+    // `as_slice` also accepts Fortran-contiguous arrays in column-major order, so require C order.
+    if array.is_c_contiguous() {
+        if let Ok(array) = actions.extract::<PyReadonlyArray2<'_, f32>>()
+            && let Ok(slice) = array.as_slice()
+        {
+            buffer.extend_from_slice(slice);
+            return Ok(());
+        }
+        if let Ok(array) = actions.extract::<PyReadonlyArray2<'_, f64>>()
+            && let Ok(slice) = array.as_slice()
+        {
+            buffer.extend(slice.iter().map(|&value| value as f32));
+            return Ok(());
+        }
+    }
+
+    let numpy = py.import(intern!(py, "numpy"))?;
+    let require = numpy.getattr(intern!(py, "require"))?;
+    match kind {
+        b'f' if dtype.itemsize() <= 4 => {
+            let array = require.call1((actions, f32::get_dtype(py), ["C", "A"]))?;
+            buffer.extend_from_slice(array.extract::<PyReadonlyArray2<'_, f32>>()?.as_slice()?);
+        }
+        b'f' if dtype.itemsize() == 8 => {
+            let array = require.call1((actions, f64::get_dtype(py), ["C", "A"]))?;
+            let slice = array.extract::<PyReadonlyArray2<'_, f64>>()?;
+            buffer.extend(slice.as_slice()?.iter().map(|&value| value as f32));
+        }
+        b'f' => {
+            // `longdouble` can overflow `f32` during NumPy casting; silence the cast warning so
+            // the non-finite `f32` reaches validation cleanly.
+            let kwargs = PyDict::new(py);
+            kwargs.set_item(intern!(py, "over"), intern!(py, "ignore"))?;
+            let errstate = numpy.call_method(intern!(py, "errstate"), (), Some(&kwargs))?;
+            errstate.call_method0(intern!(py, "__enter__"))?;
+            let result: PyResult<()> = (|| {
+                let array = require.call1((actions, f32::get_dtype(py), ["C", "A"]))?;
+                let slice = array.extract::<PyReadonlyArray2<'_, f32>>()?;
+                buffer.extend_from_slice(slice.as_slice()?);
+                Ok(())
+            })();
+            let exit =
+                errstate.call_method1(intern!(py, "__exit__"), (py.None(), py.None(), py.None()));
+            result?;
+            exit?;
+        }
+        b'u' => {
+            let array = require.call1((actions, u64::get_dtype(py), ["C", "A"]))?;
+            let slice = array.extract::<PyReadonlyArray2<'_, u64>>()?;
+            buffer.extend(slice.as_slice()?.iter().map(|&value| value as f32));
+        }
+        b'i' => {
+            let array = require.call1((actions, i64::get_dtype(py), ["C", "A"]))?;
+            let slice = array.extract::<PyReadonlyArray2<'_, i64>>()?;
+            buffer.extend(slice.as_slice()?.iter().map(|&value| value as f32));
+        }
+        _ => unreachable!("checked kind above"),
+    }
+    Ok(())
+}
+
+fn fill_discrete<T: Copy + TryInto<u32>>(buffer: &mut Vec<u32>, actions: &[T]) {
     buffer.extend(
         actions
             .iter()
@@ -401,12 +592,32 @@ fn fill<T: Copy + TryInto<u32>>(buffer: &mut Vec<u32>, actions: &[T]) {
     );
 }
 
-fn wrong_actions_type() -> PyErr {
+fn format_shape(shape: &[usize]) -> String {
+    match shape {
+        [] => "()".to_string(),
+        [only] => format!("({only},)"),
+        dims => {
+            let parts: Vec<String> = dims.iter().map(usize::to_string).collect();
+            format!("({})", parts.join(", "))
+        }
+    }
+}
+
+fn wrong_discrete_actions_type() -> PyErr {
     PyTypeError::new_err("actions are not whole numbers; pass a NumPy array of an integer type")
+}
+
+fn wrong_continuous_actions_type() -> PyErr {
+    PyTypeError::new_err(
+        "actions are not real or whole numbers; pass a NumPy array of a floating-point or integer type",
+    )
 }
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Batch>()?;
-    module.add_class::<BatchStep>()
+    module.add_class::<BatchStep>()?;
+    module.add_class::<Space>()?;
+    module.add_class::<EnvInfo>()?;
+    module.add_function(wrap_pyfunction!(environments, module)?)
 }
