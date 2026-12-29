@@ -205,7 +205,7 @@ The main alternative compiles the whole loop with Numba and leaves Rust out. It 
 
 An exception cannot pass from compiled code through Rust. Numba prints it instead, with the author's message and line, and returns early. Rust sees that the function did not finish and stops the loop. The batch then raises `RuntimeError`, which names the environment and points to the message above it, and every later call raises the same error. In Rust this is a new case of `BatchError`, `EnvironmentFailed`. It is needed because the present answer is a panic, which suits a fault in the library and not one in a user's script.
 
-Bounds checks cannot be switched off. They cost little in the measurements, and without them a wrong index damages memory without an error.
+Bounds checks cannot be switched off. They cost little in the measurements, and without them a wrong index damages memory without an error. A helper with its own `@njit`, such as `observe`, would not have them by default. The library therefore switches them on for everything that Numba compiles while a batch opens, and compiles again any helper that ran before that.
 
 A value too large for a byte wraps round without an error, so 300 becomes 44. The checker cannot see this when the result lies within the space.
 

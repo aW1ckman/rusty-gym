@@ -12,9 +12,10 @@ dependencies = ["numpy>=2"]
 
 [project.optional-dependencies]
 gymnasium = ["gymnasium>=1.1"]
+numba = ["numba>=0.61"]
 
 [dependency-groups]
-dev = ["gymnasium>=1.1", "pytest>=8"]
+dev = ["gymnasium>=1.1", "numba>=0.61", "pytest>=8"]
 
 [tool.maturin]
 manifest-path = "python/Cargo.toml"
