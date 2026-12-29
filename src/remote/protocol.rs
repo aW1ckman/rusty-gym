@@ -14,10 +14,10 @@
 //! |---|---|---|
 //! | `Open` | 1 | marker `b"RGYM"` (4 bytes), version `u32`, name length `u32`, name in UTF-8, settings, count `u32`, restart mode `u8` |
 //! | `Reset` | 2 | one byte `0` for no seed, or one byte `1` followed by the seed as `u64` |
-//! | `Step` | 3 | one action per environment as `u32` |
-//! | `Opened` | 129 | observation length `u32`, number of actions `u32` |
-//! | `Observations` | 130 | every observation as `f32`, one row per environment |
-//! | `Stepped` | 131 | observations `f32`, rewards `f32`, terminated flags, truncated flags, number of finished environments `u32`, their indices `u32`, their final observations `f32` |
+//! | `Step` | 3 | one `u32` per environment for discrete actions, or `action_len` `f32` values per environment for continuous actions |
+//! | `Opened` | 129 | total observation values `u32`, action limit or continuous dimension `u32` |
+//! | `Observations` | 130 | each observation part in order: `Real` as `f32`, `Byte` as `u8`, `Discrete` as `u32` |
+//! | `Stepped` | 131 | observations by part, rewards `f32`, terminated flags, truncated flags, number of finished environments `u32`, their indices `u32`, their final observations by part, their returns `f32`, their lengths `u32` |
 //! | `Failed` | 255 | refusal code `u32`, then a UTF-8 message filling the rest of the body |
 //!
 //! # Field details
@@ -31,8 +31,9 @@
 //!   of [`PongConfig`].
 //! - The restart mode is `0` for `Autoreset::SameStep` or `1` for `Autoreset::NextStep`.
 //! - Each flag in `Stepped` is one byte: `0` for false or `1` for true.
+//! - Each discrete observation value must be below its space limit.
 //! - In `Stepped`, the finished indices are the exact environments with `terminated` or
-//!   `truncated` set, in ascending order. Each final observation has `observation_len` `f32` values.
+//!   `truncated` set, in ascending order.
 //! - `Open` and `Failed` bodies are at most 64 KiB (`65536` bytes).
 //!
 //! # Refusal codes
@@ -56,8 +57,8 @@ use std::fmt;
 
 use crate::core::{
     batch::{Autoreset, BatchStep, RefusalCode},
-    environment::Environment,
-    spaces::Space,
+    layout::{Actions, Observations, PartData, PartStore, sealed::PartStoreSealed},
+    spaces::{ActionSpace, ObservationSpace, Space},
 };
 use crate::envs::{
     cartpole::CartPoleConfig,
@@ -66,7 +67,7 @@ use crate::envs::{
     spec::{BatchSpec, EnvSpec},
 };
 
-pub(super) const VERSION: u32 = 4;
+pub(super) const VERSION: u32 = 5;
 pub(super) const HEADER_LEN: usize = 5;
 pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
 
@@ -122,16 +123,34 @@ pub(super) struct Header {
     pub len: usize,
 }
 
+/// Wire layout of one observation part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PartShape {
+    Real { len: usize },
+    Byte { len: usize },
+    Discrete { limit: u32 },
+}
+
+/// Wire layout of a batch's actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActionShape {
+    Discrete { limit: u32 },
+    Continuous { len: usize },
+}
+
 /// Validated dimensions of an open batch.
 ///
-/// [`BatchShape::new`] guarantees that all three dimensions are non-zero, fit in a `u32`,
-/// and that the largest `Stepped` reply fits in a `u32` (and `usize`). All later size
-/// arithmetic on a `BatchShape` relies on these bounds and cannot overflow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// [`BatchShape::from_parts`] and [`BatchShape::for_spaces`] guarantee that every dimension is
+/// non-zero, fits in a `u32`, and that both the `Step` request and the largest `Stepped` reply fit
+/// in a `u32` (and `usize`). All later size arithmetic on a `BatchShape` relies on these bounds
+/// and cannot overflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BatchShape {
     env_count: usize,
-    observation_len: usize,
-    num_actions: usize,
+    parts: Vec<PartShape>,
+    action: ActionShape,
+    obs_row_bytes: usize,
+    total_obs_values: usize,
 }
 
 /// Code and human-readable explanation carried by a `Failed` message.
@@ -184,55 +203,205 @@ impl From<MessageError> for Refusal {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum PartBuffer {
+    Real(Vec<f32>),
+    Byte(Vec<u8>),
+    Discrete(Vec<u32>),
+}
+
+/// Reusable typed storage for every observation part of a remote batch.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PartBuffers {
+    parts: Vec<PartBuffer>,
+}
+
+impl PartStoreSealed for PartBuffers {}
+
+impl PartStore for PartBuffers {
+    fn part(&self, index: usize) -> PartData<'_> {
+        match &self.parts[index] {
+            PartBuffer::Real(values) => PartData::Real(values),
+            PartBuffer::Byte(values) => PartData::Byte(values),
+            PartBuffer::Discrete(values) => PartData::Discrete(values),
+        }
+    }
+}
+
+impl PartBuffers {
+    /// Allocates reusable buffers sized for `shape`.
+    pub(super) fn new(shape: &BatchShape) -> Self {
+        let parts = shape
+            .parts
+            .iter()
+            .map(|&part| match part {
+                PartShape::Real { len } => {
+                    PartBuffer::Real(Vec::with_capacity(shape.env_count * len))
+                }
+                PartShape::Byte { len } => {
+                    PartBuffer::Byte(Vec::with_capacity(shape.env_count * len))
+                }
+                PartShape::Discrete { .. } => {
+                    PartBuffer::Discrete(Vec::with_capacity(shape.env_count))
+                }
+            })
+            .collect();
+        PartBuffers { parts }
+    }
+}
+
+/// Reusable buffer that owns the decoded actions of a `Step` request on the server.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum ActionBuffer {
+    Discrete(Vec<u32>),
+    Continuous(Vec<f32>),
+}
+
+impl ActionBuffer {
+    /// Allocates an action buffer matching `shape`.
+    pub(super) fn new(shape: &BatchShape) -> Self {
+        match shape.action {
+            ActionShape::Discrete { .. } => {
+                ActionBuffer::Discrete(Vec::with_capacity(shape.env_count))
+            }
+            ActionShape::Continuous { len } => {
+                ActionBuffer::Continuous(Vec::with_capacity(shape.env_count * len))
+            }
+        }
+    }
+
+    /// Borrows the decoded actions as [`Actions`].
+    pub(super) fn as_actions(&self) -> Actions<'_> {
+        match self {
+            ActionBuffer::Discrete(values) => Actions::Discrete(values),
+            ActionBuffer::Continuous(values) => Actions::Continuous(values),
+        }
+    }
+}
+
 /// Reusable buffers that own the decoded fields of a `Stepped` message.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StepBuffers {
-    observations: Vec<f32>,
+    observations: PartBuffers,
     rewards: Vec<f32>,
     terminated: Vec<bool>,
     truncated: Vec<bool>,
     final_indices: Vec<usize>,
-    final_observations: Vec<f32>,
+    final_observations: PartBuffers,
+    final_returns: Vec<f32>,
+    final_lengths: Vec<u32>,
 }
 
 impl BatchShape {
-    /// Creates a validated batch shape.
-    /// Returns `None` if any dimension is zero, exceeds `u32::MAX`, or if the largest
-    /// `Stepped` body would not fit in a `u32` (or `usize`).
-    pub(super) fn new(
+    /// Creates a validated batch shape from explicit part and action shapes.
+    /// Returns `None` if `env_count` or any part or action dimension is zero, if any size exceeds
+    /// `u32::MAX`, or if the `Step` request or largest `Stepped` reply would not fit in `u32` and
+    /// `usize`.
+    pub(super) fn from_parts(
         env_count: usize,
-        observation_len: usize,
-        num_actions: usize,
+        parts: Vec<PartShape>,
+        action: ActionShape,
     ) -> Option<Self> {
-        if env_count == 0 || observation_len == 0 || num_actions == 0 {
+        if env_count == 0 || parts.is_empty() {
             return None;
         }
         let env_u64 = u64::from(u32::try_from(env_count).ok()?);
-        let obs_u64 = u64::from(u32::try_from(observation_len).ok()?);
-        u32::try_from(num_actions).ok()?;
+
+        let mut obs_row_bytes_u64: u64 = 0;
+        let mut total_obs_values_u64: u64 = 0;
+        for &part in &parts {
+            let (part_bytes, part_values) = match part {
+                PartShape::Real { len } => {
+                    if len == 0 {
+                        return None;
+                    }
+                    let len_u64 = u64::from(u32::try_from(len).ok()?);
+                    (len_u64.checked_mul(4)?, len_u64)
+                }
+                PartShape::Byte { len } => {
+                    if len == 0 {
+                        return None;
+                    }
+                    let len_u64 = u64::from(u32::try_from(len).ok()?);
+                    (len_u64, len_u64)
+                }
+                PartShape::Discrete { limit } => {
+                    if limit == 0 {
+                        return None;
+                    }
+                    (4u64, 1u64)
+                }
+            };
+            obs_row_bytes_u64 = obs_row_bytes_u64.checked_add(part_bytes)?;
+            total_obs_values_u64 = total_obs_values_u64.checked_add(part_values)?;
+        }
+
+        u32::try_from(total_obs_values_u64).ok()?;
+        let total_obs_values = usize::try_from(total_obs_values_u64).ok()?;
+        let obs_row_bytes = usize::try_from(obs_row_bytes_u64).ok()?;
+
+        let action_row_bytes_u64 = match action {
+            ActionShape::Discrete { limit } => {
+                if limit == 0 {
+                    return None;
+                }
+                4u64
+            }
+            ActionShape::Continuous { len } => {
+                if len == 0 {
+                    return None;
+                }
+                u64::from(u32::try_from(len).ok()?).checked_mul(4)?
+            }
+        };
+        let step_body_u64 = env_u64.checked_mul(action_row_bytes_u64)?;
+        u32::try_from(step_body_u64).ok()?;
+        usize::try_from(step_body_u64).ok()?;
 
         // When every environment finishes, each contributes:
-        // obs_len * 4 (obs) + 4 (reward) + 2 (flags) + 4 (index) + obs_len * 4 (final obs),
-        // plus 4 bytes for the finished count.
-        let per_env = obs_u64.checked_mul(8)?.checked_add(10)?;
+        // obs_row_bytes (obs) + 4 (reward) + 2 (flags) + 4 (index) + obs_row_bytes (final obs)
+        // + 4 (final return) + 4 (final length), plus 4 bytes for the finished count.
+        let per_env = obs_row_bytes_u64.checked_mul(2)?.checked_add(18)?;
         let largest = env_u64.checked_mul(per_env)?.checked_add(4)?;
         u32::try_from(largest).ok()?;
         usize::try_from(largest).ok()?;
 
         Some(BatchShape {
             env_count,
-            observation_len,
-            num_actions,
+            parts,
+            action,
+            obs_row_bytes,
+            total_obs_values,
         })
     }
 
-    /// Works out the shape of a batch of `env_count` environments like `env`.
-    /// Returns `None` where [`BatchShape::new`] does, or if the action space is not discrete.
-    pub(super) fn for_batch(env_count: usize, env: &dyn Environment) -> Option<Self> {
-        let Space::Discrete(num_actions) = env.action_space() else {
-            return None;
+    /// Works out the shape of a batch of `env_count` environments from their spaces.
+    /// Returns `None` if either space is invalid or the resulting dimensions do not fit.
+    pub(super) fn for_spaces(
+        env_count: usize,
+        obs_space: &ObservationSpace,
+        action_space: &ActionSpace,
+    ) -> Option<Self> {
+        obs_space.validate().ok()?;
+        action_space.validate().ok()?;
+        let parts: Vec<PartShape> = obs_space
+            .parts
+            .iter()
+            .map(|part| match part.space {
+                Space::Real { .. } => PartShape::Real {
+                    len: part.space.len(),
+                },
+                Space::Byte { .. } => PartShape::Byte {
+                    len: part.space.len(),
+                },
+                Space::Discrete(limit) => PartShape::Discrete { limit },
+            })
+            .collect();
+        let action = match action_space {
+            ActionSpace::Discrete(limit) => ActionShape::Discrete { limit: *limit },
+            ActionSpace::Continuous { low, .. } => ActionShape::Continuous { len: low.len() },
         };
-        BatchShape::new(env_count, env.observation_len(), num_actions)
+        BatchShape::from_parts(env_count, parts, action)
     }
 
     /// Returns the number of environments in the batch.
@@ -240,31 +409,38 @@ impl BatchShape {
         self.env_count
     }
 
-    /// Returns the number of values in one observation.
-    pub(super) fn observation_len(&self) -> usize {
-        self.observation_len
+    /// Returns the total number of observation values across all parts for one environment.
+    pub(super) fn total_obs_values(&self) -> usize {
+        self.total_obs_values
     }
 
-    /// Returns the number of discrete actions.
-    pub(super) fn num_actions(&self) -> usize {
-        self.num_actions
+    /// Returns the second number sent in `Opened`: the action limit for discrete actions, or the
+    /// number of values per action for continuous actions.
+    pub(super) fn opened_action_size(&self) -> usize {
+        match self.action {
+            ActionShape::Discrete { limit } => limit as usize,
+            ActionShape::Continuous { len } => len,
+        }
     }
 
     /// Returns the body size in bytes of a `Stepped` message when every environment finished.
     pub(super) fn largest_reply(&self) -> usize {
-        self.env_count * (self.observation_len * 8 + 10) + 4
+        self.env_count * (self.obs_row_bytes * 2 + 18) + 4
     }
 
     fn min_stepped_len(&self) -> usize {
-        self.env_count * (self.observation_len * 4 + 6) + 4
+        self.env_count * (self.obs_row_bytes + 6) + 4
     }
 
     fn step_body_len(&self) -> usize {
-        self.env_count * 4
+        match self.action {
+            ActionShape::Discrete { .. } => self.env_count * 4,
+            ActionShape::Continuous { len } => self.env_count * len * 4,
+        }
     }
 
     fn observations_body_len(&self) -> usize {
-        self.env_count * self.observation_len * 4
+        self.env_count * self.obs_row_bytes
     }
 }
 
@@ -367,26 +543,29 @@ impl StepBuffers {
     /// Allocates buffers sized for `shape`.
     pub(super) fn new(shape: &BatchShape) -> Self {
         let env_count = shape.env_count;
-        let obs_total = env_count * shape.observation_len;
         StepBuffers {
-            observations: Vec::with_capacity(obs_total),
+            observations: PartBuffers::new(shape),
             rewards: Vec::with_capacity(env_count),
             terminated: Vec::with_capacity(env_count),
             truncated: Vec::with_capacity(env_count),
             final_indices: Vec::with_capacity(env_count),
-            final_observations: Vec::with_capacity(obs_total),
+            final_observations: PartBuffers::new(shape),
+            final_returns: Vec::with_capacity(env_count),
+            final_lengths: Vec::with_capacity(env_count),
         }
     }
 
     /// Borrows the decoded step fields as a [`BatchStep`].
-    pub(super) fn as_step(&self) -> BatchStep<'_> {
+    pub(super) fn as_step<'a>(&'a self, observation_space: &'a ObservationSpace) -> BatchStep<'a> {
         BatchStep {
-            observations: &self.observations,
+            observations: Observations::new(observation_space, &self.observations),
             rewards: &self.rewards,
             terminated: &self.terminated,
             truncated: &self.truncated,
             final_indices: &self.final_indices,
-            final_observations: &self.final_observations,
+            final_observations: Observations::new(observation_space, &self.final_observations),
+            final_returns: &self.final_returns,
+            final_lengths: &self.final_lengths,
         }
     }
 }
@@ -457,6 +636,27 @@ fn write_usize_setting(value: usize, out: &mut Vec<u8>) {
 
 fn write_f32_setting(value: f32, out: &mut Vec<u8>) {
     out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn parts_byte_len(observations: Observations<'_>) -> usize {
+    observations
+        .parts()
+        .map(|(_, data)| match data {
+            PartData::Real(values) => values.len() * 4,
+            PartData::Byte(values) => values.len(),
+            PartData::Discrete(values) => values.len() * 4,
+        })
+        .sum()
+}
+
+fn write_parts(observations: Observations<'_>, out: &mut Vec<u8>) {
+    for (_, data) in observations.parts() {
+        match data {
+            PartData::Real(values) => write_f32_slice(values, out),
+            PartData::Byte(values) => out.extend_from_slice(values),
+            PartData::Discrete(values) => write_u32_slice(values, out),
+        }
+    }
 }
 
 /// Encodes an `Open` request into `out`, clearing any previous contents.
@@ -594,11 +794,17 @@ pub(super) fn encode_reset(seed: Option<u64>, out: &mut Vec<u8>) {
 }
 
 /// Encodes a `Step` request into `out`, clearing any previous contents.
-/// Panics if any action or the resulting body length does not fit in a `u32`.
-pub(super) fn encode_step(actions: &[usize], out: &mut Vec<u8>) {
-    begin_message(out, actions.len() * 4);
-    for &action in actions {
-        out.extend_from_slice(&usize_to_u32(action, "action").to_le_bytes());
+/// Panics if the resulting body length does not fit in a `u32`.
+pub(super) fn encode_step(actions: Actions<'_>, out: &mut Vec<u8>) {
+    match actions {
+        Actions::Discrete(values) => {
+            begin_message(out, values.len() * 4);
+            write_u32_slice(values, out);
+        }
+        Actions::Continuous(values) => {
+            begin_message(out, values.len() * 4);
+            write_f32_slice(values, out);
+        }
     }
     finish_message(MessageKind::Step, out);
 }
@@ -606,16 +812,18 @@ pub(super) fn encode_step(actions: &[usize], out: &mut Vec<u8>) {
 /// Encodes an `Opened` reply into `out`, clearing any previous contents.
 pub(super) fn encode_opened(shape: &BatchShape, out: &mut Vec<u8>) {
     begin_message(out, 8);
-    out.extend_from_slice(&usize_to_u32(shape.observation_len, "observation length").to_le_bytes());
-    out.extend_from_slice(&usize_to_u32(shape.num_actions, "number of actions").to_le_bytes());
+    out.extend_from_slice(
+        &usize_to_u32(shape.total_obs_values, "observation length").to_le_bytes(),
+    );
+    out.extend_from_slice(&usize_to_u32(shape.opened_action_size(), "action size").to_le_bytes());
     finish_message(MessageKind::Opened, out);
 }
 
 /// Encodes an `Observations` reply into `out`, clearing any previous contents.
 /// Panics if the resulting body length does not fit in a `u32`.
-pub(super) fn encode_observations(observations: &[f32], out: &mut Vec<u8>) {
-    begin_message(out, observations.len() * 4);
-    write_f32_slice(observations, out);
+pub(super) fn encode_observations(observations: Observations<'_>, out: &mut Vec<u8>) {
+    begin_message(out, parts_byte_len(observations));
+    write_parts(observations, out);
     finish_message(MessageKind::Observations, out);
 }
 
@@ -623,16 +831,18 @@ pub(super) fn encode_observations(observations: &[f32], out: &mut Vec<u8>) {
 /// Panics if `final_indices.len()`, any final index, or the resulting body length does not fit
 /// in a `u32`.
 pub(super) fn encode_stepped(step: &BatchStep<'_>, out: &mut Vec<u8>) {
-    let body_len = step.observations.len() * 4
+    let body_len = parts_byte_len(step.observations)
         + step.rewards.len() * 4
         + step.terminated.len()
         + step.truncated.len()
         + 4
         + step.final_indices.len() * 4
-        + step.final_observations.len() * 4;
+        + parts_byte_len(step.final_observations)
+        + step.final_returns.len() * 4
+        + step.final_lengths.len() * 4;
     begin_message(out, body_len);
 
-    write_f32_slice(step.observations, out);
+    write_parts(step.observations, out);
     write_f32_slice(step.rewards, out);
     out.extend(step.terminated.iter().map(|&flag| u8::from(flag)));
     out.extend(step.truncated.iter().map(|&flag| u8::from(flag)));
@@ -640,7 +850,9 @@ pub(super) fn encode_stepped(step: &BatchStep<'_>, out: &mut Vec<u8>) {
     for &index in step.final_indices {
         out.extend_from_slice(&usize_to_u32(index, "final index").to_le_bytes());
     }
-    write_f32_slice(step.final_observations, out);
+    write_parts(step.final_observations, out);
+    write_f32_slice(step.final_returns, out);
+    write_u32_slice(step.final_lengths, out);
 
     finish_message(MessageKind::Stepped, out);
 }
@@ -734,6 +946,64 @@ fn read_f32_slice(bytes: &[u8], out: &mut Vec<f32>) {
             .iter()
             .map(|&chunk| f32::from_le_bytes(chunk)),
     );
+}
+
+fn write_u32_slice(values: &[u32], out: &mut Vec<u8>) {
+    let start = out.len();
+    out.resize(start + values.len() * 4, 0);
+    for (chunk, value) in out[start..].as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *chunk = value.to_le_bytes();
+    }
+}
+
+fn read_u32_slice(bytes: &[u8], out: &mut Vec<u32>) {
+    out.clear();
+    out.extend(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| u32::from_le_bytes(chunk)),
+    );
+}
+
+fn read_discrete_slice(bytes: &[u8], limit: u32, out: &mut Vec<u32>) -> Result<(), MessageError> {
+    read_u32_slice(bytes, out);
+    if out.iter().any(|&value| value >= limit) {
+        return Err(MessageError::Malformed(
+            "discrete observation value is outside its space; send values below the limit",
+        ));
+    }
+    Ok(())
+}
+
+fn read_parts(
+    bytes: &[u8],
+    shape: &BatchShape,
+    rows: usize,
+    out: &mut PartBuffers,
+) -> Result<(), MessageError> {
+    debug_assert_eq!(shape.parts.len(), out.parts.len());
+    let mut reader = Reader::new(bytes);
+    for (&part_shape, buf) in shape.parts.iter().zip(&mut out.parts) {
+        match (part_shape, buf) {
+            (PartShape::Real { len }, PartBuffer::Real(values)) => {
+                let slice = reader.take(rows * len * 4)?;
+                read_f32_slice(slice, values);
+            }
+            (PartShape::Byte { len }, PartBuffer::Byte(values)) => {
+                let slice = reader.take(rows * len)?;
+                values.clear();
+                values.extend_from_slice(slice);
+            }
+            (PartShape::Discrete { limit }, PartBuffer::Discrete(values)) => {
+                let slice = reader.take(rows * 4)?;
+                read_discrete_slice(slice, limit, values)?;
+            }
+            _ => unreachable!("PartBuffers must be created from the same BatchShape"),
+        }
+    }
+    reader.finish()
 }
 
 fn read_flags(bytes: &[u8], out: &mut Vec<bool>) -> Result<(), MessageError> {
@@ -918,12 +1188,13 @@ pub(super) fn decode_reset(body: &[u8]) -> Result<Option<u64>, MessageError> {
 }
 
 /// Decodes a `Step` request body into `actions`, reusing its allocation.
-/// Does not check whether actions are in range. On error, the contents of `actions` are unspecified.
+/// Does not check whether actions are in range or finite. On error, the contents of `actions` are
+/// unspecified.
 /// Fails with `Malformed` if the body length does not match `shape`.
 pub(super) fn decode_step(
     body: &[u8],
     shape: &BatchShape,
-    actions: &mut Vec<usize>,
+    actions: &mut ActionBuffer,
 ) -> Result<(), MessageError> {
     if body.len() != shape.step_body_len() {
         return Err(MessageError::Malformed(
@@ -931,36 +1202,51 @@ pub(super) fn decode_step(
         ));
     }
 
-    actions.clear();
-    actions.reserve(shape.env_count);
-    for &chunk in body.as_chunks::<4>().0 {
-        let raw = u32::from_le_bytes(chunk);
-        let action = u32_to_usize(raw)?;
-        actions.push(action);
+    match (shape.action, actions) {
+        (ActionShape::Discrete { .. }, ActionBuffer::Discrete(buf)) => {
+            read_u32_slice(body, buf);
+        }
+        (ActionShape::Continuous { .. }, ActionBuffer::Continuous(buf)) => {
+            read_f32_slice(body, buf);
+        }
+        (ActionShape::Discrete { .. }, buf) => {
+            let mut vec = Vec::with_capacity(shape.env_count);
+            read_u32_slice(body, &mut vec);
+            *buf = ActionBuffer::Discrete(vec);
+        }
+        (ActionShape::Continuous { len }, buf) => {
+            let mut vec = Vec::with_capacity(shape.env_count * len);
+            read_f32_slice(body, &mut vec);
+            *buf = ActionBuffer::Continuous(vec);
+        }
     }
     Ok(())
 }
 
-/// Decodes an `Opened` reply body into a [`BatchShape`] for `env_count`.
-/// Fails with `Malformed` if the body is not 8 bytes or the resulting shape is invalid.
-pub(super) fn decode_opened(body: &[u8], env_count: usize) -> Result<BatchShape, MessageError> {
+/// Decodes an `Opened` reply body into `(total_obs_values, action_size)`.
+/// Fails with `Malformed` if the body is not 8 bytes or either value is zero.
+pub(super) fn decode_opened(body: &[u8]) -> Result<(usize, usize), MessageError> {
     let mut reader = Reader::new(body);
-    let obs_len = u32_to_usize(reader.read_u32()?)?;
-    let num_actions = u32_to_usize(reader.read_u32()?)?;
+    let obs_values = u32_to_usize(reader.read_u32()?)?;
+    let action_size = u32_to_usize(reader.read_u32()?)?;
     reader.finish()?;
 
-    BatchShape::new(env_count, obs_len, num_actions).ok_or(MessageError::Malformed(
-        "opened batch shape is invalid or too large; use non-zero dimensions that fit",
-    ))
+    if obs_values == 0 || action_size == 0 {
+        return Err(MessageError::Malformed(
+            "opened batch shape is invalid; use non-zero dimensions",
+        ));
+    }
+    Ok((obs_values, action_size))
 }
 
-/// Decodes an `Observations` reply body into `observations`, reusing its allocation.
+/// Decodes an `Observations` reply body into `observations`, reusing its allocations.
 /// On error, the contents of `observations` are unspecified.
-/// Fails with `Malformed` if the body length does not match `shape`.
+/// Fails with `Malformed` if the body length does not match `shape` or a discrete value is not
+/// below its limit.
 pub(super) fn decode_observations(
     body: &[u8],
     shape: &BatchShape,
-    observations: &mut Vec<f32>,
+    observations: &mut PartBuffers,
 ) -> Result<(), MessageError> {
     if body.len() != shape.observations_body_len() {
         return Err(MessageError::Malformed(
@@ -968,14 +1254,15 @@ pub(super) fn decode_observations(
         ));
     }
 
-    read_f32_slice(body, observations);
-    Ok(())
+    read_parts(body, shape, shape.env_count, observations)
 }
 
 /// Decodes a `Stepped` reply body into `buffers`, reusing their allocations.
-/// Requires every flag to be 0 or 1 and the finished indices to match the finished flags in
-/// ascending order. On error, the contents of `buffers` are unspecified.
-/// Fails with `Malformed` if the body length, flags or finished indices are invalid.
+/// Requires every flag to be 0 or 1, every discrete observation to be below its limit, and the
+/// finished indices to match the finished flags in ascending order. On error, the contents of
+/// `buffers` are unspecified.
+/// Fails with `Malformed` if the body length, flags, discrete values or finished indices are
+/// invalid.
 pub(super) fn decode_stepped(
     body: &[u8],
     shape: &BatchShape,
@@ -988,7 +1275,6 @@ pub(super) fn decode_stepped(
     }
 
     let env_count = shape.env_count;
-    let obs_len = shape.observation_len;
 
     let mut reader = Reader::new(body);
     let obs_bytes = reader.take(shape.observations_body_len())?;
@@ -1004,11 +1290,12 @@ pub(super) fn decode_stepped(
     }
 
     let indices_bytes = reader.take(finished_count * 4)?;
-    let final_obs_bytes = reader.take(finished_count * obs_len * 4)?;
+    let final_obs_bytes = reader.take(finished_count * shape.obs_row_bytes)?;
+    let final_returns_bytes = reader.take(finished_count * 4)?;
+    let final_lengths_bytes = reader.take(finished_count * 4)?;
     reader.finish()?;
 
     read_flags(terminated_bytes, &mut buffers.terminated)?;
-
     read_flags(truncated_bytes, &mut buffers.truncated)?;
 
     let mut expected_finished = buffers
@@ -1041,9 +1328,16 @@ pub(super) fn decode_stepped(
         ));
     }
 
-    read_f32_slice(obs_bytes, &mut buffers.observations);
+    read_parts(obs_bytes, shape, env_count, &mut buffers.observations)?;
     read_f32_slice(reward_bytes, &mut buffers.rewards);
-    read_f32_slice(final_obs_bytes, &mut buffers.final_observations);
+    read_parts(
+        final_obs_bytes,
+        shape,
+        finished_count,
+        &mut buffers.final_observations,
+    )?;
+    read_f32_slice(final_returns_bytes, &mut buffers.final_returns);
+    read_u32_slice(final_lengths_bytes, &mut buffers.final_lengths);
 
     Ok(())
 }
@@ -1078,9 +1372,9 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
     use super::*;
-    use crate::core::batch::Batch;
 
     struct FixedExamples {
+        obs_space: ObservationSpace,
         shape: BatchShape,
         open_spec: BatchSpec,
         open_bytes: Vec<u8>,
@@ -1093,7 +1387,7 @@ mod tests {
         reset_none_bytes: Vec<u8>,
         reset_some_seed: u64,
         reset_some_bytes: Vec<u8>,
-        step_actions: Vec<usize>,
+        step_actions: Vec<u32>,
         step_bytes: Vec<u8>,
         opened_bytes: Vec<u8>,
         observations: Vec<f32>,
@@ -1105,7 +1399,16 @@ mod tests {
 
     // Any change to the wire bytes below breaks compatibility and needs a new `VERSION`.
     fn fixed_examples() -> FixedExamples {
-        let shape = BatchShape::new(2, 2, 3).unwrap();
+        let obs_space = ObservationSpace::single(
+            "state",
+            Space::Real {
+                shape: vec![2],
+                low: vec![-10.0, -10.0],
+                high: vec![10.0, 10.0],
+                labels: vec!["a".to_string(), "b".to_string()],
+            },
+        );
+        let shape = BatchShape::for_spaces(2, &obs_space, &ActionSpace::Discrete(3)).unwrap();
 
         let open_spec = BatchSpec {
             env: GridWorldConfig {
@@ -1125,7 +1428,7 @@ mod tests {
         let open_bytes = vec![
             95, 0, 0, 0, 1, // header: len=95, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            4, 0, 0, 0, // version=4
+            5, 0, 0, 0, // version=5
             9, 0, 0, 0, // name_len=9
             b'G', b'r', b'i', b'd', b'W', b'o', b'r', b'l', b'd', // name
             5, 0, 0, 0, 0, 0, 0, 0, // grid_size.0 = 5
@@ -1159,7 +1462,7 @@ mod tests {
         let open_grid_none_bytes = vec![
             79, 0, 0, 0, 1, // header: len=79, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            4, 0, 0, 0, // version=4
+            5, 0, 0, 0, // version=5
             9, 0, 0, 0, // name_len=9
             b'G', b'r', b'i', b'd', b'W', b'o', b'r', b'l', b'd', // name
             6, 0, 0, 0, 0, 0, 0, 0, // grid_size.0 = 6
@@ -1196,7 +1499,7 @@ mod tests {
         let open_cartpole_bytes = vec![
             77, 0, 0, 0, 1, // header: len=77, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            4, 0, 0, 0, // version=4
+            5, 0, 0, 0, // version=5
             8, 0, 0, 0, // name_len=8
             b'C', b'a', b'r', b't', b'P', b'o', b'l', b'e', // name
             250, 0, 0, 0, 0, 0, 0, 0, // max_steps = 250
@@ -1242,7 +1545,7 @@ mod tests {
         let open_pong_bytes = vec![
             89, 0, 0, 0, 1, // header: len=89, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            4, 0, 0, 0, // version=4
+            5, 0, 0, 0, // version=5
             4, 0, 0, 0, // name_len=4
             b'P', b'o', b'n', b'g', // name
             200, 0, 0, 0, 0, 0, 0, 0, // max_steps = 200
@@ -1286,8 +1589,8 @@ mod tests {
 
         let opened_bytes = vec![
             8, 0, 0, 0, 129, // header: len=8, kind=Opened(129)
-            2, 0, 0, 0, // observation_len = 2
-            3, 0, 0, 0, // num_actions = 3
+            2, 0, 0, 0, // total_obs_values = 2
+            3, 0, 0, 0, // action_size = 3
         ];
 
         // Exact IEEE 754 little-endian representations:
@@ -1301,7 +1604,7 @@ mod tests {
             0x00, 0x00, 0x80, 0x3e, // 0.25
         ];
 
-        // Stepped for shape (2, 2, 3), with environment 1 terminated:
+        // Stepped for 2 envs, 1 Real part of len 2, with environment 1 terminated:
         // obs: [0.5, -1.0, 2.0, 0.25] (16 bytes)
         // rewards: [1.0 (0x3f800000), -0.5 (0xbf000000)] (8 bytes)
         // terminated: [false, true] (2 bytes)
@@ -1309,9 +1612,11 @@ mod tests {
         // finished_count: 1 (4 bytes)
         // final_indices: [1] (4 bytes)
         // final_observations: [4.0 (0x40800000), 0.0 (0x00000000)] (8 bytes)
-        // total body = 44 bytes
+        // final_returns: [2.5 (0x40200000)] (4 bytes)
+        // final_lengths: [7] (4 bytes)
+        // total body = 52 bytes
         let stepped_bytes = vec![
-            44, 0, 0, 0, 131, // header: len=44, kind=Stepped(131)
+            52, 0, 0, 0, 131, // header: len=52, kind=Stepped(131)
             0x00, 0x00, 0x00, 0x3f, // obs 0.5
             0x00, 0x00, 0x80, 0xbf, // obs -1.0
             0x00, 0x00, 0x00, 0x40, // obs 2.0
@@ -1324,6 +1629,8 @@ mod tests {
             1, 0, 0, 0, // final_indices = [1]
             0x00, 0x00, 0x80, 0x40, // final_obs 4.0
             0x00, 0x00, 0x00, 0x00, // final_obs 0.0
+            0x00, 0x00, 0x20, 0x40, // final_return 2.5
+            7, 0, 0, 0, // final_length 7
         ];
 
         let refusal = Refusal {
@@ -1337,6 +1644,7 @@ mod tests {
         ];
 
         FixedExamples {
+            obs_space,
             shape,
             open_spec,
             open_bytes,
@@ -1402,38 +1710,45 @@ mod tests {
         assert_eq!(decode_reset(body).unwrap(), Some(ex.reset_some_seed));
 
         // Step
-        encode_step(&ex.step_actions, &mut out);
+        encode_step(Actions::Discrete(&ex.step_actions), &mut out);
         assert_eq!(out, ex.step_bytes);
         let (header, body) = decode_header_and_body(&ex.step_bytes);
         assert_eq!(header.kind, MessageKind::Step);
-        let mut actions = vec![99];
+        let mut actions = ActionBuffer::Discrete(vec![99]);
         decode_step(body, &ex.shape, &mut actions).unwrap();
-        assert_eq!(actions, ex.step_actions);
+        assert_eq!(actions.as_actions(), Actions::Discrete(&ex.step_actions));
 
         // Opened
         encode_opened(&ex.shape, &mut out);
         assert_eq!(out, ex.opened_bytes);
         let (header, body) = decode_header_and_body(&ex.opened_bytes);
         assert_eq!(header.kind, MessageKind::Opened);
-        assert_eq!(decode_opened(body, ex.shape.env_count()).unwrap(), ex.shape);
+        assert_eq!(
+            decode_opened(body).unwrap(),
+            (ex.shape.total_obs_values(), ex.shape.opened_action_size())
+        );
 
         // Observations
-        encode_observations(&ex.observations, &mut out);
+        let expected_obs = Observations::new(&ex.obs_space, &ex.observations);
+        encode_observations(expected_obs, &mut out);
         assert_eq!(out, ex.observations_bytes);
         let (header, body) = decode_header_and_body(&ex.observations_bytes);
         assert_eq!(header.kind, MessageKind::Observations);
-        let mut obs = vec![99.0];
+        let mut obs = PartBuffers::new(&ex.shape);
         decode_observations(body, &ex.shape, &mut obs).unwrap();
-        assert_eq!(obs, ex.observations);
+        assert_eq!(Observations::new(&ex.obs_space, &obs), expected_obs);
 
         // Stepped
+        let final_obs_store = vec![4.0f32, 0.0];
         let stepped = BatchStep {
-            observations: &[0.5, -1.0, 2.0, 0.25],
+            observations: expected_obs,
             rewards: &[1.0, -0.5],
             terminated: &[false, true],
             truncated: &[false, false],
             final_indices: &[1],
-            final_observations: &[4.0, 0.0],
+            final_observations: Observations::new(&ex.obs_space, &final_obs_store),
+            final_returns: &[2.5],
+            final_lengths: &[7],
         };
         encode_stepped(&stepped, &mut out);
         assert_eq!(out, ex.stepped_bytes);
@@ -1441,7 +1756,7 @@ mod tests {
         assert_eq!(header.kind, MessageKind::Stepped);
         let mut buffers = StepBuffers::new(&ex.shape);
         decode_stepped(body, &ex.shape, &mut buffers).unwrap();
-        assert_eq!(buffers.as_step(), stepped);
+        assert_eq!(buffers.as_step(&ex.obs_space), stepped);
 
         // Failed
         encode_failed(&ex.refusal, &mut out);
@@ -1449,6 +1764,110 @@ mod tests {
         let (header, body) = decode_header_and_body(&ex.failed_bytes);
         assert_eq!(header.kind, MessageKind::Failed);
         assert_eq!(decode_failed(body).unwrap(), ex.refusal);
+    }
+
+    #[test]
+    fn test_mixed_parts_and_continuous_actions_round_trip() {
+        let obs_space = ObservationSpace::new([
+            (
+                "image",
+                Space::Byte {
+                    shape: vec![1, 3],
+                    low: vec![0],
+                    high: vec![255],
+                },
+            ),
+            ("dir", Space::Discrete(4)),
+            (
+                "state",
+                Space::Real {
+                    shape: vec![2],
+                    low: vec![-10.0, -10.0],
+                    high: vec![10.0, 10.0],
+                    labels: vec![],
+                },
+            ),
+        ]);
+        let action_space = ActionSpace::Continuous {
+            low: vec![-1.0, -2.0],
+            high: vec![1.0, 2.0],
+            labels: vec![],
+        };
+        let shape = BatchShape::for_spaces(2, &obs_space, &action_space).unwrap();
+
+        let mut wire = Vec::new();
+
+        // Continuous Step with 2 values per env (4 floats total).
+        let raw_actions = [-0.5f32, 1.25, 0.75, -1.5];
+        encode_step(Actions::Continuous(&raw_actions), &mut wire);
+        let (header, body) = decode_header_and_body(&wire);
+        assert_eq!(header.kind, MessageKind::Step);
+        header.check_length(Some(&shape)).unwrap();
+        let mut action_buf = ActionBuffer::new(&shape);
+        decode_step(body, &shape, &mut action_buf).unwrap();
+        assert_eq!(action_buf.as_actions(), Actions::Continuous(&raw_actions));
+
+        // Mixed-part Observations.
+        let store = (
+            vec![1u8, 2, 3, 4, 5, 6],
+            vec![0u32, 3],
+            vec![0.5f32, -0.5, 1.5, -1.5],
+        );
+        let expected_obs = Observations::new(&obs_space, &store);
+        encode_observations(expected_obs, &mut wire);
+        let (header, body) = decode_header_and_body(&wire);
+        assert_eq!(header.kind, MessageKind::Observations);
+        header.check_length(Some(&shape)).unwrap();
+        let mut obs_buf = PartBuffers::new(&shape);
+        decode_observations(body, &shape, &mut obs_buf).unwrap();
+        assert_eq!(Observations::new(&obs_space, &obs_buf), expected_obs);
+
+        // Discrete observation value >= limit in Observations is rejected.
+        let mut bad_obs_body = body.to_vec();
+        // image: 6 bytes, then dir[0] at bytes 6..10.
+        bad_obs_body[6..10].copy_from_slice(&4u32.to_le_bytes());
+        assert!(matches!(
+            decode_observations(&bad_obs_body, &shape, &mut obs_buf),
+            Err(MessageError::Malformed(_))
+        ));
+
+        // Mixed-part Stepped.
+        let final_store = (vec![9u8, 8, 7], vec![2u32], vec![3.0f32, -3.0]);
+        let expected_step = BatchStep {
+            observations: expected_obs,
+            rewards: &[1.0, 2.0],
+            terminated: &[true, false],
+            truncated: &[false, false],
+            final_indices: &[0],
+            final_observations: Observations::new(&obs_space, &final_store),
+            final_returns: &[12.5],
+            final_lengths: &[5],
+        };
+        encode_stepped(&expected_step, &mut wire);
+        let (header, body) = decode_header_and_body(&wire);
+        assert_eq!(header.kind, MessageKind::Stepped);
+        header.check_length(Some(&shape)).unwrap();
+        let mut step_buf = StepBuffers::new(&shape);
+        decode_stepped(body, &shape, &mut step_buf).unwrap();
+        assert_eq!(step_buf.as_step(&obs_space), expected_step);
+
+        // Discrete observation value >= limit in Stepped.observations is rejected.
+        let mut bad_step_obs = body.to_vec();
+        bad_step_obs[6..10].copy_from_slice(&4u32.to_le_bytes());
+        assert!(matches!(
+            decode_stepped(&bad_step_obs, &shape, &mut step_buf),
+            Err(MessageError::Malformed(_))
+        ));
+
+        // Discrete observation value >= limit in Stepped.final_observations is rejected.
+        // Offset of final_observations: obs(6+8+16=30) + rewards(8) + flags(4) + count(4) + indices(4) = 50.
+        // Inside final_observations: image(3 bytes), then dir[0] at offset 53..57.
+        let mut bad_final_obs = body.to_vec();
+        bad_final_obs[53..57].copy_from_slice(&4u32.to_le_bytes());
+        assert!(matches!(
+            decode_stepped(&bad_final_obs, &shape, &mut step_buf),
+            Err(MessageError::Malformed(_))
+        ));
     }
 
     #[test]
@@ -1565,13 +1984,14 @@ mod tests {
             }
             .build()
             .unwrap();
-            let Space::Discrete(num_actions) = batch.action_space() else {
+            let obs_space = batch.observation_space().clone();
+            let &ActionSpace::Discrete(num_actions) = batch.action_space() else {
                 panic!("expected discrete action space");
             };
-            let shape = BatchShape::new(COUNT, batch.observation_len(), num_actions).unwrap();
+            let shape = BatchShape::for_spaces(COUNT, &obs_space, batch.action_space()).unwrap();
 
             let mut wire = Vec::new();
-            let mut obs_buf = Vec::new();
+            let mut obs_buf = PartBuffers::new(&shape);
             let mut step_buf = StepBuffers::new(&shape);
 
             let initial = batch.reset(Some(SEED)).unwrap();
@@ -1580,23 +2000,23 @@ mod tests {
             assert_eq!(header.kind, MessageKind::Observations);
             header.check_length(Some(&shape)).unwrap();
             decode_observations(body, &shape, &mut obs_buf).unwrap();
-            assert_eq!(obs_buf.as_slice(), initial);
+            assert_eq!(Observations::new(&obs_space, &obs_buf), initial);
 
             let mut saw_finish = false;
             let mut saw_no_finish_after_finish = false;
 
             for step_idx in 0..STEPS {
-                let actions: Vec<usize> = (0..COUNT)
-                    .map(|env_idx| ((step_idx % 3) * 2 + env_idx + step_idx) % num_actions)
+                let actions: Vec<u32> = (0..COUNT)
+                    .map(|env_idx| (((step_idx % 3) * 2 + env_idx + step_idx) as u32) % num_actions)
                     .collect();
-                let step = batch.step(&actions).unwrap();
+                let step = batch.step(Actions::Discrete(&actions)).unwrap();
 
                 encode_stepped(&step, &mut wire);
                 let (header, body) = decode_header_and_body(&wire);
                 assert_eq!(header.kind, MessageKind::Stepped);
                 header.check_length(Some(&shape)).unwrap();
                 decode_stepped(body, &shape, &mut step_buf).unwrap();
-                assert_eq!(step_buf.as_step(), step);
+                assert_eq!(step_buf.as_step(&obs_space), step);
 
                 if !step.final_indices.is_empty() {
                     saw_finish = true;
@@ -1621,8 +2041,8 @@ mod tests {
     #[test]
     fn test_every_cut_or_extended_message_is_rejected() {
         let ex = fixed_examples();
-        let mut actions = Vec::new();
-        let mut obs = Vec::new();
+        let mut actions = ActionBuffer::new(&ex.shape);
+        let mut obs = PartBuffers::new(&ex.shape);
         let mut step_buf = StepBuffers::new(&ex.shape);
 
         let check_cut_and_extended = |body: &[u8], decode: &mut dyn FnMut(&[u8]) -> bool| {
@@ -1659,7 +2079,7 @@ mod tests {
             decode_step(b, &ex.shape, &mut actions).is_err()
         });
         check_cut_and_extended(&ex.opened_bytes[HEADER_LEN..], &mut |b| {
-            decode_opened(b, ex.shape.env_count()).is_err()
+            decode_opened(b).is_err()
         });
         check_cut_and_extended(&ex.observations_bytes[HEADER_LEN..], &mut |b| {
             decode_observations(b, &ex.shape, &mut obs).is_err()
@@ -1779,13 +2199,17 @@ mod tests {
         ));
 
         // Build a valid two-finished stepped body to test repeated and out-of-order indices
+        let obs_store = vec![0.5f32, -1.0, 2.0, 0.25];
+        let final_store = vec![1.0f32, 2.0, 3.0, 4.0];
         let both_finished = BatchStep {
-            observations: &[0.5, -1.0, 2.0, 0.25],
+            observations: Observations::new(&ex.obs_space, &obs_store),
             rewards: &[1.0, -0.5],
             terminated: &[true, true],
             truncated: &[false, false],
             final_indices: &[0, 1],
-            final_observations: &[1.0, 2.0, 3.0, 4.0],
+            final_observations: Observations::new(&ex.obs_space, &final_store),
+            final_returns: &[1.0, -0.5],
+            final_lengths: &[1, 2],
         };
         let mut both_wire = Vec::new();
         encode_stepped(&both_finished, &mut both_wire);
@@ -1818,13 +2242,16 @@ mod tests {
         ));
 
         // Flag set with no finished indices
+        let empty_finals: Vec<f32> = vec![];
         let none_finished = BatchStep {
-            observations: &[0.5, -1.0, 2.0, 0.25],
+            observations: Observations::new(&ex.obs_space, &obs_store),
             rewards: &[1.0, -0.5],
             terminated: &[false, false],
             truncated: &[false, false],
             final_indices: &[],
-            final_observations: &[],
+            final_observations: Observations::new(&ex.obs_space, &empty_finals),
+            final_returns: &[],
+            final_lengths: &[],
         };
         let mut none_wire = Vec::new();
         encode_stepped(&none_finished, &mut none_wire);
@@ -1857,7 +2284,12 @@ mod tests {
 
     #[test]
     fn test_impossible_lengths_are_rejected() {
-        let shape = BatchShape::new(3, 4, 2).unwrap();
+        let shape = BatchShape::from_parts(
+            3,
+            vec![PartShape::Real { len: 4 }],
+            ActionShape::Discrete { limit: 2 },
+        )
+        .unwrap();
 
         let check = |kind: MessageKind, len: usize, s: Option<&BatchShape>| {
             Header { kind, len }.check_length(s)
@@ -1959,28 +2391,80 @@ mod tests {
 
     #[test]
     fn test_shapes_that_do_not_fit_are_rejected() {
-        assert_eq!(BatchShape::new(0, 1, 1), None);
-        assert_eq!(BatchShape::new(1, 0, 1), None);
-        assert_eq!(BatchShape::new(1, 1, 0), None);
+        let one_real = vec![PartShape::Real { len: 1 }];
+        let one_discrete = ActionShape::Discrete { limit: 1 };
+
+        assert_eq!(
+            BatchShape::from_parts(0, one_real.clone(), one_discrete),
+            None
+        );
+        assert_eq!(BatchShape::from_parts(1, vec![], one_discrete), None);
+        assert_eq!(
+            BatchShape::from_parts(1, vec![PartShape::Real { len: 0 }], one_discrete),
+            None
+        );
+        assert_eq!(
+            BatchShape::from_parts(1, vec![PartShape::Byte { len: 0 }], one_discrete),
+            None
+        );
+        assert_eq!(
+            BatchShape::from_parts(1, vec![PartShape::Discrete { limit: 0 }], one_discrete),
+            None
+        );
+        assert_eq!(
+            BatchShape::from_parts(1, one_real.clone(), ActionShape::Discrete { limit: 0 }),
+            None
+        );
+        assert_eq!(
+            BatchShape::from_parts(1, one_real.clone(), ActionShape::Continuous { len: 0 }),
+            None
+        );
 
         #[cfg(target_pointer_width = "64")]
         {
             let above_u32 = u32::MAX as usize + 1;
-            assert_eq!(BatchShape::new(above_u32, 1, 1), None);
-            assert_eq!(BatchShape::new(1, above_u32, 1), None);
-            assert_eq!(BatchShape::new(1, 1, above_u32), None);
+            assert_eq!(
+                BatchShape::from_parts(above_u32, one_real.clone(), one_discrete),
+                None
+            );
+            assert_eq!(
+                BatchShape::from_parts(1, vec![PartShape::Real { len: above_u32 }], one_discrete),
+                None
+            );
+            assert_eq!(
+                BatchShape::from_parts(
+                    1,
+                    one_real.clone(),
+                    ActionShape::Continuous { len: above_u32 }
+                ),
+                None
+            );
         }
 
-        // For observation_len = 1, largest_reply = 18 * env_count + 4.
-        let max_count = (u32::MAX as usize - 4) / 18;
-        let largest = BatchShape::new(max_count, 1, 1).unwrap();
+        // For 1 Real value (4 bytes), largest_reply = 26 * env_count + 4.
+        let max_count = (u32::MAX as usize - 4) / 26;
+        let largest = BatchShape::from_parts(max_count, one_real.clone(), one_discrete).unwrap();
         assert_eq!(largest.env_count(), max_count);
-        assert_eq!(largest.observation_len(), 1);
-        assert_eq!(largest.num_actions(), 1);
-        assert_eq!(largest.largest_reply(), max_count * 18 + 4);
+        assert_eq!(largest.total_obs_values(), 1);
+        assert_eq!(largest.opened_action_size(), 1);
+        assert_eq!(largest.largest_reply(), max_count * 26 + 4);
         assert!(largest.largest_reply() <= u32::MAX as usize);
+        assert_eq!(
+            BatchShape::from_parts(max_count + 1, one_real.clone(), one_discrete),
+            None
+        );
 
-        assert_eq!(BatchShape::new(max_count + 1, 1, 1), None);
+        // Continuous Step body overflow (step_body = env_count * len * 4 > u32::MAX).
+        assert_eq!(
+            BatchShape::from_parts(
+                2,
+                one_real,
+                ActionShape::Continuous {
+                    len: (u32::MAX as usize / 8) + 1
+                }
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2041,8 +2525,8 @@ mod tests {
         ];
 
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5eed_cafe);
-        let mut actions = Vec::new();
-        let mut obs = Vec::new();
+        let mut actions = ActionBuffer::new(&ex.shape);
+        let mut obs = PartBuffers::new(&ex.shape);
         let mut step_buf = StepBuffers::new(&ex.shape);
         let mut body = Vec::with_capacity(200);
 
@@ -2073,7 +2557,7 @@ mod tests {
             let _ = decode_open(&body);
             let _ = decode_reset(&body);
             let _ = decode_step(&body, &ex.shape, &mut actions);
-            let _ = decode_opened(&body, ex.shape.env_count());
+            let _ = decode_opened(&body);
             let _ = decode_observations(&body, &ex.shape, &mut obs);
             let _ = decode_stepped(&body, &ex.shape, &mut step_buf);
             let _ = decode_failed(&body);

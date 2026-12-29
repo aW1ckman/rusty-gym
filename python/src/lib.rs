@@ -19,7 +19,8 @@ use pyo3::{
 use rusty_gym::{
     core::{
         batch::{self, Autoreset, BatchError},
-        spaces::Space,
+        layout::Actions,
+        spaces::{ActionSpace, Space},
     },
     envs::spec::{BatchSpec, EnvSpec},
     open::{Location, OpenError, open},
@@ -55,6 +56,7 @@ struct Batch {
     observation_labels: Vec<String>,
     observation_low: Vec<f32>,
     observation_high: Vec<f32>,
+    part_name: String,
     autoreset: Autoreset,
     env: EnvSpec,
 }
@@ -62,7 +64,7 @@ struct Batch {
 struct State {
     // `None` once the batch is closed.
     batch: Option<Box<dyn batch::Batch>>,
-    actions: Vec<usize>,
+    actions: Vec<u32>,
 }
 
 /// Results from one call to `Batch.step`. Each array is new and belongs to the caller.
@@ -110,21 +112,49 @@ impl Batch {
                 OpenError::Spec(err) => PyValueError::new_err(err.to_string()),
                 OpenError::Connection(err) => PyConnectionError::new_err(err.to_string()),
             })?;
-        let (Space::Box { low, high, labels }, Space::Discrete(action_count)) =
-            (batch.observation_bounds(), batch.action_space())
-        else {
-            return Err(PyNotImplementedError::new_err(format!(
+        let unsupported = || {
+            PyNotImplementedError::new_err(format!(
                 "{env} has spaces that the Python bindings do not support; use it from Rust"
-            )));
+            ))
+        };
+        let (part_name, observation_len, observation_low, observation_high, observation_labels) =
+            match batch.observation_space().parts.as_slice() {
+                [part] => match &part.space {
+                    Space::Real {
+                        shape,
+                        low,
+                        high,
+                        labels,
+                    } if shape.len() == 1 => {
+                        let len = part.space.len();
+                        let low = if low.len() == 1 {
+                            vec![low[0]; len]
+                        } else {
+                            low.clone()
+                        };
+                        let high = if high.len() == 1 {
+                            vec![high[0]; len]
+                        } else {
+                            high.clone()
+                        };
+                        (part.name.clone(), len, low, high, labels.clone())
+                    }
+                    _ => return Err(unsupported()),
+                },
+                _ => return Err(unsupported()),
+            };
+        let &ActionSpace::Discrete(action_count) = batch.action_space() else {
+            return Err(unsupported());
         };
 
         Ok(Batch {
             env_count: batch.env_count(),
-            observation_len: batch.observation_len(),
-            action_count,
-            observation_labels: labels,
-            observation_low: low,
-            observation_high: high,
+            observation_len,
+            action_count: action_count as usize,
+            observation_labels,
+            observation_low,
+            observation_high,
+            part_name,
             autoreset: spec.autoreset,
             env: spec.env,
             state: Mutex::new(State {
@@ -178,7 +208,7 @@ impl Batch {
         let observations = py
             .detach(|| batch.reset(seed))
             .map_err(|err| PyConnectionError::new_err(err.to_string()))?;
-        self.rows(py, observations)
+        self.rows(py, observations.f32(&self.part_name))
     }
 
     /// Steps every environment with the matching action and returns a BatchStep.
@@ -203,17 +233,21 @@ impl Batch {
         read_actions(actions, buffer)?;
 
         let step = py
-            .detach(|| batch.step(buffer))
+            .detach(|| batch.step(Actions::Discrete(buffer)))
             .map_err(|err| self.step_error(actions, err))?;
 
         let final_indices: Vec<i64> = step.final_indices.iter().map(|&i| i as i64).collect();
         Ok(BatchStep {
-            observations: self.rows(py, step.observations)?.unbind(),
+            observations: self
+                .rows(py, step.observations.f32(&self.part_name))?
+                .unbind(),
             rewards: step.rewards.to_pyarray(py).unbind(),
             terminated: step.terminated.to_pyarray(py).unbind(),
             truncated: step.truncated.to_pyarray(py).unbind(),
             final_indices: final_indices.into_pyarray(py).unbind(),
-            final_observations: self.rows(py, step.final_observations)?.unbind(),
+            final_observations: self
+                .rows(py, step.final_observations.f32(&self.part_name))?
+                .unbind(),
         })
     }
 
@@ -269,7 +303,9 @@ impl Batch {
                 )),
                 Err(err) => err,
             },
-            BatchError::WrongActionCount { .. } => PyValueError::new_err(err.to_string()),
+            BatchError::WrongActionCount { .. }
+            | BatchError::WrongActionKind
+            | BatchError::NonFiniteAction { .. } => PyValueError::new_err(err.to_string()),
             BatchError::Connection(_) => PyConnectionError::new_err(err.to_string()),
         }
     }
@@ -285,7 +321,7 @@ fn closed() -> PyErr {
 
 // Fills `buffer` with `actions`. A number that does not fit becomes one that no environment allows,
 // so that the batch itself decides which error comes first.
-fn read_actions(actions: &Bound<'_, PyAny>, buffer: &mut Vec<usize>) -> PyResult<()> {
+fn read_actions(actions: &Bound<'_, PyAny>, buffer: &mut Vec<u32>) -> PyResult<()> {
     let py = actions.py();
     let array = actions
         .cast::<PyUntypedArray>()
@@ -328,11 +364,11 @@ fn read_actions(actions: &Bound<'_, PyAny>, buffer: &mut Vec<usize>) -> PyResult
     Ok(())
 }
 
-fn fill<T: Copy + TryInto<usize>>(buffer: &mut Vec<usize>, actions: &[T]) {
+fn fill<T: Copy + TryInto<u32>>(buffer: &mut Vec<u32>, actions: &[T]) {
     buffer.extend(
         actions
             .iter()
-            .map(|&action| action.try_into().unwrap_or(usize::MAX)),
+            .map(|&action| action.try_into().unwrap_or(u32::MAX)),
     );
 }
 

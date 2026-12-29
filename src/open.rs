@@ -41,15 +41,17 @@ impl std::error::Error for OpenError {
 /// Fails with [`OpenError::Spec`] if `spec` is invalid or [`OpenError::Connection`] if a remote
 /// connection cannot be opened.
 pub fn open(spec: &BatchSpec, location: &Location) -> Result<Box<dyn Batch>, OpenError> {
-    let first = spec.validate().map_err(OpenError::Spec)?;
+    let first = spec.validate_one().map_err(OpenError::Spec)?;
     match location {
-        Location::InProcess => {
-            let batch = spec.build_from(first).map_err(OpenError::Spec)?;
-            Ok(Box::new(batch))
-        }
+        Location::InProcess => spec.build_from(first).map_err(OpenError::Spec),
         Location::Remote(config) => {
-            let batch = RemoteBatch::connect(spec, first.as_ref(), config)
-                .map_err(OpenError::Connection)?;
+            let batch = RemoteBatch::connect_with_spaces(
+                spec,
+                first.observation_space(),
+                first.action_space(),
+                config,
+            )
+            .map_err(OpenError::Connection)?;
             Ok(Box::new(batch))
         }
     }
@@ -70,7 +72,8 @@ mod tests {
     use super::*;
     use crate::core::{
         batch::{Autoreset, BatchCreateError, BatchError, RefusalCode},
-        spaces::Space,
+        layout::Actions,
+        spaces::ActionSpace,
     };
     use crate::envs::{
         cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig,
@@ -161,11 +164,10 @@ mod tests {
             let mut remote = open(&spec, &remote_loc).unwrap();
 
             assert_eq!(local.env_count(), remote.env_count());
-            assert_eq!(local.observation_len(), remote.observation_len());
-            assert_eq!(local.observation_bounds(), remote.observation_bounds());
+            assert_eq!(local.observation_space(), remote.observation_space());
             assert_eq!(local.action_space(), remote.action_space());
 
-            let Space::Discrete(num_actions) = local.action_space() else {
+            let &ActionSpace::Discrete(num_actions) = local.action_space() else {
                 panic!("expected discrete action space");
             };
 
@@ -177,9 +179,9 @@ mod tests {
             let mut any_finished = false;
             for step_idx in 0..STEPS {
                 if step_idx == HALFWAY {
-                    let short_actions = [0usize; COUNT - 1];
-                    let local_short = local.step(&short_actions);
-                    let remote_short = remote.step(&short_actions);
+                    let short_actions = [0u32; COUNT - 1];
+                    let local_short = local.step(Actions::Discrete(&short_actions));
+                    let remote_short = remote.step(Actions::Discrete(&short_actions));
                     assert_eq!(
                         local_short,
                         Err(BatchError::WrongActionCount {
@@ -189,10 +191,10 @@ mod tests {
                     );
                     assert_eq!(local_short, remote_short);
 
-                    let mut invalid_actions = [0usize; COUNT];
+                    let mut invalid_actions = [0u32; COUNT];
                     invalid_actions[COUNT - 1] = num_actions;
-                    let local_invalid = local.step(&invalid_actions);
-                    let remote_invalid = remote.step(&invalid_actions);
+                    let local_invalid = local.step(Actions::Discrete(&invalid_actions));
+                    let remote_invalid = remote.step(Actions::Discrete(&invalid_actions));
                     assert_eq!(
                         local_invalid,
                         Err(BatchError::InvalidAction {
@@ -203,11 +205,11 @@ mod tests {
                     assert_eq!(local_invalid, remote_invalid);
                 }
 
-                let actions: Vec<usize> = (0..COUNT)
-                    .map(|env_idx| ((step_idx % 3) * 2 + env_idx + step_idx) % num_actions)
+                let actions: Vec<u32> = (0..COUNT)
+                    .map(|env_idx| (((step_idx % 3) * 2 + env_idx + step_idx) as u32) % num_actions)
                     .collect();
-                let local_step = local.step(&actions).unwrap();
-                let remote_step = remote.step(&actions).unwrap();
+                let local_step = local.step(Actions::Discrete(&actions)).unwrap();
+                let remote_step = remote.step(Actions::Discrete(&actions)).unwrap();
                 assert_eq!(local_step, remote_step);
 
                 if !local_step.final_indices.is_empty() {
@@ -297,7 +299,7 @@ mod tests {
             setting: "goal_pos",
             rule: "different from start_pos",
         });
-        let open_spec = OpenError::Spec(spec_err);
+        let open_spec = OpenError::Spec(spec_err.clone());
         assert_eq!(open_spec.to_string(), spec_err.to_string());
         assert!(open_spec.source().is_none());
 

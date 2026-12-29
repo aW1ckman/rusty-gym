@@ -12,20 +12,17 @@ use std::{
 
 use socket2::{SockRef, TcpKeepalive};
 
-use crate::core::{
-    batch::{Batch, BatchEnv, BatchError, ConnectionError, RefusalCode},
-    environment::Environment,
-};
-use crate::envs::spec::{BatchSpec, BatchSpecError};
+use crate::core::batch::{Batch, BatchError, ConnectionError, RefusalCode};
+use crate::envs::spec::{BatchSpec, BatchSpecError, BuiltEnv};
 use crate::remote::{
     connection::{Connection, ReceiveError},
     protocol::{
-        BatchShape, MessageError, MessageKind, Refusal, decode_open, decode_reset, decode_step,
-        encode_failed, encode_observations, encode_opened, encode_stepped,
+        ActionBuffer, BatchShape, MessageError, MessageKind, Refusal, decode_open, decode_reset,
+        decode_step, encode_failed, encode_observations, encode_opened, encode_stepped,
     },
 };
 
-type BatchBuilder = fn(&BatchSpec, Box<dyn Environment>) -> Result<BatchEnv, BatchSpecError>;
+type BatchBuilder = fn(&BatchSpec, BuiltEnv) -> Result<Box<dyn Batch>, BatchSpecError>;
 
 /// Settings and resource limits for a [`Server`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +94,7 @@ impl Drop for SlotGuard {
     }
 }
 
-/// TCP server that runs one [`BatchEnv`] per client connection.
+/// TCP server that runs one batch per client connection.
 pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
@@ -256,7 +253,7 @@ fn serve_batch(
     let mut open_body = Vec::new();
     conn.receive(&[MessageKind::Open], None, &mut open_body)?;
     let spec = decode_open(&open_body)?;
-    let (first, shape) = check_limits(&spec, config)?;
+    let first = check_limits(&spec, config)?;
     let Some(_batch_slot) = batches.try_claim() else {
         return Err(Ending::refused(
             RefusalCode::ServerFull,
@@ -269,13 +266,27 @@ fn serve_batch(
     // Everything whose size depends on the batch is declared after `_batch_slot`, so that its
     // memory is freed before the place is given back, including while unwinding from a panic.
     let mut batch = build_batch(&spec, first)?;
+    let shape = BatchShape::for_spaces(
+        batch.env_count(),
+        batch.observation_space(),
+        batch.action_space(),
+    )
+    .ok_or_else(|| {
+        Ending::refused(
+            RefusalCode::BatchTooLarge,
+            format!(
+                "replies for this batch could exceed {} bytes, the limit of this server; request fewer environments",
+                config.max_message_len
+            ),
+        )
+    })?;
     let mut wire_in = Vec::new();
     let mut wire_out = Vec::new();
 
     encode_opened(&shape, &mut wire_out);
     conn.send(&wire_out)?;
 
-    let mut actions = Vec::with_capacity(shape.env_count());
+    let mut actions = ActionBuffer::new(&shape);
     loop {
         conn.wait_for_message()?;
         let allowed = [MessageKind::Reset, MessageKind::Step];
@@ -284,17 +295,14 @@ fn serve_batch(
             encode_observations(batch.reset(seed)?, &mut wire_out);
         } else {
             decode_step(&wire_in, &shape, &mut actions)?;
-            encode_stepped(&batch.step(&actions)?, &mut wire_out);
+            encode_stepped(&batch.step(actions.as_actions())?, &mut wire_out);
         }
         conn.send(&wire_out)?;
     }
 }
 
 // Builds only one environment, so that a batch beyond a limit costs almost nothing to refuse.
-fn check_limits(
-    spec: &BatchSpec,
-    config: &ServerConfig,
-) -> Result<(Box<dyn Environment>, BatchShape), Ending> {
+fn check_limits(spec: &BatchSpec, config: &ServerConfig) -> Result<BuiltEnv, Ending> {
     if spec.count > config.max_envs_per_batch {
         return Err(Ending::refused(
             RefusalCode::BatchTooLarge,
@@ -304,9 +312,13 @@ fn check_limits(
             ),
         ));
     }
-    let first = spec.validate()?;
-    match BatchShape::for_batch(spec.count, first.as_ref()) {
-        Some(shape) if shape.largest_reply() <= config.max_message_len => Ok((first, shape)),
+    let first = spec.validate_one()?;
+    match BatchShape::for_spaces(
+        spec.count,
+        &first.observation_space(),
+        &first.action_space(),
+    ) {
+        Some(shape) if shape.largest_reply() <= config.max_message_len => Ok(first),
         _ => Err(Ending::refused(
             RefusalCode::BatchTooLarge,
             format!(
@@ -326,17 +338,22 @@ mod tests {
 
     use super::*;
     use crate::core::{
-        batch::Autoreset,
-        environment::{StepError, StepOutcome},
-        spaces::Space,
+        batch::{Autoreset, BatchEnv},
+        environment::{Environment, StepError, StepOutcome},
+        layout::{Actions, Array, Continuous, Discrete, Observations},
+        spaces::{ActionSpace, ObservationSpace, Space},
     };
-    use crate::envs::{cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig};
+    use crate::envs::{
+        cartpole::{CartPole, CartPoleConfig},
+        gridworld::GridWorldConfig,
+        pong::PongConfig,
+    };
     use crate::remote::{
         client::{RemoteBatch, RemoteConfig},
         protocol::{
-            ANY_KIND, HEADER_LEN, MAX_TEXT_MESSAGE, StepBuffers, VERSION, decode_failed,
-            decode_observations, decode_opened, decode_stepped, encode_open, encode_reset,
-            encode_step,
+            ANY_KIND, HEADER_LEN, MAX_TEXT_MESSAGE, PartBuffers, StepBuffers, VERSION,
+            decode_failed, decode_observations, decode_opened, decode_stepped, encode_open,
+            encode_reset, encode_step,
         },
     };
 
@@ -365,7 +382,12 @@ mod tests {
             conn.receive(ANY_KIND, None, &mut body).unwrap(),
             MessageKind::Opened
         );
-        let shape = decode_opened(&body, count).unwrap();
+        let (obs_values, action_size) = decode_opened(&body).unwrap();
+        let env = CartPole::default();
+        let shape =
+            BatchShape::for_spaces(count, &env.observation_space(), &env.action_space()).unwrap();
+        assert_eq!(obs_values, shape.total_obs_values());
+        assert_eq!(action_size, shape.opened_action_size());
         (conn, shape)
     }
 
@@ -413,12 +435,17 @@ mod tests {
         count: usize,
     ) -> Result<RemoteBatch, ConnectionError> {
         let spec = BatchSpec::new(CartPoleConfig::default(), count);
-        let first = spec.validate().unwrap();
+        let first = spec.validate_one().unwrap();
         let config = RemoteConfig {
             address: addr.to_string(),
             timeout: TEST_TIMEOUT,
         };
-        RemoteBatch::connect(&spec, first.as_ref(), &config)
+        RemoteBatch::connect_with_spaces(
+            &spec,
+            first.observation_space(),
+            first.action_space(),
+            &config,
+        )
     }
 
     #[test]
@@ -510,7 +537,7 @@ mod tests {
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_step(&[0, 1], &mut out);
+            encode_step(Actions::Discrete(&[0, 1]), &mut out);
             conn.send(&out[..HEADER_LEN]).unwrap();
             expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidRequest);
         }
@@ -557,25 +584,25 @@ mod tests {
         {
             let (mut conn, shape) = open_raw_cartpole(addr, 2);
             let mut out = Vec::new();
-            encode_step(&[0, 2], &mut out);
+            encode_step(Actions::Discrete(&[0, 2]), &mut out);
             conn.send(&out).unwrap();
             expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::InvalidRequest);
         }
 
         // The batch opened before all bad requests still works afterwards.
-        assert!(healthy.step(&[0, 1]).is_ok());
+        assert!(healthy.step(Actions::Discrete(&[0, 1])).is_ok());
     }
 
     #[test]
     fn test_limits_are_enforced() {
-        // CartPole has observation_len = 4, so largest_reply = count * 42 + 4:
-        // count = 2 -> 88 bytes (fits in 100), count = 3 -> 130 bytes (exceeds 100).
+        // CartPole has 1 Real part of 4 floats (16 bytes), so largest_reply = count * 50 + 4:
+        // count = 2 -> 104 bytes (fits in 120), count = 3 -> 154 bytes (exceeds 120).
         let addr = start_server(ServerConfig {
             address: "127.0.0.1:0".to_string(),
             max_batches: 1,
             max_connections: 4,
             max_envs_per_batch: 4,
-            max_message_len: 100,
+            max_message_len: 120,
             timeout: TEST_TIMEOUT,
         });
 
@@ -596,7 +623,7 @@ mod tests {
             encode_open(&BatchSpec::new(CartPoleConfig::default(), 3), &mut out);
             conn.send(&out).unwrap();
             let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::BatchTooLarge);
-            assert!(refusal.message.contains("100"));
+            assert!(refusal.message.contains("120"));
         }
 
         // Fill the single batch slot, then verify a second batch is refused with ServerFull.
@@ -681,7 +708,14 @@ mod tests {
                 let mut body = Vec::new();
                 match conn.receive(ANY_KIND, None, &mut body) {
                     Ok(MessageKind::Opened) => {
-                        let shape = decode_opened(&body, 2).unwrap();
+                        let _ = decode_opened(&body).unwrap();
+                        let env = CartPole::default();
+                        let shape = BatchShape::for_spaces(
+                            2,
+                            &env.observation_space(),
+                            &env.action_space(),
+                        )
+                        .unwrap();
                         Ok((conn, shape))
                     }
                     other => Err(format!("{other:?}")),
@@ -689,7 +723,7 @@ mod tests {
             });
 
             let mut step_msg = Vec::new();
-            encode_step(&[0, 1], &mut step_msg);
+            encode_step(Actions::Discrete(&[0, 1]), &mut step_msg);
             conn.send(&step_msg[..step_msg.len() / 2]).unwrap();
             let mut body = Vec::new();
             assert!(matches!(
@@ -719,7 +753,7 @@ mod tests {
             });
 
             let mut step_msg = Vec::new();
-            encode_step(&[0usize; TRICKLE_COUNT], &mut step_msg);
+            encode_step(Actions::Discrete(&[0u32; TRICKLE_COUNT]), &mut step_msg);
             let start = Instant::now();
             let mut closed_during_write = false;
             for &byte in &step_msg {
@@ -752,14 +786,34 @@ mod tests {
         if let Some(remaining) = Duration::from_millis(1000).checked_sub(idle_since.elapsed()) {
             thread::sleep(remaining);
         }
-        assert!(idle.step(&[0, 1]).is_ok());
+        assert!(idle.step(Actions::Discrete(&[0, 1])).is_ok());
     }
 
     struct PanickingEnv;
 
     impl Environment for PanickingEnv {
-        fn observation_len(&self) -> usize {
-            4
+        type Action = Discrete;
+        type Observation = Array<f32>;
+
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Discrete(2)
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::single(
+                "state",
+                Space::Real {
+                    shape: vec![4],
+                    low: vec![-1.0; 4],
+                    high: vec![1.0; 4],
+                    labels: vec![
+                        "a".to_string(),
+                        "b".to_string(),
+                        "c".to_string(),
+                        "d".to_string(),
+                    ],
+                },
+            )
         }
 
         fn reset_into(&mut self, _seed: Option<u64>, observation: &mut [f32]) {
@@ -768,45 +822,18 @@ mod tests {
 
         fn step_into(
             &mut self,
-            _action: usize,
+            _action: u32,
             _observation: &mut [f32],
         ) -> Result<StepOutcome, StepError> {
             panic!("intentional test panic inside environment");
         }
-
-        fn is_terminal(&self) -> bool {
-            false
-        }
-
-        fn observation_bounds(&self) -> Space {
-            Space::Box {
-                low: vec![-1.0; 4],
-                high: vec![1.0; 4],
-                labels: vec![
-                    "a".to_string(),
-                    "b".to_string(),
-                    "c".to_string(),
-                    "d".to_string(),
-                ],
-            }
-        }
-
-        fn action_space(&self) -> Space {
-            Space::Discrete(2)
-        }
-
-        fn name(&self) -> &str {
-            "CartPole"
-        }
     }
 
-    fn build_or_panic(
-        spec: &BatchSpec,
-        first: Box<dyn Environment>,
-    ) -> Result<BatchEnv, BatchSpecError> {
+    fn build_or_panic(spec: &BatchSpec, first: BuiltEnv) -> Result<Box<dyn Batch>, BatchSpecError> {
         if spec.count == 1 {
-            return BatchEnv::new(vec![Box::new(PanickingEnv)], Autoreset::SameStep)
-                .map_err(BatchSpecError::Batch);
+            let batch = BatchEnv::new(vec![PanickingEnv], Autoreset::SameStep)
+                .map_err(BatchSpecError::Batch)?;
+            return Ok(Box::new(batch));
         }
         spec.build_from(first)
     }
@@ -829,24 +856,369 @@ mod tests {
         survivor.reset(Some(7)).unwrap();
 
         let mut doomed = connect_remote_cartpole(addr, 1).unwrap();
-        let err = doomed.step(&[0]).unwrap_err();
+        let err = doomed.step(Actions::Discrete(&[0])).unwrap_err();
         assert!(matches!(
             err,
             BatchError::Connection(ConnectionError::Lost(_))
         ));
 
-        assert!(survivor.step(&[0, 1]).is_ok());
+        assert!(survivor.step(Actions::Discrete(&[0, 1])).is_ok());
 
         let mut replacement = retry_until(TEST_TIMEOUT, || connect_remote_cartpole(addr, 2));
         assert!(replacement.reset(Some(8)).is_ok());
+    }
+
+    struct MixedStubEnv {
+        limit: u32,
+        step: u32,
+        tag: u8,
+        done: bool,
+    }
+
+    impl MixedStubEnv {
+        fn new(limit: u32) -> Self {
+            MixedStubEnv {
+                limit,
+                step: 0,
+                tag: 0,
+                done: false,
+            }
+        }
+
+        fn write(&self, (image, dir, state): (&mut [u8], &mut u32, &mut [f32])) {
+            image[0] = self.tag;
+            image[1] = self.step as u8;
+            image[2] = self.tag.wrapping_add(self.step as u8);
+            *dir = self.step % 4;
+            state[0] = self.step as f32 * 0.25;
+            state[1] = -(self.step as f32);
+        }
+    }
+
+    impl Environment for MixedStubEnv {
+        type Action = Discrete;
+        type Observation = (Array<u8>, Discrete, Array<f32>);
+
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Discrete(3)
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::new([
+                (
+                    "image",
+                    Space::Byte {
+                        shape: vec![1, 3],
+                        low: vec![0],
+                        high: vec![255],
+                    },
+                ),
+                ("dir", Space::Discrete(4)),
+                (
+                    "state",
+                    Space::Real {
+                        shape: vec![2],
+                        low: vec![0.0, -100.0],
+                        high: vec![100.0, 0.0],
+                        labels: vec![],
+                    },
+                ),
+            ])
+        }
+
+        fn reset_into(&mut self, seed: Option<u64>, obs: (&mut [u8], &mut u32, &mut [f32])) {
+            if let Some(seed) = seed {
+                self.tag = (seed % 200) as u8;
+            }
+            self.step = 0;
+            self.done = false;
+            self.write(obs);
+        }
+
+        fn step_into(
+            &mut self,
+            action: u32,
+            obs: (&mut [u8], &mut u32, &mut [f32]),
+        ) -> Result<StepOutcome, StepError> {
+            if self.done {
+                return Err(StepError::EpisodeEnded);
+            }
+            if action >= 3 {
+                return Err(StepError::InvalidAction);
+            }
+            self.step += 1;
+            let terminated = self.step >= self.limit;
+            self.done = terminated;
+            self.write(obs);
+            Ok(StepOutcome {
+                reward: action as f32 + 0.5,
+                terminated,
+                truncated: false,
+            })
+        }
+    }
+
+    struct ContinuousStubEnv {
+        limit: u32,
+        step: u32,
+        x: f32,
+        y: f32,
+        done: bool,
+    }
+
+    impl ContinuousStubEnv {
+        fn new(limit: u32) -> Self {
+            ContinuousStubEnv {
+                limit,
+                step: 0,
+                x: 0.0,
+                y: 0.0,
+                done: false,
+            }
+        }
+    }
+
+    impl Environment for ContinuousStubEnv {
+        type Action = Continuous;
+        type Observation = Array<f32>;
+
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Continuous {
+                low: vec![-1.0, -2.0],
+                high: vec![1.0, 3.0],
+                labels: vec!["dx".to_string(), "dy".to_string()],
+            }
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::single(
+                "state",
+                Space::Real {
+                    shape: vec![2],
+                    low: vec![-100.0, -100.0],
+                    high: vec![100.0, 100.0],
+                    labels: vec![],
+                },
+            )
+        }
+
+        fn reset_into(&mut self, seed: Option<u64>, observation: &mut [f32]) {
+            self.x = seed.map_or(0.0, |s| (s % 11) as f32);
+            self.y = 0.0;
+            self.step = 0;
+            self.done = false;
+            observation.copy_from_slice(&[self.x, self.y]);
+        }
+
+        fn step_into(
+            &mut self,
+            action: &[f32],
+            observation: &mut [f32],
+        ) -> Result<StepOutcome, StepError> {
+            if self.done {
+                return Err(StepError::EpisodeEnded);
+            }
+            if action.len() != 2 || action.iter().any(|v| !v.is_finite()) {
+                return Err(StepError::InvalidAction);
+            }
+            self.step += 1;
+            self.x += action[0];
+            self.y += action[1];
+            let truncated = self.step >= self.limit;
+            self.done = truncated;
+            observation.copy_from_slice(&[self.x, self.y]);
+            Ok(StepOutcome {
+                reward: action[0] + action[1],
+                terminated: false,
+                truncated,
+            })
+        }
+    }
+
+    fn build_mixed_batch(
+        spec: &BatchSpec,
+        _first: BuiltEnv,
+    ) -> Result<Box<dyn Batch>, BatchSpecError> {
+        let envs = (0..spec.count)
+            .map(|i| MixedStubEnv::new((i as u32) + 2))
+            .collect();
+        let batch = BatchEnv::new(envs, spec.autoreset).map_err(BatchSpecError::Batch)?;
+        Ok(Box::new(batch))
+    }
+
+    fn build_continuous_batch(
+        spec: &BatchSpec,
+        _first: BuiltEnv,
+    ) -> Result<Box<dyn Batch>, BatchSpecError> {
+        let envs = (0..spec.count)
+            .map(|i| ContinuousStubEnv::new((i as u32) + 2))
+            .collect();
+        let batch = BatchEnv::new(envs, spec.autoreset).map_err(BatchSpecError::Batch)?;
+        Ok(Box::new(batch))
+    }
+
+    #[test]
+    fn test_mixed_parts_over_real_server() {
+        let mut server = Server::bind(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            timeout: TEST_TIMEOUT,
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        server.build_batch = build_mixed_batch;
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || server.run());
+
+        let sample = MixedStubEnv::new(2);
+        let obs_space = sample.observation_space();
+        let action_space = sample.action_space();
+
+        for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+            let spec = BatchSpec {
+                env: CartPoleConfig::default().into(),
+                count: 3,
+                autoreset,
+            };
+            let mut local = BatchEnv::new(
+                vec![
+                    MixedStubEnv::new(2),
+                    MixedStubEnv::new(3),
+                    MixedStubEnv::new(4),
+                ],
+                autoreset,
+            )
+            .unwrap();
+            let mut remote = RemoteBatch::connect_with_spaces(
+                &spec,
+                obs_space.clone(),
+                action_space.clone(),
+                &RemoteConfig {
+                    address: addr.to_string(),
+                    timeout: TEST_TIMEOUT,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                local.reset(Some(7)).unwrap(),
+                remote.reset(Some(7)).unwrap()
+            );
+            let mut finished = 0usize;
+            for step_idx in 0..20 {
+                let actions = [
+                    (step_idx % 3) as u32,
+                    ((step_idx + 1) % 3) as u32,
+                    ((step_idx + 2) % 3) as u32,
+                ];
+                let local_step = local.step(Actions::Discrete(&actions)).unwrap();
+                let remote_step = remote.step(Actions::Discrete(&actions)).unwrap();
+                assert_eq!(local_step, remote_step);
+                finished += local_step.final_indices.len();
+            }
+            assert!(finished >= 10);
+            assert_eq!(local.reset(None).unwrap(), remote.reset(None).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_continuous_actions_over_real_server() {
+        let mut server = Server::bind(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            timeout: TEST_TIMEOUT,
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        server.build_batch = build_continuous_batch;
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || server.run());
+
+        let sample = ContinuousStubEnv::new(2);
+        let obs_space = sample.observation_space();
+        let action_space = sample.action_space();
+
+        for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+            let spec = BatchSpec {
+                env: CartPoleConfig::default().into(),
+                count: 2,
+                autoreset,
+            };
+            let mut local = BatchEnv::new(
+                vec![ContinuousStubEnv::new(2), ContinuousStubEnv::new(3)],
+                autoreset,
+            )
+            .unwrap();
+            let mut remote = RemoteBatch::connect_with_spaces(
+                &spec,
+                obs_space.clone(),
+                action_space.clone(),
+                &RemoteConfig {
+                    address: addr.to_string(),
+                    timeout: TEST_TIMEOUT,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                local.reset(Some(9)).unwrap(),
+                remote.reset(Some(9)).unwrap()
+            );
+
+            // Non-finite action fails locally on both without breaking the remote batch or moving
+            // either batch.
+            let bad = Actions::Continuous(&[0.5, 0.5, f32::NAN, 0.0]);
+            assert_eq!(
+                local.step(bad),
+                Err(BatchError::NonFiniteAction { index: 1 })
+            );
+            assert_eq!(
+                remote.step(bad),
+                Err(BatchError::NonFiniteAction { index: 1 })
+            );
+
+            // Out-of-bounds finite actions are clamped identically in-process and on the server.
+            let mut finished = 0usize;
+            for step_idx in 0..15 {
+                let raw = [
+                    (step_idx as f32) - 4.0,
+                    (step_idx as f32) * 1.5 - 5.0,
+                    -((step_idx as f32) - 3.0),
+                    (step_idx as f32) - 6.0,
+                ];
+                let local_step = local.step(Actions::Continuous(&raw)).unwrap();
+                let remote_step = remote.step(Actions::Continuous(&raw)).unwrap();
+                assert_eq!(local_step, remote_step);
+                finished += local_step.final_indices.len();
+            }
+            assert!(finished >= 6);
+            assert_eq!(local.reset(None).unwrap(), remote.reset(None).unwrap());
+        }
+
+        // A raw client sending a non-finite continuous action is refused by the server.
+        let mut conn = raw_connect(addr);
+        let spec = BatchSpec::new(CartPoleConfig::default(), 2);
+        let mut out = Vec::new();
+        let mut body = Vec::new();
+        encode_open(&spec, &mut out);
+        conn.send(&out).unwrap();
+        assert_eq!(
+            conn.receive(ANY_KIND, None, &mut body).unwrap(),
+            MessageKind::Opened
+        );
+        let shape = BatchShape::for_spaces(2, &obs_space, &action_space).unwrap();
+        encode_step(
+            Actions::Continuous(&[0.0, 0.0, f32::INFINITY, 0.0]),
+            &mut out,
+        );
+        conn.send(&out).unwrap();
+        expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::InvalidRequest);
     }
 
     #[test]
     fn test_requests_sent_ahead_are_answered_in_order() {
         const COUNT: usize = 4;
         const SEED: u64 = 42;
-        const ACTIONS_1: [usize; COUNT] = [0, 1, 0, 1];
-        const ACTIONS_2: [usize; COUNT] = [1, 0, 1, 0];
+        const ACTIONS_1: [u32; COUNT] = [0, 1, 0, 1];
+        const ACTIONS_2: [u32; COUNT] = [1, 0, 1, 0];
 
         let addr = start_server(ServerConfig {
             address: "127.0.0.1:0".to_string(),
@@ -857,6 +1229,7 @@ mod tests {
         let mut reference = BatchSpec::new(CartPoleConfig::default(), COUNT)
             .build()
             .unwrap();
+        let obs_space = reference.observation_space().clone();
 
         let (mut conn, shape) = open_raw_cartpole(addr, COUNT);
 
@@ -864,15 +1237,15 @@ mod tests {
         let mut part = Vec::new();
         encode_reset(Some(SEED), &mut part);
         combined.extend_from_slice(&part);
-        encode_step(&ACTIONS_1, &mut part);
+        encode_step(Actions::Discrete(&ACTIONS_1), &mut part);
         combined.extend_from_slice(&part);
-        encode_step(&ACTIONS_2, &mut part);
+        encode_step(Actions::Discrete(&ACTIONS_2), &mut part);
         combined.extend_from_slice(&part);
 
         conn.send(&combined).unwrap();
 
         let mut body = Vec::new();
-        let mut obs = Vec::new();
+        let mut obs = PartBuffers::new(&shape);
         let mut step_buf = StepBuffers::new(&shape);
 
         assert_eq!(
@@ -880,21 +1253,30 @@ mod tests {
             MessageKind::Observations
         );
         decode_observations(&body, &shape, &mut obs).unwrap();
-        assert_eq!(obs.as_slice(), reference.reset(Some(SEED)).unwrap());
+        assert_eq!(
+            Observations::new(&obs_space, &obs),
+            reference.reset(Some(SEED)).unwrap()
+        );
 
         assert_eq!(
             conn.receive(ANY_KIND, Some(&shape), &mut body).unwrap(),
             MessageKind::Stepped
         );
         decode_stepped(&body, &shape, &mut step_buf).unwrap();
-        assert_eq!(step_buf.as_step(), reference.step(&ACTIONS_1).unwrap());
+        assert_eq!(
+            step_buf.as_step(&obs_space),
+            reference.step(Actions::Discrete(&ACTIONS_1)).unwrap()
+        );
 
         assert_eq!(
             conn.receive(ANY_KIND, Some(&shape), &mut body).unwrap(),
             MessageKind::Stepped
         );
         decode_stepped(&body, &shape, &mut step_buf).unwrap();
-        assert_eq!(step_buf.as_step(), reference.step(&ACTIONS_2).unwrap());
+        assert_eq!(
+            step_buf.as_step(&obs_space),
+            reference.step(Actions::Discrete(&ACTIONS_2)).unwrap()
+        );
     }
 
     #[test]

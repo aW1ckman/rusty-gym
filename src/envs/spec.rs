@@ -1,8 +1,9 @@
 use std::fmt;
 
 use crate::core::{
-    batch::{Autoreset, BatchCreateError, BatchEnv},
+    batch::{Autoreset, Batch, BatchCreateError, BatchEnv},
     environment::Environment,
+    spaces::{ActionSpace, ObservationSpace},
 };
 use crate::envs::{
     cartpole::{CartPole, CartPoleConfig},
@@ -47,7 +48,7 @@ pub struct BatchSpec {
 }
 
 /// Errors returned when validating or building a batch from a [`BatchSpec`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchSpecError {
     Environment(SettingError),
     Batch(BatchCreateError),
@@ -71,8 +72,33 @@ impl std::error::Error for BatchSpecError {
     }
 }
 
+/// One built environment produced while validating a [`BatchSpec`].
+pub(crate) enum BuiltEnv {
+    GridWorld(GridWorld),
+    CartPole(CartPole),
+    Pong(Pong),
+}
+
+impl BuiltEnv {
+    pub(crate) fn observation_space(&self) -> ObservationSpace {
+        match self {
+            BuiltEnv::GridWorld(env) => env.observation_space(),
+            BuiltEnv::CartPole(env) => env.observation_space(),
+            BuiltEnv::Pong(env) => env.observation_space(),
+        }
+    }
+
+    pub(crate) fn action_space(&self) -> ActionSpace {
+        match self {
+            BuiltEnv::GridWorld(env) => env.action_space(),
+            BuiltEnv::CartPole(env) => env.action_space(),
+            BuiltEnv::Pong(env) => env.action_space(),
+        }
+    }
+}
+
 impl EnvSpec {
-    /// Returns the name of the environment this specification builds, matching [`Environment::name`].
+    /// Returns the name of the environment this specification builds.
     pub fn name(&self) -> &'static str {
         match self {
             EnvSpec::GridWorld(_) => "GridWorld",
@@ -83,13 +109,28 @@ impl EnvSpec {
 
     /// Builds one environment from this specification, ready to step.
     /// Fails with a [`SettingError`] if the environment settings are invalid.
-    pub fn build(&self) -> Result<Box<dyn Environment>, SettingError> {
+    pub(crate) fn build_one(&self) -> Result<BuiltEnv, SettingError> {
         match *self {
-            EnvSpec::GridWorld(config) => Ok(Box::new(GridWorld::new(config)?)),
-            EnvSpec::CartPole(config) => Ok(Box::new(CartPole::new(config)?)),
-            EnvSpec::Pong(config) => Ok(Box::new(Pong::new(config)?)),
+            EnvSpec::GridWorld(config) => Ok(BuiltEnv::GridWorld(GridWorld::new(config)?)),
+            EnvSpec::CartPole(config) => Ok(BuiltEnv::CartPole(CartPole::new(config)?)),
+            EnvSpec::Pong(config) => Ok(BuiltEnv::Pong(Pong::new(config)?)),
         }
     }
+}
+
+fn build_typed<E: Environment + 'static>(
+    first: E,
+    count: usize,
+    autoreset: Autoreset,
+    mut make: impl FnMut() -> Result<E, SettingError>,
+) -> Result<Box<dyn Batch>, BatchSpecError> {
+    let mut envs = Vec::with_capacity(count);
+    envs.push(first);
+    for _ in 1..count {
+        envs.push(make().map_err(BatchSpecError::Environment)?);
+    }
+    let batch = BatchEnv::new(envs, autoreset).map_err(BatchSpecError::Batch)?;
+    Ok(Box::new(batch))
 }
 
 impl BatchSpec {
@@ -102,10 +143,17 @@ impl BatchSpec {
         }
     }
 
+    /// Checks the batch count and environment settings by building one environment.
+    /// Fails if `count` is zero, if `count` does not fit in a `u32`, or if building the
+    /// environment fails.
+    pub fn validate(&self) -> Result<(), BatchSpecError> {
+        self.validate_one().map(|_| ())
+    }
+
     /// Checks the batch count, then builds one environment to check its settings and returns it.
     /// Fails if `count` is zero, if `count` does not fit in a `u32`, or if building the
     /// environment fails.
-    pub fn validate(&self) -> Result<Box<dyn Environment>, BatchSpecError> {
+    pub(crate) fn validate_one(&self) -> Result<BuiltEnv, BatchSpecError> {
         if self.count == 0 {
             return Err(BatchSpecError::Batch(BatchCreateError::Empty));
         }
@@ -114,28 +162,31 @@ impl BatchSpec {
                 BatchCreateError::TooManyEnvironments { count: self.count },
             ));
         }
-        self.env.build().map_err(BatchSpecError::Environment)
+        self.env.build_one().map_err(BatchSpecError::Environment)
     }
 
-    /// Builds a [`BatchEnv`] of `count` environments whose first is `first`.
-    /// Expects `first` to come from [`Self::validate`], which has checked the count.
+    /// Builds a [`Batch`] of `count` environments whose first is `first`.
+    /// Expects `first` to come from [`Self::validate_one`], which has checked the count.
     /// Fails if building another environment fails or if [`BatchEnv::new`] rejects them.
-    pub(crate) fn build_from(
-        &self,
-        first: Box<dyn Environment>,
-    ) -> Result<BatchEnv, BatchSpecError> {
-        let mut envs = Vec::with_capacity(self.count);
-        envs.push(first);
-        for _ in 1..self.count {
-            envs.push(self.env.build().map_err(BatchSpecError::Environment)?);
+    pub(crate) fn build_from(&self, first: BuiltEnv) -> Result<Box<dyn Batch>, BatchSpecError> {
+        match (self.env, first) {
+            (EnvSpec::GridWorld(config), BuiltEnv::GridWorld(first)) => {
+                build_typed(first, self.count, self.autoreset, || GridWorld::new(config))
+            }
+            (EnvSpec::CartPole(config), BuiltEnv::CartPole(first)) => {
+                build_typed(first, self.count, self.autoreset, || CartPole::new(config))
+            }
+            (EnvSpec::Pong(config), BuiltEnv::Pong(first)) => {
+                build_typed(first, self.count, self.autoreset, || Pong::new(config))
+            }
+            _ => unreachable!("first environment must match the BatchSpec"),
         }
-        BatchEnv::new(envs, self.autoreset).map_err(BatchSpecError::Batch)
     }
 
-    /// Validates this specification and builds a [`BatchEnv`] containing `count` environments.
+    /// Validates this specification and builds a [`Batch`] containing `count` environments.
     /// Fails if validation fails or if [`BatchEnv::new`] rejects the built environments.
-    pub fn build(&self) -> Result<BatchEnv, BatchSpecError> {
-        let first = self.validate()?;
+    pub fn build(&self) -> Result<Box<dyn Batch>, BatchSpecError> {
+        let first = self.validate_one()?;
         self.build_from(first)
     }
 }
@@ -145,46 +196,64 @@ mod tests {
     use std::error::Error;
 
     use super::*;
-    use crate::core::{batch::Batch, spaces::Space};
+    use crate::core::{layout::Actions, spaces::ActionSpace};
     use crate::envs::gridworld::GridWorldAction;
 
     #[test]
     fn test_grid_world_settings_are_used() {
-        let spec = EnvSpec::from(GridWorldConfig {
-            grid_size: (4, 6),
-            start_pos: (1, 2),
-            goal_pos: Some((2, 3)),
-            max_steps: 7,
-            ..Default::default()
-        });
+        let spec = BatchSpec::new(
+            GridWorldConfig {
+                grid_size: (4, 6),
+                start_pos: (1, 2),
+                goal_pos: Some((2, 3)),
+                max_steps: 7,
+                ..Default::default()
+            },
+            1,
+        );
 
-        let mut env = spec.build().unwrap();
-        assert_eq!(env.reset(None), vec![1.0 / 3.0, 2.0 / 5.0]);
+        let mut batch = spec.build().unwrap();
+        assert_eq!(
+            batch.reset(None).unwrap().f32("state"),
+            &[1.0 / 3.0, 2.0 / 5.0]
+        );
 
-        let first = env.step(GridWorldAction::Right as usize).unwrap();
-        assert!(!first.terminated);
-        assert!(!first.truncated);
-        assert_eq!(first.observation, vec![2.0 / 3.0, 2.0 / 5.0]);
+        let first = batch
+            .step(Actions::Discrete(&[GridWorldAction::Right as u32]))
+            .unwrap();
+        assert_eq!(first.terminated, &[false]);
+        assert_eq!(first.truncated, &[false]);
+        assert_eq!(first.observations.f32("state"), &[2.0 / 3.0, 2.0 / 5.0]);
 
-        let second = env.step(GridWorldAction::Up as usize).unwrap();
-        assert!(second.terminated);
-        assert!(!second.truncated);
-        assert_eq!(second.observation, vec![2.0 / 3.0, 3.0 / 5.0]);
+        let second = batch
+            .step(Actions::Discrete(&[GridWorldAction::Up as u32]))
+            .unwrap();
+        assert_eq!(second.terminated, &[true]);
+        assert_eq!(second.truncated, &[false]);
+        assert_eq!(
+            second.final_observations.f32("state"),
+            &[2.0 / 3.0, 3.0 / 5.0]
+        );
 
-        let mut second_env = spec.build().unwrap();
+        let mut second_batch = spec.build().unwrap();
         for _ in 0..6 {
-            let res = second_env.step(GridWorldAction::Left as usize).unwrap();
-            assert!(!res.terminated);
-            assert!(!res.truncated);
+            let res = second_batch
+                .step(Actions::Discrete(&[GridWorldAction::Left as u32]))
+                .unwrap();
+            assert_eq!(res.terminated, &[false]);
+            assert_eq!(res.truncated, &[false]);
         }
-        let last = second_env.step(GridWorldAction::Left as usize).unwrap();
-        assert!(!last.terminated);
-        assert!(last.truncated);
+        let last = second_batch
+            .step(Actions::Discrete(&[GridWorldAction::Left as u32]))
+            .unwrap();
+        assert_eq!(last.terminated, &[false]);
+        assert_eq!(last.truncated, &[true]);
     }
 
-    fn check_spec_matches_hand<F>(env_spec: EnvSpec, autoreset: Autoreset, make_env: F)
+    fn check_spec_matches_hand<E, F>(env_spec: EnvSpec, autoreset: Autoreset, make_env: F)
     where
-        F: Fn() -> Box<dyn Environment>,
+        E: Environment,
+        F: Fn() -> E,
     {
         const COUNT: usize = 5;
         const SEED: u64 = 11;
@@ -201,11 +270,10 @@ mod tests {
             BatchEnv::new((0..COUNT).map(|_| make_env()).collect(), autoreset).unwrap();
 
         assert_eq!(from_spec.env_count(), by_hand.env_count());
-        assert_eq!(from_spec.observation_len(), by_hand.observation_len());
-        assert_eq!(from_spec.observation_bounds(), by_hand.observation_bounds());
+        assert_eq!(from_spec.observation_space(), by_hand.observation_space());
         assert_eq!(from_spec.action_space(), by_hand.action_space());
 
-        let Space::Discrete(num_actions) = from_spec.action_space() else {
+        let &ActionSpace::Discrete(num_actions) = from_spec.action_space() else {
             panic!("expected discrete action space");
         };
 
@@ -216,11 +284,11 @@ mod tests {
 
         let mut any_finished = false;
         for step_idx in 0..STEPS {
-            let actions: Vec<usize> = (0..COUNT)
-                .map(|env_idx| ((step_idx % 2) * 3 + env_idx + step_idx) % num_actions)
+            let actions: Vec<u32> = (0..COUNT)
+                .map(|env_idx| (((step_idx % 2) * 3 + env_idx + step_idx) as u32) % num_actions)
                 .collect();
-            let step_spec = from_spec.step(&actions).unwrap();
-            let step_hand = by_hand.step(&actions).unwrap();
+            let step_spec = from_spec.step(Actions::Discrete(&actions)).unwrap();
+            let step_hand = by_hand.step(Actions::Discrete(&actions)).unwrap();
             assert_eq!(step_spec, step_hand);
             if !step_spec.final_indices.is_empty() {
                 any_finished = true;
@@ -249,14 +317,12 @@ mod tests {
         };
         for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
             check_spec_matches_hand(grid_cfg.into(), autoreset, || {
-                Box::new(GridWorld::new(grid_cfg).unwrap())
+                GridWorld::new(grid_cfg).unwrap()
             });
             check_spec_matches_hand(cart_cfg.into(), autoreset, || {
-                Box::new(CartPole::new(cart_cfg).unwrap())
+                CartPole::new(cart_cfg).unwrap()
             });
-            check_spec_matches_hand(pong_cfg.into(), autoreset, || {
-                Box::new(Pong::new(pong_cfg).unwrap())
-            });
+            check_spec_matches_hand(pong_cfg.into(), autoreset, || Pong::new(pong_cfg).unwrap());
         }
     }
 
@@ -321,16 +387,13 @@ mod tests {
     }
 
     #[test]
-    fn test_spec_names_match_environment_names() {
-        let specs = [
-            EnvSpec::from(GridWorldConfig::default()),
-            EnvSpec::from(CartPoleConfig::default()),
-            EnvSpec::from(PongConfig::default()),
-        ];
-        for spec in specs {
-            let env = spec.build().unwrap();
-            assert_eq!(spec.name(), env.name());
-        }
+    fn test_spec_names() {
+        assert_eq!(
+            EnvSpec::from(GridWorldConfig::default()).name(),
+            "GridWorld"
+        );
+        assert_eq!(EnvSpec::from(CartPoleConfig::default()).name(), "CartPole");
+        assert_eq!(EnvSpec::from(PongConfig::default()).name(), "Pong");
     }
 
     // Changing a default changes the episodes of everyone who leaves it out, so `VERSION` in

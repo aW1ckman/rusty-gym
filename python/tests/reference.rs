@@ -8,10 +8,7 @@ use std::{
 };
 
 use rusty_gym::{
-    core::{
-        batch::{Autoreset, Batch},
-        spaces::Space,
-    },
+    core::{batch::Autoreset, layout::Actions, spaces::ActionSpace},
     envs::{
         cartpole::CartPoleConfig,
         gridworld::GridWorldConfig,
@@ -66,27 +63,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         autoreset,
     }
     .build()?;
-    let Space::Discrete(action_count) = batch.action_space() else {
+    let &ActionSpace::Discrete(action_count) = batch.action_space() else {
         return Err("expected a discrete action space".into());
     };
 
     let mut out = Vec::new();
-    write_floats(&mut out, batch.reset(Some(SEED))?);
+    write_floats(&mut out, batch.reset(Some(SEED))?.f32("state"));
     for step_idx in 0..STEPS {
-        let actions: Vec<usize> = (0..COUNT)
-            .map(|env_idx| (step_idx * 2 + step_idx / 7 + env_idx) % action_count)
+        let actions: Vec<u32> = (0..COUNT)
+            .map(|env_idx| ((step_idx * 2 + step_idx / 7 + env_idx) as u32) % action_count)
             .collect();
-        let step = batch.step(&actions)?;
-        write_floats(&mut out, step.observations);
+        let step = batch.step(Actions::Discrete(&actions))?;
+        write_floats(&mut out, step.observations.f32("state"));
         write_floats(&mut out, step.rewards);
         out.extend(step.terminated.iter().map(|&flag| u8::from(flag)));
         out.extend(step.truncated.iter().map(|&flag| u8::from(flag)));
         for &index in step.final_indices {
             out.extend_from_slice(&(index as i64).to_ne_bytes());
         }
-        write_floats(&mut out, step.final_observations);
+        write_floats(&mut out, step.final_observations.f32("state"));
     }
-    write_floats(&mut out, batch.reset(None)?);
+    write_floats(&mut out, batch.reset(None)?.f32("state"));
     io::stdout().write_all(&out)?;
     Ok(())
 }

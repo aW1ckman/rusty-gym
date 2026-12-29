@@ -6,14 +6,14 @@ use std::{
 
 use crate::core::{
     batch::{Batch, BatchError, BatchStep, ConnectionError, validate_actions},
-    environment::Environment,
-    spaces::Space,
+    layout::{Actions, Observations},
+    spaces::{ActionSpace, ObservationSpace},
 };
 use crate::envs::spec::BatchSpec;
 use crate::remote::{
     connection::{Connection, Deadline, ReceiveError, map_io_error},
     protocol::{
-        BatchShape, MessageError, MessageKind, Refusal, StepBuffers, decode_failed,
+        BatchShape, MessageError, MessageKind, PartBuffers, Refusal, StepBuffers, decode_failed,
         decode_observations, decode_opened, decode_stepped, encode_open, encode_reset, encode_step,
     },
 };
@@ -38,12 +38,12 @@ impl RemoteConfig {
 /// Client that implements [`Batch`] by forwarding `reset` and `step` to a server.
 pub(crate) struct RemoteBatch {
     shape: BatchShape,
-    observation_bounds: Space,
-    action_space: Space,
+    observation_space: ObservationSpace,
+    action_space: ActionSpace,
     state: Result<Connection, ConnectionError>,
     wire_out: Vec<u8>,
     wire_in: Vec<u8>,
-    observations: Vec<f32>,
+    observations: PartBuffers,
     step_buffers: StepBuffers,
 }
 
@@ -107,13 +107,14 @@ fn receive_reply(
 }
 
 impl RemoteBatch {
-    /// Connects to a server, opens `spec`, and checks the server's reply against `env` from
-    /// [`BatchSpec::validate`].
+    /// Connects to a server, opens `spec`, and checks the server's reply against
+    /// `observation_space` and `action_space`.
     /// Fails with a [`ConnectionError`] if connecting fails, the server refuses the batch, the
     /// reply is invalid or the timeout expires.
-    pub(crate) fn connect(
+    pub(crate) fn connect_with_spaces(
         spec: &BatchSpec,
-        env: &dyn Environment,
+        observation_space: ObservationSpace,
+        action_space: ActionSpace,
         config: &RemoteConfig,
     ) -> Result<Self, ConnectionError> {
         let stream = connect_with_timeout(&config.address, config.timeout)?;
@@ -125,18 +126,20 @@ impl RemoteBatch {
         conn.send(&wire_out)?;
 
         receive_reply(&mut conn, MessageKind::Opened, None, &mut wire_in)?;
-        let shape = decode_opened(&wire_in, spec.count)?;
-        if BatchShape::for_batch(spec.count, env) != Some(shape) {
+        let (obs_values, action_size) = decode_opened(&wire_in)?;
+        let shape = BatchShape::for_spaces(spec.count, &observation_space, &action_space)
+            .ok_or(ConnectionError::InvalidReply)?;
+        if obs_values != shape.total_obs_values() || action_size != shape.opened_action_size() {
             return Err(ConnectionError::InvalidReply);
         }
 
-        let observations = Vec::with_capacity(shape.env_count() * shape.observation_len());
+        let observations = PartBuffers::new(&shape);
         let step_buffers = StepBuffers::new(&shape);
 
         Ok(RemoteBatch {
             shape,
-            observation_bounds: env.observation_bounds(),
-            action_space: env.action_space(),
+            observation_space,
+            action_space,
             state: Ok(conn),
             wire_out,
             wire_in,
@@ -173,19 +176,15 @@ impl Batch for RemoteBatch {
         self.shape.env_count()
     }
 
-    fn observation_len(&self) -> usize {
-        self.shape.observation_len()
+    fn observation_space(&self) -> &ObservationSpace {
+        &self.observation_space
     }
 
-    fn observation_bounds(&self) -> Space {
-        self.observation_bounds.clone()
+    fn action_space(&self) -> &ActionSpace {
+        &self.action_space
     }
 
-    fn action_space(&self) -> Space {
-        self.action_space.clone()
-    }
-
-    fn reset(&mut self, seed: Option<u64>) -> Result<&[f32], BatchError> {
+    fn reset(&mut self, seed: Option<u64>) -> Result<Observations<'_>, BatchError> {
         self.check_usable()?;
         encode_reset(seed, &mut self.wire_out);
         let result = self.exchange(MessageKind::Observations).and_then(|()| {
@@ -196,12 +195,15 @@ impl Batch for RemoteBatch {
             )?)
         });
         self.end_on_error(result)?;
-        Ok(&self.observations)
+        Ok(Observations::new(
+            &self.observation_space,
+            &self.observations,
+        ))
     }
 
-    fn step(&mut self, actions: &[usize]) -> Result<BatchStep<'_>, BatchError> {
+    fn step(&mut self, actions: Actions<'_>) -> Result<BatchStep<'_>, BatchError> {
         self.check_usable()?;
-        validate_actions(actions, self.shape.env_count(), self.shape.num_actions())?;
+        validate_actions(actions, self.shape.env_count(), &self.action_space)?;
         encode_step(actions, &mut self.wire_out);
         let result = self.exchange(MessageKind::Stepped).and_then(|()| {
             Ok(decode_stepped(
@@ -211,7 +213,7 @@ impl Batch for RemoteBatch {
             )?)
         });
         self.end_on_error(result)?;
-        Ok(self.step_buffers.as_step())
+        Ok(self.step_buffers.as_step(&self.observation_space))
     }
 }
 
@@ -226,11 +228,11 @@ mod tests {
     };
 
     use super::*;
-    use crate::core::batch::RefusalCode;
-    use crate::envs::cartpole::CartPoleConfig;
+    use crate::core::{batch::RefusalCode, environment::Environment};
+    use crate::envs::cartpole::{CartPole, CartPoleConfig};
     use crate::remote::protocol::{
-        ANY_KIND, HEADER_LEN, Refusal, decode_open, encode_failed, encode_observations,
-        encode_opened, encode_stepped,
+        ANY_KIND, ActionShape, HEADER_LEN, PartShape, Refusal, decode_open, encode_failed,
+        encode_observations, encode_opened, encode_stepped,
     };
 
     fn spawn_fake_server<F>(handler: F) -> (SocketAddr, thread::JoinHandle<()>)
@@ -252,12 +254,21 @@ mod tests {
         timeout: Duration,
     ) -> Result<RemoteBatch, ConnectionError> {
         let spec = BatchSpec::new(CartPoleConfig::default(), count);
-        let first = spec.validate().unwrap();
+        let first = spec.validate_one().unwrap();
         let config = RemoteConfig {
             address: addr.to_string(),
             timeout,
         };
-        RemoteBatch::connect(&spec, first.as_ref(), &config)
+        RemoteBatch::connect_with_spaces(
+            &spec,
+            first.observation_space(),
+            first.action_space(),
+            &config,
+        )
+    }
+
+    fn cartpole_space() -> ObservationSpace {
+        CartPole::default().observation_space()
     }
 
     fn handshake_opened(conn: &mut Connection, count: usize) -> BatchShape {
@@ -269,7 +280,12 @@ mod tests {
         );
         let spec = decode_open(&body).unwrap();
         assert_eq!(spec.count, count);
-        let shape = BatchShape::new(count, 4, 2).unwrap();
+        let shape = BatchShape::from_parts(
+            count,
+            vec![PartShape::Real { len: 4 }],
+            ActionShape::Discrete { limit: 2 },
+        )
+        .unwrap();
         encode_opened(&shape, &mut out);
         conn.send(&out).unwrap();
         shape
@@ -289,15 +305,15 @@ mod tests {
         });
 
         let mut batch = connect_cartpole(addr, 2, Duration::from_secs(5)).unwrap();
-        let err = batch.step(&[0, 1]).unwrap_err();
+        let err = batch.step(Actions::Discrete(&[0, 1])).unwrap_err();
         assert!(matches!(
             err,
             BatchError::Connection(ConnectionError::Lost(_))
         ));
 
-        assert_eq!(batch.step(&[0, 1]), Err(err.clone()));
+        assert_eq!(batch.step(Actions::Discrete(&[0, 1])), Err(err.clone()));
         assert_eq!(batch.reset(Some(1)), Err(err.clone()));
-        assert_eq!(batch.step(&[0]), Err(err));
+        assert_eq!(batch.step(Actions::Discrete(&[0])), Err(err));
 
         server.join().unwrap();
     }
@@ -317,8 +333,10 @@ mod tests {
             );
 
             timed_out_rx.recv().unwrap();
+            let space = cartpole_space();
+            let store = vec![1.0f32; 8];
             let mut out = Vec::new();
-            encode_observations(&[1.0; 8], &mut out);
+            encode_observations(Observations::new(&space, &store), &mut out);
             let _ = conn.send(&out);
             let _ = sent_tx.send(());
         });
@@ -337,7 +355,7 @@ mod tests {
             Err(BatchError::Connection(ConnectionError::TimedOut))
         );
         assert_eq!(
-            batch.step(&[0, 1]),
+            batch.step(Actions::Discrete(&[0, 1])),
             Err(BatchError::Connection(ConnectionError::TimedOut))
         );
 
@@ -358,8 +376,10 @@ mod tests {
                 MessageKind::Reset
             );
 
+            let space = cartpole_space();
+            let store = vec![0.5f32; COUNT * 4];
             let mut out = Vec::new();
-            encode_observations(&[0.5; COUNT * 4], &mut out);
+            encode_observations(Observations::new(&space, &store), &mut out);
             for &byte in &out {
                 if raw.write_all(&[byte]).is_err() {
                     break;
@@ -436,7 +456,10 @@ mod tests {
             code: step_refusal.code,
             message: step_refusal.message,
         });
-        assert_eq!(batch.step(&[0, 1]), Err(expected.clone()));
+        assert_eq!(
+            batch.step(Actions::Discrete(&[0, 1])),
+            Err(expected.clone())
+        );
         assert_eq!(batch.reset(None), Err(expected));
         server_step.join().unwrap();
     }
@@ -451,7 +474,12 @@ mod tests {
                 conn.receive(ANY_KIND, None, &mut body).unwrap(),
                 MessageKind::Open
             );
-            let wrong_shape = BatchShape::new(2, 5, 2).unwrap();
+            let wrong_shape = BatchShape::from_parts(
+                2,
+                vec![PartShape::Real { len: 5 }],
+                ActionShape::Discrete { limit: 2 },
+            )
+            .unwrap();
             let mut out = Vec::new();
             encode_opened(&wrong_shape, &mut out);
             conn.send(&out).unwrap();
@@ -471,13 +499,15 @@ mod tests {
                 conn.receive(ANY_KIND, Some(&shape), &mut body).unwrap(),
                 MessageKind::Step
             );
+            let space = cartpole_space();
+            let store = vec![0.0f32; 8];
             let mut out = Vec::new();
-            encode_observations(&[0.0; 8], &mut out);
+            encode_observations(Observations::new(&space, &store), &mut out);
             conn.send(&out).unwrap();
         });
         let mut batch = connect_cartpole(addr, 2, Duration::from_secs(5)).unwrap();
         assert_eq!(
-            batch.step(&[0, 1]),
+            batch.step(Actions::Discrete(&[0, 1])),
             Err(BatchError::Connection(ConnectionError::InvalidReply))
         );
         server.join().unwrap();
@@ -491,13 +521,18 @@ mod tests {
                 conn.receive(ANY_KIND, Some(&shape), &mut body).unwrap(),
                 MessageKind::Step
             );
+            let space = cartpole_space();
+            let obs_store = vec![0.0f32; 8];
+            let empty_finals: Vec<f32> = vec![];
             let step = BatchStep {
-                observations: &[0.0; 8],
+                observations: Observations::new(&space, &obs_store),
                 rewards: &[1.0, 1.0],
                 terminated: &[false, false],
                 truncated: &[false, false],
                 final_indices: &[],
-                final_observations: &[],
+                final_observations: Observations::new(&space, &empty_finals),
+                final_returns: &[],
+                final_lengths: &[],
             };
             let mut out = Vec::new();
             encode_stepped(&step, &mut out);
@@ -508,7 +543,7 @@ mod tests {
         });
         let mut batch = connect_cartpole(addr, 2, Duration::from_secs(5)).unwrap();
         assert_eq!(
-            batch.step(&[0, 1]),
+            batch.step(Actions::Discrete(&[0, 1])),
             Err(BatchError::Connection(ConnectionError::InvalidReply))
         );
         server.join().unwrap();
@@ -527,7 +562,7 @@ mod tests {
         });
         let mut batch = connect_cartpole(addr, 2, Duration::from_secs(5)).unwrap();
         assert_eq!(
-            batch.step(&[0, 1]),
+            batch.step(Actions::Discrete(&[0, 1])),
             Err(BatchError::Connection(ConnectionError::InvalidReply))
         );
         server.join().unwrap();
@@ -543,8 +578,10 @@ mod tests {
                 conn.receive(ANY_KIND, Some(&shape), &mut body).unwrap(),
                 MessageKind::Reset
             );
+            let space = cartpole_space();
+            let store = vec![0.25f32; 8];
             let mut out = Vec::new();
-            encode_observations(&[0.25; 8], &mut out);
+            encode_observations(Observations::new(&space, &store), &mut out);
             conn.send(&out).unwrap();
         });
 
@@ -556,7 +593,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
 
         let mut batch = connect_cartpole(addr, 2, Duration::MAX).unwrap();
-        assert_eq!(batch.reset(None).unwrap(), &[0.25; 8]);
+        assert_eq!(batch.reset(None).unwrap().f32("state"), &[0.25; 8]);
         server.join().unwrap();
     }
 }
