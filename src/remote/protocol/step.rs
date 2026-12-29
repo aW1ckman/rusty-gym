@@ -2,7 +2,7 @@
 
 use crate::core::{
     batch::BatchStep,
-    layout::{Actions, Observations, PartData},
+    layout::{Actions, DynamicStore, Observations, PartData, PartVecMut},
 };
 use crate::remote::protocol::{
     MessageError, MessageKind,
@@ -10,9 +10,7 @@ use crate::remote::protocol::{
         Reader, begin_message, finish_message, read_f32_slice, read_u32_slice, u32_to_usize,
         usize_to_u32, write_f32_slice, write_u32_slice,
     },
-    shape::{
-        ActionBuffer, ActionShape, BatchShape, PartBuffer, PartBuffers, PartShape, StepBuffers,
-    },
+    shape::{ActionBuffer, ActionShape, BatchShape, PartShape, StepBuffers},
 };
 
 /// Encodes a `Reset` request into `out`, clearing any previous contents.
@@ -115,7 +113,7 @@ pub(in crate::remote) fn encode_observations(observations: Observations<'_>, out
 pub(in crate::remote) fn decode_observations(
     body: &[u8],
     shape: &BatchShape,
-    observations: &mut PartBuffers,
+    observations: &mut DynamicStore,
 ) -> Result<(), MessageError> {
     if body.len() != shape.observations_body_len() {
         return Err(MessageError::Malformed(
@@ -266,26 +264,26 @@ fn read_parts(
     bytes: &[u8],
     shape: &BatchShape,
     rows: usize,
-    out: &mut PartBuffers,
+    out: &mut DynamicStore,
 ) -> Result<(), MessageError> {
-    debug_assert_eq!(shape.parts.len(), out.parts.len());
+    debug_assert_eq!(shape.parts.len(), out.part_count());
     let mut reader = Reader::new(bytes);
-    for (&part_shape, buf) in shape.parts.iter().zip(&mut out.parts) {
+    for (&part_shape, buf) in shape.parts.iter().zip(out.parts_mut()) {
         match (part_shape, buf) {
-            (PartShape::Real { len }, PartBuffer::Real(values)) => {
+            (PartShape::Real { len }, PartVecMut::Real(values)) => {
                 let slice = reader.take(rows * len * 4)?;
                 read_f32_slice(slice, values);
             }
-            (PartShape::Byte { len }, PartBuffer::Byte(values)) => {
+            (PartShape::Byte { len }, PartVecMut::Byte(values)) => {
                 let slice = reader.take(rows * len)?;
                 values.clear();
                 values.extend_from_slice(slice);
             }
-            (PartShape::Discrete { limit }, PartBuffer::Discrete(values)) => {
+            (PartShape::Discrete { limit }, PartVecMut::Discrete(values)) => {
                 let slice = reader.take(rows * 4)?;
                 read_discrete_slice(slice, limit, values)?;
             }
-            _ => unreachable!("PartBuffers must be created from the same BatchShape"),
+            _ => unreachable!("DynamicStore must be created from the same BatchShape"),
         }
     }
     reader.finish()
@@ -376,7 +374,7 @@ mod tests {
         let (header, body) = decode_header_and_body(&wire);
         assert_eq!(header.kind, MessageKind::Observations);
         header.check_length(Some(&shape)).unwrap();
-        let mut obs_buf = PartBuffers::new(&shape);
+        let mut obs_buf = shape.part_store();
         decode_observations(body, &shape, &mut obs_buf).unwrap();
         assert_eq!(Observations::new(&obs_space, &obs_buf), expected_obs);
 
@@ -459,7 +457,7 @@ mod tests {
                     BatchShape::for_spaces(COUNT, &obs_space, batch.action_space()).unwrap();
 
                 let mut wire = Vec::new();
-                let mut obs_buf = PartBuffers::new(&shape);
+                let mut obs_buf = shape.part_store();
                 let mut step_buf = StepBuffers::new(&shape);
 
                 let initial = batch.reset(Some(SEED)).unwrap();

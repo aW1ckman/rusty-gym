@@ -67,7 +67,7 @@ pub(crate) use description::{
 pub(super) use description::{
     decode_list, decode_listing, decode_open, decode_opened, encode_list,
 };
-pub(super) use shape::{ActionBuffer, BatchShape, PartBuffers, StepBuffers};
+pub(super) use shape::{ActionBuffer, BatchShape, StepBuffers};
 pub(super) use step::{
     decode_observations, decode_reset, decode_step, decode_stepped, encode_observations,
     encode_reset, encode_step, encode_stepped,
@@ -657,7 +657,7 @@ mod tests {
         assert_eq!(out, ex.observations_bytes);
         let (header, body) = decode_header_and_body(&ex.observations_bytes);
         assert_eq!(header.kind, MessageKind::Observations);
-        let mut obs = PartBuffers::new(&ex.shape);
+        let mut obs = ex.shape.part_store();
         decode_observations(body, &ex.shape, &mut obs).unwrap();
         assert_eq!(Observations::new(&ex.obs_space, &obs), expected_obs);
 
@@ -693,7 +693,7 @@ mod tests {
     fn test_every_cut_or_extended_message_is_rejected() {
         let ex = fixed_examples();
         let mut actions = ActionBuffer::new(&ex.shape);
-        let mut obs = PartBuffers::new(&ex.shape);
+        let mut obs = ex.shape.part_store();
         let mut step_buf = StepBuffers::new(&ex.shape);
 
         let check_cut_and_extended = |body: &[u8], decode: &mut dyn FnMut(&[u8]) -> bool| {
@@ -1086,7 +1086,7 @@ mod tests {
 
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5eed_cafe);
         let mut actions = ActionBuffer::new(&ex.shape);
-        let mut obs = PartBuffers::new(&ex.shape);
+        let mut obs = ex.shape.part_store();
         let mut step_buf = StepBuffers::new(&ex.shape);
         let mut body = Vec::with_capacity(200);
 

@@ -2,7 +2,7 @@
 
 use crate::core::{
     batch::BatchStep,
-    layout::{Actions, Observations, PartData, PartStore, sealed::PartStoreSealed},
+    layout::{Actions, DynamicStore, Observations, PartKind},
     spaces::{ActionSpace, ObservationSpace, Space},
 };
 
@@ -33,53 +33,6 @@ pub(in crate::remote) struct BatchShape {
     pub(super) parts: Vec<PartShape>,
     pub(super) action: ActionShape,
     pub(super) obs_row_bytes: usize,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum PartBuffer {
-    Real(Vec<f32>),
-    Byte(Vec<u8>),
-    Discrete(Vec<u32>),
-}
-
-/// Reusable typed storage for every observation part of a remote batch.
-#[derive(Debug, Clone, PartialEq)]
-pub(in crate::remote) struct PartBuffers {
-    pub(super) parts: Vec<PartBuffer>,
-}
-
-impl PartStoreSealed for PartBuffers {}
-
-impl PartStore for PartBuffers {
-    fn part(&self, index: usize) -> PartData<'_> {
-        match &self.parts[index] {
-            PartBuffer::Real(values) => PartData::Real(values),
-            PartBuffer::Byte(values) => PartData::Byte(values),
-            PartBuffer::Discrete(values) => PartData::Discrete(values),
-        }
-    }
-}
-
-impl PartBuffers {
-    /// Allocates reusable buffers sized for `shape`.
-    pub(in crate::remote) fn new(shape: &BatchShape) -> Self {
-        let parts = shape
-            .parts
-            .iter()
-            .map(|&part| match part {
-                PartShape::Real { len } => {
-                    PartBuffer::Real(Vec::with_capacity(shape.env_count * len))
-                }
-                PartShape::Byte { len } => {
-                    PartBuffer::Byte(Vec::with_capacity(shape.env_count * len))
-                }
-                PartShape::Discrete { .. } => {
-                    PartBuffer::Discrete(Vec::with_capacity(shape.env_count))
-                }
-            })
-            .collect();
-        PartBuffers { parts }
-    }
 }
 
 /// Reusable buffer that owns the decoded actions of a `Step` request on the server.
@@ -114,12 +67,12 @@ impl ActionBuffer {
 /// Reusable buffers that own the decoded fields of a `Stepped` message.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::remote) struct StepBuffers {
-    pub(super) observations: PartBuffers,
+    pub(super) observations: DynamicStore,
     pub(super) rewards: Vec<f32>,
     pub(super) terminated: Vec<bool>,
     pub(super) truncated: Vec<bool>,
     pub(super) final_indices: Vec<usize>,
-    pub(super) final_observations: PartBuffers,
+    pub(super) final_observations: DynamicStore,
     pub(super) final_returns: Vec<f32>,
     pub(super) final_lengths: Vec<u32>,
 }
@@ -234,6 +187,18 @@ impl BatchShape {
         BatchShape::from_parts(env_count, parts, action)
     }
 
+    /// Allocates empty observation storage with capacity for `env_count` rows.
+    pub(in crate::remote) fn part_store(&self) -> DynamicStore {
+        DynamicStore::with_capacity(
+            self.env_count,
+            self.parts.iter().map(|&part| match part {
+                PartShape::Real { len } => PartKind::Real(len),
+                PartShape::Byte { len } => PartKind::Byte(len),
+                PartShape::Discrete { .. } => PartKind::Discrete,
+            }),
+        )
+    }
+
     /// Returns the number of environments in the batch.
     pub(in crate::remote) fn env_count(&self) -> usize {
         self.env_count
@@ -271,12 +236,12 @@ impl StepBuffers {
     pub(in crate::remote) fn new(shape: &BatchShape) -> Self {
         let env_count = shape.env_count;
         StepBuffers {
-            observations: PartBuffers::new(shape),
+            observations: shape.part_store(),
             rewards: Vec::with_capacity(env_count),
             terminated: Vec::with_capacity(env_count),
             truncated: Vec::with_capacity(env_count),
             final_indices: Vec::with_capacity(env_count),
-            final_observations: PartBuffers::new(shape),
+            final_observations: shape.part_store(),
             final_returns: Vec::with_capacity(env_count),
             final_lengths: Vec::with_capacity(env_count),
         }

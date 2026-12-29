@@ -64,22 +64,44 @@ fn broken(rule: &'static str, detail: impl Into<String>) -> RuleError {
 /// its action is invalid. A panic in the environment, such as for a slice of the wrong length, is
 /// passed on.
 pub fn check_environment<C: EnvConfig>(config: &C) -> Result<(), RuleError> {
-    let spaces = check_spaces(config)?;
+    let build = || build_from_config(config);
+    let spaces = check_spaces(&build)?;
     check_limits(config, &spaces)?;
-    play_alone(config, &spaces, SEEDS, |_| None)?;
-    check_repeats(config, &spaces)?;
-    check_continues(config, &spaces)?;
-    check_invalid_actions(config, &spaces)?;
-    check_ended(config, &spaces)?;
+    play_alone(&build, &spaces, SEEDS, |_| None)?;
+    check_repeats(&build, &spaces)?;
+    check_continues(&build, &spaces)?;
+    check_invalid_actions(&build, &spaces)?;
+    check_ended(&build, &spaces)?;
     check_settings(config, &spaces)
+}
+
+/// Tests the environments that `build` returns against the rules that every batch relies on,
+/// without those about settings and the size of messages. For environments that have no config.
+///
+/// It plays several seeded episodes with fixed actions, and stops each after 10,000 steps.
+/// Fails with the first rule that is broken. A step after the end must give `EpisodeEnded` even if
+/// its action is invalid. A panic in the environment, such as for a slice of the wrong length, is
+/// passed on.
+pub fn check_built_environment<E: Environment>(
+    build: impl Fn() -> Result<E, String>,
+) -> Result<(), RuleError> {
+    let build =
+        || build().map_err(|err| broken(SPACES, format!("the environment does not build: {err}")));
+    let spaces = check_spaces(&build)?;
+    play_alone(&build, &spaces, SEEDS, |_| None)?;
+    check_repeats(&build, &spaces)?;
+    check_continues(&build, &spaces)?;
+    check_invalid_actions(&build, &spaces)?;
+    check_ended(&build, &spaces)
 }
 
 /// Plays `seeds` episodes and also fails if a real value is infinite, which the built-in
 /// environments promise even where their bounds are.
 #[cfg(test)]
 pub(crate) fn check_finite_episodes<C: EnvConfig>(config: &C, seeds: u64) -> Result<(), RuleError> {
-    let spaces = check_spaces(config)?;
-    play_alone(config, &spaces, seeds, |store: &Store<C::Env>| {
+    let build = || build_from_config(config);
+    let spaces = check_spaces(&build)?;
+    play_alone(&build, &spaces, seeds, |store: &Store<C::Env>| {
         (0..spaces.lens.len()).find_map(|index| match store.part(index) {
             PartData::Real(values) if !values.iter().all(|value| value.is_finite()) => Some(
                 format!("part {index} holds a value that is not finite: {values:?}"),
@@ -108,11 +130,11 @@ enum Act {
 
 impl Spaces {
     fn store<E: Environment>(&self) -> Store<E> {
-        E::Observation::store(1, &self.lens)
+        E::Observation::store(1, &self.observation.parts)
     }
 
     fn copy<E: Environment>(&self, from: &Store<E>) -> Store<E> {
-        let mut to = E::Observation::store(0, &self.lens);
+        let mut to = E::Observation::store(0, &self.observation.parts);
         E::Observation::push(&mut to, from, &self.lens, 0);
         to
     }
@@ -352,18 +374,18 @@ impl<E: Environment> Runner<E> {
     }
 }
 
-fn build<C: EnvConfig>(config: &C) -> Result<C::Env, RuleError> {
+fn build_from_config<C: EnvConfig>(config: &C) -> Result<C::Env, RuleError> {
     config
         .build()
         .map_err(|err| broken(SPACES, format!("the config does not build: {err}")))
 }
 
-fn runner<C: EnvConfig>(
-    config: &C,
+fn runner<E: Environment>(
+    build: &impl Fn() -> Result<E, RuleError>,
     spaces: &Spaces,
     fresh: bool,
-) -> Result<Runner<C::Env>, RuleError> {
-    Ok(Runner::new(build(config)?, spaces, fresh))
+) -> Result<Runner<E>, RuleError> {
+    Ok(Runner::new(build()?, spaces, fresh))
 }
 
 /// Gives both environments one valid action and fails under `rule` if they disagree.
@@ -471,12 +493,12 @@ fn refuse<E: Environment>(
 
 /// A zeroed buffer and one holding another episode's observation. A refused step that writes to
 /// its buffer changes at least one of them.
-fn held_buffers<C: EnvConfig>(
-    config: &C,
+fn held_buffers<E: Environment>(
+    build: &impl Fn() -> Result<E, RuleError>,
     spaces: &Spaces,
     seed: u64,
-) -> Result<[Store<C::Env>; 2], RuleError> {
-    let mut other = runner(config, spaces, false)?;
+) -> Result<[Store<E>; 2], RuleError> {
+    let mut other = runner(build, spaces, false)?;
     let at = format_args!("seed {}", seed + 1000);
     other.reset(spaces, Some(seed + 1000), at)?;
     for step in 0..3 {
@@ -484,11 +506,13 @@ fn held_buffers<C: EnvConfig>(
         // The episode may be shorter than this, which leaves its last observation in place.
         let _ = other.step(spaces, &action, format_args!("seed {}", seed + 1000))?;
     }
-    Ok([spaces.store::<C::Env>(), other.store])
+    Ok([spaces.store::<E>(), other.store])
 }
 
-fn check_spaces<C: EnvConfig>(config: &C) -> Result<Spaces, RuleError> {
-    let env = build(config)?;
+fn check_spaces<E: Environment>(
+    build: &impl Fn() -> Result<E, RuleError>,
+) -> Result<Spaces, RuleError> {
+    let env = build()?;
     let (observation, action) = validate_env_spaces(&env)
         .map_err(|err| broken(SPACES, format!("a batch would refuse the spaces: {err}")))?;
     let unclamped = match &action {
@@ -511,7 +535,7 @@ fn check_spaces<C: EnvConfig>(config: &C) -> Result<Spaces, RuleError> {
         lens,
     };
 
-    let mut second = build(config)?;
+    let mut second = build()?;
     second.reset(Some(1));
     same_spaces(SPACES, "a second environment", &spaces, &second)?;
     Ok(spaces)
@@ -594,13 +618,13 @@ fn check_limits<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleErr
 
 /// Plays `seeds` episodes on one environment. `inspect` may report a further problem with an
 /// observation.
-fn play_alone<C: EnvConfig>(
-    config: &C,
+fn play_alone<E: Environment>(
+    build: &impl Fn() -> Result<E, RuleError>,
     spaces: &Spaces,
     seeds: u64,
-    inspect: impl Fn(&Store<C::Env>) -> Option<String>,
+    inspect: impl Fn(&Store<E>) -> Option<String>,
 ) -> Result<(), RuleError> {
-    let mut alone = runner(config, spaces, false)?;
+    let mut alone = runner(build, spaces, false)?;
     let action = spaces.action(0, 0);
     alone
         .step(spaces, &action, format_args!("the first step after build"))?
@@ -612,7 +636,7 @@ fn play_alone<C: EnvConfig>(
                 ),
             )
         })?;
-    let inspect = |store: &Store<C::Env>, at: fmt::Arguments<'_>| match inspect(store) {
+    let inspect = |store: &Store<E>, at: fmt::Arguments<'_>| match inspect(store) {
         Some(problem) => Err(broken(BOUNDS, format!("{at}: {problem}"))),
         None => Ok(()),
     };
@@ -641,8 +665,11 @@ fn play_alone<C: EnvConfig>(
     Ok(())
 }
 
-fn check_repeats<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleError> {
-    let mut used = runner(config, spaces, false)?;
+fn check_repeats<E: Environment>(
+    build: &impl Fn() -> Result<E, RuleError>,
+    spaces: &Spaces,
+) -> Result<(), RuleError> {
+    let mut used = runner(build, spaces, false)?;
     for seed in 0..SEEDS {
         // Part of another episode must leave nothing behind.
         let other = seed + 100;
@@ -654,7 +681,7 @@ fn check_repeats<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleEr
                 break;
             }
         }
-        let mut new = runner(config, spaces, true)?;
+        let mut new = runner(build, spaces, true)?;
         play_pair(
             REPEATS,
             &mut used,
@@ -668,10 +695,13 @@ fn check_repeats<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleEr
     Ok(())
 }
 
-fn check_continues<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleError> {
+fn check_continues<E: Environment>(
+    build: &impl Fn() -> Result<E, RuleError>,
+    spaces: &Spaces,
+) -> Result<(), RuleError> {
     for seed in 0..SEEDS {
-        let mut first = runner(config, spaces, false)?;
-        let mut second = runner(config, spaces, true)?;
+        let mut first = runner(build, spaces, false)?;
+        let mut second = runner(build, spaces, true)?;
         for (episode, reset) in [Some(seed), None, None].into_iter().enumerate() {
             play_pair(
                 CONTINUES,
@@ -687,12 +717,15 @@ fn check_continues<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), Rule
     Ok(())
 }
 
-fn check_invalid_actions<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleError> {
+fn check_invalid_actions<E: Environment>(
+    build: &impl Fn() -> Result<E, RuleError>,
+    spaces: &Spaces,
+) -> Result<(), RuleError> {
     let invalid = spaces.invalid_actions();
     for seed in 0..SEEDS {
-        let held = held_buffers(config, spaces, seed)?;
-        let mut tried = runner(config, spaces, false)?;
-        let mut twin = runner(config, spaces, true)?;
+        let held = held_buffers(build, spaces, seed)?;
+        let mut tried = runner(build, spaces, false)?;
+        let mut twin = runner(build, spaces, true)?;
         let at = format_args!("seed {seed}");
         tried.reset(spaces, Some(seed), at)?;
         twin.reset(spaces, Some(seed), format_args!("seed {seed}"))?;
@@ -752,11 +785,14 @@ fn check_invalid_actions<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<()
     Ok(())
 }
 
-fn check_ended<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleError> {
+fn check_ended<E: Environment>(
+    build: &impl Fn() -> Result<E, RuleError>,
+    spaces: &Spaces,
+) -> Result<(), RuleError> {
     let invalid = spaces.invalid_actions();
     for seed in 0..SEEDS {
-        let mut tried = runner(config, spaces, false)?;
-        let mut twin = runner(config, spaces, true)?;
+        let mut tried = runner(build, spaces, false)?;
+        let mut twin = runner(build, spaces, true)?;
         let ended = play_pair(
             ENDED,
             &mut tried,
@@ -769,7 +805,7 @@ fn check_ended<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleErro
         if !ended {
             continue;
         }
-        let held = held_buffers(config, spaces, seed)?;
+        let held = held_buffers(build, spaces, seed)?;
         let valid = (0..10).map(|step| spaces.action(3, step));
         for action in valid.chain(invalid.iter().cloned()) {
             refuse(
@@ -852,7 +888,8 @@ fn check_settings<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleE
             .map_err(|err| broken(SETTINGS, format!("{what} does not build: {err}")))?;
         same_spaces(SETTINGS, what, spaces, &env)?;
         for seed in 0..SEEDS {
-            let mut original = runner(config, spaces, false)?;
+            let build = || build_from_config(config);
+            let mut original = runner(&build, spaces, false)?;
             let env = other
                 .build()
                 .map_err(|err| broken(SETTINGS, format!("{what} does not build: {err}")))?;
@@ -875,7 +912,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::core::layout::{Array, Continuous, Discrete};
+    use crate::core::layout::{
+        Array, Continuous, Discrete, Dynamic, DynamicAction, DynamicRow, PartMut,
+    };
     use crate::envs::setting::{Setting, SettingError, check};
     use crate::settings;
 
@@ -1341,5 +1380,173 @@ mod tests {
         for accepts in [1, 2] {
             assert_breaks(&PushConfig { accepts }, INVALID);
         }
+    }
+
+    struct DynamicTestEnv {
+        fault: &'static str,
+        continuous: bool,
+        random: u64,
+        start: u32,
+        steps: u32,
+        done: bool,
+    }
+
+    impl DynamicTestEnv {
+        fn new(fault: &'static str, continuous: bool) -> Self {
+            let mut env = DynamicTestEnv {
+                fault,
+                continuous,
+                random: 0,
+                start: 0,
+                steps: 0,
+                done: false,
+            };
+            env.restart();
+            env.done = fault == "unready";
+            env
+        }
+
+        fn draw(&mut self) -> u32 {
+            self.random = scramble(self.random, 0, 0);
+            (self.random % 50) as u32
+        }
+
+        fn restart(&mut self) {
+            self.start = self.draw();
+            self.steps = 0;
+            self.done = false;
+        }
+
+        fn write(&self, mut obs: DynamicRow<'_>) {
+            let PartMut::Real(state) = obs.part(0) else {
+                panic!("expected real part");
+            };
+            state[0] = (self.start + self.steps) as f32;
+            state[1] = if self.fault == "outside" && self.steps == 2 {
+                -1.0
+            } else {
+                self.steps as f32
+            };
+            let PartMut::Byte(cells) = obs.part(1) else {
+                panic!("expected byte part");
+            };
+            cells[0] = self.steps.min(100) as u8;
+            cells[1] = self.start as u8;
+            let PartMut::Discrete(phase) = obs.part(2) else {
+                panic!("expected discrete part");
+            };
+            *phase = self.steps % 4;
+        }
+    }
+
+    impl Environment for DynamicTestEnv {
+        type Action = Dynamic;
+        type Observation = Dynamic;
+
+        fn action_space(&self) -> ActionSpace {
+            if self.continuous {
+                ActionSpace::Continuous {
+                    low: vec![-1.0, -2.0],
+                    high: vec![1.0, 2.0],
+                    labels: Vec::new(),
+                }
+            } else {
+                ActionSpace::Discrete(3)
+            }
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::new([
+                (
+                    "state",
+                    Space::Real {
+                        shape: vec![2],
+                        low: vec![0.0, 0.0],
+                        high: vec![1000.0, 1000.0],
+                        labels: Vec::new(),
+                    },
+                ),
+                (
+                    "cells",
+                    Space::Byte {
+                        shape: vec![2],
+                        low: vec![0],
+                        high: vec![100],
+                    },
+                ),
+                ("phase", Space::Discrete(4)),
+            ])
+        }
+
+        fn reset_into(&mut self, seed: Option<u64>, obs: DynamicRow<'_>) {
+            if let Some(seed) = seed {
+                self.random = if self.fault == "ignores seed" {
+                    CLOCK.fetch_add(1, Ordering::Relaxed)
+                } else {
+                    seed
+                };
+            }
+            self.restart();
+            self.write(obs);
+        }
+
+        fn step_into(
+            &mut self,
+            action: DynamicAction<'_>,
+            obs: DynamicRow<'_>,
+        ) -> Result<StepOutcome, StepError> {
+            if self.done && self.fault != "plays on" {
+                return Err(StepError::EpisodeEnded);
+            }
+            let reward = match (self.continuous, action) {
+                (false, DynamicAction::Discrete(a)) if a < 3 || self.fault == "takes any" => {
+                    (a % 3) as f32
+                }
+                (true, DynamicAction::Continuous(values))
+                    if values.len() == 2 && values.iter().all(|v| v.is_finite()) =>
+                {
+                    values[0] + values[1]
+                }
+                _ => return Err(StepError::InvalidAction),
+            };
+            self.steps += 1;
+            let truncated = self.steps >= 5;
+            self.done = truncated;
+            self.write(obs);
+            Ok(StepOutcome {
+                reward,
+                terminated: false,
+                truncated,
+            })
+        }
+    }
+
+    #[test]
+    fn test_check_built_environment_with_dynamic_env() {
+        assert_eq!(
+            check_built_environment(|| Ok(DynamicTestEnv::new("", false))),
+            Ok(())
+        );
+        assert_eq!(
+            check_built_environment(|| Ok(DynamicTestEnv::new("", true))),
+            Ok(())
+        );
+
+        for (fault, rule) in [
+            ("ignores seed", REPEATS),
+            ("outside", BOUNDS),
+            ("unready", ACCEPTS),
+            ("takes any", INVALID),
+            ("plays on", ENDED),
+        ] {
+            let err =
+                check_built_environment(|| Ok(DynamicTestEnv::new(fault, false))).expect_err(fault);
+            assert_eq!(err.rule, rule, "{fault}: {}", err.detail);
+        }
+
+        let err = check_built_environment(|| Err::<DynamicTestEnv, _>("boom".to_string()))
+            .expect_err("build error was not reported");
+        assert_eq!(err.rule, SPACES, "{}", err.detail);
+        assert!(err.detail.contains("boom"), "{}", err.detail);
     }
 }
