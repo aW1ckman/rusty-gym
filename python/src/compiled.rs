@@ -53,7 +53,7 @@ type ResetFn = unsafe extern "C" fn(
 type StepFn = unsafe extern "C" fn(
     state: *mut c_void,
     settings: *const c_void,
-    action: *const c_void,
+    action: *mut c_void,
     parts: *const *mut c_void,
     outcome: *mut Outcome,
 );
@@ -187,7 +187,11 @@ impl CompiledEnvironment {
         let result = py.detach(|| {
             check_built_environment(|| {
                 let (shared, failure) = (Arc::clone(&self.shared), Arc::clone(&failure));
-                Ok(CompiledEnv::new(shared, 0, failure, rand::rng().random()))
+                let mut env = CompiledEnv::new(shared, 0, failure, rand::rng().random());
+                // A batch never steps an environment before its first reset, and the rules expect
+                // one that is ready to step.
+                env.reset(None);
+                Ok(env)
             })
         });
         // An environment that failed ends its episodes early, so any broken rule is only an effect.
@@ -221,6 +225,8 @@ fn failure_message(name: &str, failure: &Failure) -> String {
 pub(crate) struct CompiledEnv {
     shared: Arc<Shared>,
     state: Box<[u64]>,
+    // A copy of a continuous action, because the author's code may write to it.
+    action: Box<[f32]>,
     done: bool,
     index: usize,
     failure: Arc<OnceLock<Failure>>,
@@ -235,9 +241,14 @@ impl CompiledEnv {
                 .expect("state starts with RNG_WORDS words"),
             seed,
         );
+        let action = match &shared.action_space {
+            ActionSpace::Continuous { low, .. } => vec![0.0; low.len()].into_boxed_slice(),
+            _ => Box::default(),
+        };
         CompiledEnv {
             shared,
             state,
+            action,
             done: false,
             index,
             failure,
@@ -315,11 +326,11 @@ impl Environment for CompiledEnv {
             return Err(StepError::EpisodeEnded);
         }
 
-        let action_word: u32;
-        let action_ptr: *const c_void = match (&self.shared.action_space, action) {
+        let mut action_word: u32;
+        let action_ptr: *mut c_void = match (&self.shared.action_space, action) {
             (ActionSpace::Discrete(limit), DynamicAction::Discrete(value)) if value < *limit => {
                 action_word = value;
-                ptr::from_ref(&action_word).cast::<c_void>()
+                ptr::from_mut(&mut action_word).cast::<c_void>()
             }
             (ActionSpace::Continuous { low, high, .. }, DynamicAction::Continuous(values))
                 if values.len() == low.len()
@@ -331,7 +342,8 @@ impl Environment for CompiledEnv {
                             value.is_finite() && value >= lo && value <= hi
                         }) =>
             {
-                values.as_ptr().cast::<c_void>()
+                self.action.copy_from_slice(values);
+                self.action.as_mut_ptr().cast::<c_void>()
             }
             _ => return Err(StepError::InvalidAction),
         };
@@ -355,8 +367,8 @@ impl Environment for CompiledEnv {
 
         // SAFETY: `self.state` is 8-byte aligned and sized for the 4 RNG words and the author's
         // fields. `settings_record` is 8-byte aligned and holds the settings record. `action_ptr`
-        // points to either a valid `u32` on the stack or a validated non-empty `[f32]` slice of
-        // the exact action length. `part_ptrs` holds one valid, non-null, properly aligned,
+        // points to either a valid `u32` on the stack or `self.action`, which holds the action and
+        // has its exact length, and nothing else uses either during the call. `part_ptrs` holds one valid, non-null, properly aligned,
         // non-zero-sized mutable pointer per observation part into disjoint heap allocations owned
         // by `observation`, which stays alive and untouched during the call. `outcome` is a valid
         // C-layout struct on the stack, and `self.shared._code` keeps the compiled function alive.

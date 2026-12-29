@@ -2,7 +2,7 @@
 
 Status: built.
 
-A Python user can write an environment as ordinary functions and step it in batches in the same process, without Rust or a server. Numba compiles the functions, and Rust's batch loop calls the result directly. A CartPole written this way runs at about 70 to 80% of the speed of the built-in one.
+A Python user can write an environment as ordinary functions and step it in batches in the same process, without Rust or a server. Numba compiles the functions, and Rust's batch loop calls the result directly. A CartPole written this way runs at about 60% of the speed of the built-in one.
 
 ## Scope
 
@@ -159,7 +159,7 @@ The compiled functions receive these arguments.
 - `rng` is the environment's own random generator, for `uniform`, `integers` and `normal`. The first two draw from `low` up to but not including `high`.
 - `settings` has the values in use. Writing to one is an error when the code compiles.
 - `action` is a whole number, or an array of real numbers for a continuous space.
-- `observation` is an array to write into, or has one array for each part by name. A discrete part is an array of one value. There can be 16 parts.
+- `observation` is an array to write into, or has one array for each part by name. A discrete part is an array of one value. There can be 16 parts. A dictionary with one part still gives `observation` that part by name, but `Batch` returns a plain array, as it does for every environment with one part.
 
 `step` returns the reward, `terminated` and `truncated`.
 
@@ -169,7 +169,7 @@ The main alternative is a class with `reset` and `step` methods, as in Gymnasium
 
 ### Settings
 
-A field can be an `int`, `float`, `bool` or a tuple of them, with `None` allowed for a value that follows another setting. The annotation decides the type. A field cannot have the name of an argument of `Batch` or `VectorEnv`, such as `count` or `timeout`. A misspelt name or a wrong type raises `TypeError`, as it does for a built-in environment, before the dataclass is created. `__post_init__` checks the values and fills in what follows from others, so it does the work of `check` and `resolved` in Rust. Real numbers become `float32`, as they are in Rust, and `batch.settings` shows every value in use.
+A field can be an `int`, `float`, `bool` or a tuple of them, with `None` allowed for a value that follows another setting. The annotation decides the type. A field cannot have the name of an argument of `Batch` or `VectorEnv`, such as `count` or `timeout`. A misspelt name or a wrong type raises `TypeError`, as it does for a built-in environment, before the dataclass is created. `__post_init__` checks the values and fills in what follows from others, so it does the work of `check` and `resolved` in Rust. Real numbers are rounded to `float32`, as they are in Rust, before `__post_init__` and the functions of the settings see them, so 0.1 arrives there as 0.10000000149. `batch.settings` shows every value in use.
 
 ## What the library does for the author
 
@@ -205,7 +205,7 @@ The main alternative compiles the whole loop with Numba and leaves Rust out. It 
 
 An exception cannot pass from compiled code through Rust. Numba prints it instead, with the author's message and line, and returns early. Rust sees that the function did not finish and stops the loop. The batch then raises `RuntimeError`, which names the environment and points to the message above it, and every later call raises the same error. In Rust this is the `EnvironmentFailed` case of `BatchError`. A built-in environment that fails panics instead, which suits a fault in the library and not one in a user's script.
 
-Bounds checks cannot be switched off. They cost little in the measurements, and without them a wrong index damages memory without an error. A helper with its own `@njit`, such as `observe`, would not have them by default. The library therefore switches them on for everything that Numba compiles while a batch opens, and compiles again any helper that was compiled before that. It finds helpers by the names that `reset` and `step` use, including those in a module and those that a helper uses itself.
+Bounds checks cannot be switched off. They cost little in the measurements, and without them a wrong index damages memory without an error. A helper with its own `@njit`, such as `observe`, would not have them by default. The library therefore switches them on for everything that Numba compiles while a batch opens, and compiles again any helper that was compiled before that, in this process or in Numba's cache on disk. It catches each one when Numba compiles a call to it, so it does not matter how the author's code refers to it. A helper made with `@cfunc` is the exception, and keeps whatever it was compiled with.
 
 A value too large for a byte wraps round without an error, so 300 becomes 44. The checker cannot see this when the result lies within the space.
 
@@ -220,13 +220,15 @@ check_environment(gem_grid, size=12)
 
 It runs the same rules as `check_environment` in Rust, on the compiled code. It raises `RuleError`, a kind of `AssertionError`, for the first one broken. Only the rules about settings and the size of messages are left out, because they need a config and nothing here is sent to a server.
 
-`reset` and `step` are ordinary functions, so an author can also call them in a debugger with a NumPy record as the state.
+`reset` and `step` can use `print`, and are ordinary functions, so an author can also call them in a debugger with a NumPy record as the state.
+
+The `cfunc` that Rust calls is only a thin wrapper, and `reset` and `step` stay compiled functions of their own. Making them part of the wrapper saved 6 to 10% of the time, but a `print` of a value then ended the process, because Numba gives a `cfunc` no way to reach Python.
 
 ## When code is compiled
 
 Code is compiled when the first batch opens, and never on import. The `Environment` keeps the result for as long as the process runs.
 
-A different number of environments, restart mode or value of a setting uses the same code. A setting that changes the shape of the state or of a space compiles it again, because fixed shapes let the compiler produce faster code. The example above takes about 0.3 to 0.4 seconds for each size, and 0.7 for the first one in a process. Opening it again with other rewards takes about a millisecond.
+A different number of environments, restart mode or value of a setting uses the same code. A setting that changes the shape of the state or of a space compiles it again, because fixed shapes let the compiler produce faster code. The example above takes about 0.5 seconds for each size, and 0.8 for the first one in a process. Opening it again with other rewards takes about a millisecond.
 
 Numba can also keep compiled code on disk. That saved about 0.1 seconds in a test and can leave old code in use after a helper in another file changes, so it is not used.
 
@@ -239,18 +241,18 @@ Numba can also keep compiled code on disk. That saved about 0.1 seconds in a tes
 
 ## Measured cost
 
-These are median microseconds for one step of a whole batch of CartPoles from Python, with 4 real observations and bounds checks on. They come from Numba 0.68.1 and Python 3.13 on one Linux machine (WSL2), and differences of less than about 15% are noise. The last column is from a prototype and ran in another session, when the machine was a little faster.
+These are median microseconds for one step of a whole batch of CartPoles from Python, with 4 real observations and bounds checks on. They come from Numba 0.68.1 and Python 3.13 on one Linux machine (WSL2), and differences of less than about 15% are noise. The last column is from a prototype in an earlier session, when the built-in environment took 5.3, 80 and 563 µs for the last three rows.
 
 | Environments | Built-in, Rust | Compiled, Rust loop | Compiled, all in Numba |
 |---|---|---|---|
-| 1 | 1.9 | 1.9 | 2.9 |
-| 256 | 6.0 | 8.6 | 7.7 |
-| 4,096 | 86 | 108 | 95 |
-| 32,768 | 747 | 959 | 731 |
+| 1 | 1.0 | 1.0 | 2.9 |
+| 256 | 5.7 | 9.3 | 7.7 |
+| 4,096 | 69 | 112 | 95 |
+| 32,768 | 621 | 1,005 | 731 |
 
-In that earlier session a prototype with the loop in Rust took 7.1, 100 and 800 µs for the last three rows, so neither place for the loop was clearly faster.
+In that session a prototype with the loop in Rust took 7.1, 100 and 800 µs, so neither place for the loop was clearly faster.
 
-The example above, with a grid of 8 by 8, took about 200 µs for 4,096 environments. Copying the grid with `observation.grid[:] = state.grid` in place of the loops took about 240 µs and twice as long to compile, so prefer loops.
+The example above, with a grid of 8 by 8, takes about 240 µs for 4,096 environments. Copying the grid with `observation.grid[:] = state.grid` in place of the loops was about a fifth slower in a prototype and took twice as long to compile, so prefer loops.
 
 ## Testing
 
@@ -259,7 +261,8 @@ The example above, with a grid of 8 by 8, took about 200 µs for 4,096 environme
 - Restarts and totals match those of a built-in environment with the same rules
 - An exception and a wrong index in `reset` and in `step`, on the first call, during a restart and on a second thread, each followed by a later call
 - Every row of the table of mistakes except the endless loop
-- A wrong index in a helper with its own `@njit`, new or already used
+- A wrong index in a helper with its own `@njit`, whether new, already used or cached on disk
+- `print` and calls to Python in `reset` and `step`
 - `check_environment` on environments that each break one rule on purpose, including one that uses `np.random`
 - Other values of settings that do not compile again, and other shapes that do
 - A batch that still steps after its `Environment` is deleted
