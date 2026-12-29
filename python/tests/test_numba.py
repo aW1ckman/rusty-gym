@@ -752,7 +752,7 @@ def test_out_of_bounds_in_reset_and_step():
 
 
 # Numba warns about functions in a tuple.
-@pytest.mark.filterwarnings("ignore:First-class function type")
+@pytest.mark.filterwarnings("ignore::numba.core.errors.NumbaExperimentalFeatureWarning")
 def test_every_helper_gets_bounds_checks():
     old_boundscheck = numba.config.BOUNDSCHECK
 
