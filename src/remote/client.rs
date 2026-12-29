@@ -5,16 +5,20 @@ use std::{
 };
 
 use crate::core::{
-    batch::{Batch, BatchError, BatchStep, ConnectionError, validate_actions},
+    batch::{
+        Autoreset, Batch, BatchError, BatchStep, ConnectionError, EnvDescription, RefusalCode,
+        validate_actions,
+    },
     layout::{Actions, Observations},
     spaces::{ActionSpace, ObservationSpace},
 };
-use crate::envs::spec::BatchSpec;
+use crate::envs::{registry::EnvInfo, spec::RemoteSpec};
 use crate::remote::{
     connection::{Connection, Deadline, ReceiveError, map_io_error},
     protocol::{
-        BatchShape, MessageError, MessageKind, PartBuffers, Refusal, StepBuffers, decode_failed,
-        decode_observations, decode_opened, decode_stepped, encode_open, encode_reset, encode_step,
+        BatchShape, MAX_CLIENT_REPLY, MessageError, MessageKind, OpenRequest, PartBuffers, Refusal,
+        StepBuffers, decode_failed, decode_listing, decode_observations, decode_opened,
+        decode_stepped, encode_list, encode_open, encode_reset, encode_step,
     },
 };
 
@@ -40,6 +44,7 @@ pub(crate) struct RemoteBatch {
     shape: BatchShape,
     observation_space: ObservationSpace,
     action_space: ActionSpace,
+    env: EnvDescription,
     state: Result<Connection, ConnectionError>,
     wire_out: Vec<u8>,
     wire_in: Vec<u8>,
@@ -106,40 +111,103 @@ fn receive_reply(
     Err(ConnectionError::Refused { code, message })
 }
 
+/// Connects to a server, requests its list of environments and closes the connection.
+/// Fails with a [`ConnectionError`] if connecting fails, the server refuses the request, the
+/// reply is invalid or the timeout expires.
+pub(crate) fn list_environments(config: &RemoteConfig) -> Result<Vec<EnvInfo>, ConnectionError> {
+    let stream = connect_with_timeout(&config.address, config.timeout)?;
+    let mut conn = Connection::new(stream, config.timeout).map_err(map_io_error)?;
+
+    let mut wire_out = Vec::new();
+    let mut wire_in = Vec::new();
+    encode_list(&mut wire_out);
+    conn.send(&wire_out)?;
+    receive_reply(&mut conn, MessageKind::Listing, None, &mut wire_in)?;
+    Ok(decode_listing(&wire_in)?)
+}
+
 impl RemoteBatch {
-    /// Connects to a server, opens `spec`, and checks the server's reply against
-    /// `observation_space` and `action_space`.
-    /// Fails with a [`ConnectionError`] if connecting fails, the server refuses the batch, the
-    /// reply is invalid or the timeout expires.
-    pub(crate) fn connect_with_spaces(
-        spec: &BatchSpec,
-        observation_space: ObservationSpace,
-        action_space: ActionSpace,
+    /// Connects to a server and opens the batch described by `spec`.
+    /// For a typed spec, checks that the server's version and spaces match what was built locally.
+    /// For a named spec, accepts the spaces and version reported by the server.
+    /// Fails with a [`ConnectionError`] if encoding the request violates wire limits, connecting
+    /// fails, the server refuses the batch, the reply is invalid or exceeds client limits, or the
+    /// timeout expires.
+    pub(crate) fn connect(
+        spec: &RemoteSpec,
+        count: usize,
+        autoreset: Autoreset,
         config: &RemoteConfig,
     ) -> Result<Self, ConnectionError> {
+        let req = match spec {
+            RemoteSpec::Typed {
+                name,
+                version,
+                settings,
+                ..
+            } => OpenRequest {
+                name: (*name).to_string(),
+                env_version: Some(*version),
+                settings: settings.clone(),
+                count,
+                autoreset,
+            },
+            RemoteSpec::Named { name, settings } => OpenRequest {
+                name: name.clone(),
+                env_version: None,
+                settings: settings.clone(),
+                count,
+                autoreset,
+            },
+        };
+
+        let mut wire_out = Vec::new();
+        encode_open(&req, &mut wire_out).map_err(|err| ConnectionError::Refused {
+            code: RefusalCode::InvalidRequest,
+            message: err.to_string(),
+        })?;
+
         let stream = connect_with_timeout(&config.address, config.timeout)?;
         let mut conn = Connection::new(stream, config.timeout).map_err(map_io_error)?;
 
-        let mut wire_out = Vec::new();
         let mut wire_in = Vec::new();
-        encode_open(spec, &mut wire_out);
         conn.send(&wire_out)?;
 
         receive_reply(&mut conn, MessageKind::Opened, None, &mut wire_in)?;
-        let (obs_values, action_size) = decode_opened(&wire_in)?;
-        let shape = BatchShape::for_spaces(spec.count, &observation_space, &action_space)
-            .ok_or(ConnectionError::InvalidReply)?;
-        if obs_values != shape.total_obs_values() || action_size != shape.opened_action_size() {
+        let opened = decode_opened(&wire_in)?;
+
+        if let RemoteSpec::Typed {
+            version,
+            observation_space,
+            action_space,
+            ..
+        } = spec
+            && (opened.env_version != *version
+                || opened.observation_space != *observation_space
+                || opened.action_space != *action_space)
+        {
             return Err(ConnectionError::InvalidReply);
         }
 
+        let shape = BatchShape::for_spaces(count, &opened.observation_space, &opened.action_space)
+            .ok_or(ConnectionError::InvalidReply)?;
+        if shape.largest_reply() > MAX_CLIENT_REPLY {
+            return Err(ConnectionError::InvalidReply);
+        }
+
+        let env = EnvDescription {
+            name: req.name,
+            version: opened.env_version,
+            settings: opened.settings,
+        };
         let observations = PartBuffers::new(&shape);
         let step_buffers = StepBuffers::new(&shape);
 
         Ok(RemoteBatch {
             shape,
-            observation_space,
-            action_space,
+            observation_space: opened.observation_space,
+            action_space: opened.action_space,
+            env,
             state: Ok(conn),
             wire_out,
             wire_in,
@@ -182,6 +250,10 @@ impl Batch for RemoteBatch {
 
     fn action_space(&self) -> &ActionSpace {
         &self.action_space
+    }
+
+    fn env(&self) -> Option<&EnvDescription> {
+        Some(&self.env)
     }
 
     fn reset(&mut self, seed: Option<u64>) -> Result<Observations<'_>, BatchError> {
@@ -228,10 +300,14 @@ mod tests {
     };
 
     use super::*;
-    use crate::core::{batch::RefusalCode, environment::Environment};
-    use crate::envs::cartpole::{CartPole, CartPoleConfig};
+    use crate::core::{batch::RefusalCode, environment::Environment, spaces::Space};
+    use crate::envs::{
+        cartpole::{CartPole, CartPoleConfig},
+        setting::{Settings, Value},
+        spec::BatchSpec,
+    };
     use crate::remote::protocol::{
-        ANY_KIND, ActionShape, HEADER_LEN, PartShape, Refusal, decode_open, encode_failed,
+        ANY_KIND, HEADER_LEN, MAX_TEXT_LEN, OpenedReply, Refusal, decode_open, encode_failed,
         encode_observations, encode_opened, encode_stepped,
     };
 
@@ -254,21 +330,30 @@ mod tests {
         timeout: Duration,
     ) -> Result<RemoteBatch, ConnectionError> {
         let spec = BatchSpec::new(CartPoleConfig::default(), count);
-        let first = spec.validate_one().unwrap();
+        let remote_spec = spec.prepare_remote().unwrap();
         let config = RemoteConfig {
             address: addr.to_string(),
             timeout,
         };
-        RemoteBatch::connect_with_spaces(
-            &spec,
-            first.observation_space(),
-            first.action_space(),
-            &config,
-        )
+        RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &config)
     }
 
     fn cartpole_space() -> ObservationSpace {
         CartPole::default().observation_space()
+    }
+
+    fn cartpole_opened_reply() -> OpenedReply {
+        let env = CartPole::default();
+        OpenedReply {
+            env_version: 1,
+            observation_space: env.observation_space(),
+            action_space: env.action_space(),
+            settings: CartPoleConfig::default()
+                .list()
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        }
     }
 
     fn handshake_opened(conn: &mut Connection, count: usize) -> BatchShape {
@@ -278,15 +363,12 @@ mod tests {
             conn.receive(ANY_KIND, None, &mut body).unwrap(),
             MessageKind::Open
         );
-        let spec = decode_open(&body).unwrap();
-        assert_eq!(spec.count, count);
-        let shape = BatchShape::from_parts(
-            count,
-            vec![PartShape::Real { len: 4 }],
-            ActionShape::Discrete { limit: 2 },
-        )
-        .unwrap();
-        encode_opened(&shape, &mut out);
+        let req = decode_open(&body).unwrap();
+        assert_eq!(req.count, count);
+        let reply = cartpole_opened_reply();
+        let shape =
+            BatchShape::for_spaces(count, &reply.observation_space, &reply.action_space).unwrap();
+        encode_opened(&reply, &mut out).unwrap();
         conn.send(&out).unwrap();
         shape
     }
@@ -394,8 +476,6 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert_eq!(res, Err(BatchError::Connection(ConnectionError::TimedOut)));
-        // 165 bytes at 15 ms each would take nearly 2.5 seconds; the whole-message deadline must
-        // cut it off well before that.
         assert!(
             elapsed < Duration::from_millis(2000),
             "trickled reply took too long: {elapsed:?}"
@@ -466,7 +546,7 @@ mod tests {
 
     #[test]
     fn test_wrong_replies_are_rejected() {
-        // Opened with another observation length.
+        // Opened with another observation space for a typed spec.
         let (addr, server) = spawn_fake_server(|stream| {
             let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
             let mut body = Vec::new();
@@ -474,18 +554,103 @@ mod tests {
                 conn.receive(ANY_KIND, None, &mut body).unwrap(),
                 MessageKind::Open
             );
-            let wrong_shape = BatchShape::from_parts(
-                2,
-                vec![PartShape::Real { len: 5 }],
-                ActionShape::Discrete { limit: 2 },
-            )
-            .unwrap();
+            let wrong_reply = OpenedReply {
+                env_version: 1,
+                observation_space: ObservationSpace::single(
+                    "state",
+                    Space::Real {
+                        shape: vec![5],
+                        low: vec![-1.0],
+                        high: vec![1.0],
+                        labels: vec![],
+                    },
+                ),
+                action_space: ActionSpace::Discrete(2),
+                settings: vec![],
+            };
             let mut out = Vec::new();
-            encode_opened(&wrong_shape, &mut out);
+            encode_opened(&wrong_reply, &mut out).unwrap();
             conn.send(&out).unwrap();
         });
         assert_eq!(
             connect_cartpole(addr, 2, Duration::from_secs(5)).err(),
+            Some(ConnectionError::InvalidReply)
+        );
+        server.join().unwrap();
+
+        // Opened with a different env_version for a typed spec.
+        let (addr, server) = spawn_fake_server(|stream| {
+            let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+            let mut body = Vec::new();
+            assert_eq!(
+                conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::Open
+            );
+            let mut wrong_reply = cartpole_opened_reply();
+            wrong_reply.env_version = 2;
+            let mut out = Vec::new();
+            encode_opened(&wrong_reply, &mut out).unwrap();
+            conn.send(&out).unwrap();
+        });
+        assert_eq!(
+            connect_cartpole(addr, 2, Duration::from_secs(5)).err(),
+            Some(ConnectionError::InvalidReply)
+        );
+        server.join().unwrap();
+
+        // Opened with a different action space for a typed spec.
+        let (addr, server) = spawn_fake_server(|stream| {
+            let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+            let mut body = Vec::new();
+            conn.receive(ANY_KIND, None, &mut body).unwrap();
+            let mut wrong_reply = cartpole_opened_reply();
+            wrong_reply.action_space = ActionSpace::Discrete(3);
+            let mut out = Vec::new();
+            encode_opened(&wrong_reply, &mut out).unwrap();
+            conn.send(&out).unwrap();
+        });
+        assert_eq!(
+            connect_cartpole(addr, 2, Duration::from_secs(5)).err(),
+            Some(ConnectionError::InvalidReply)
+        );
+        server.join().unwrap();
+
+        // Named spec whose Opened reply produces a largest_reply above 1 GiB is refused by client.
+        let (addr, server) = spawn_fake_server(|stream| {
+            let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+            let mut body = Vec::new();
+            assert_eq!(
+                conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::Open
+            );
+            // 1,000,000 byte values per env * 600 envs => > 1.2 GiB largest Stepped reply.
+            let huge_reply = OpenedReply {
+                env_version: 1,
+                observation_space: ObservationSpace::single(
+                    "img",
+                    Space::Byte {
+                        shape: vec![1000, 1000],
+                        low: vec![0],
+                        high: vec![255],
+                    },
+                ),
+                action_space: ActionSpace::Discrete(2),
+                settings: vec![],
+            };
+            let mut out = Vec::new();
+            encode_opened(&huge_reply, &mut out).unwrap();
+            conn.send(&out).unwrap();
+        });
+        let named = RemoteSpec::Named {
+            name: "Huge".to_string(),
+            settings: vec![],
+        };
+        let cfg = RemoteConfig {
+            address: addr.to_string(),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(
+            RemoteBatch::connect(&named, 600, Autoreset::SameStep, &cfg).err(),
             Some(ConnectionError::InvalidReply)
         );
         server.join().unwrap();
@@ -536,7 +701,6 @@ mod tests {
             };
             let mut out = Vec::new();
             encode_stepped(&step, &mut out);
-            // Flip terminated[0] to true while leaving finished_count at 0.
             let terminated_offset = HEADER_LEN + 8 * 4 + 2 * 4;
             out[terminated_offset] = 1;
             conn.send(&out).unwrap();
@@ -566,6 +730,23 @@ mod tests {
             Err(BatchError::Connection(ConnectionError::InvalidReply))
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_oversized_open_is_refused_before_connecting() {
+        let named = RemoteSpec::Named {
+            name: "CartPole".to_string(),
+            settings: vec![("t".to_string(), Value::Text("x".repeat(MAX_TEXT_LEN + 1)))],
+        };
+        // Address has no port so connecting would fail with Lost(InvalidInput) if attempted.
+        let cfg = RemoteConfig::new("127.0.0.1");
+        assert!(matches!(
+            RemoteBatch::connect(&named, 1, Autoreset::SameStep, &cfg).err(),
+            Some(ConnectionError::Refused {
+                code: RefusalCode::InvalidRequest,
+                ..
+            })
+        ));
     }
 
     #[test]

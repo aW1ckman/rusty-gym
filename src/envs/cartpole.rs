@@ -4,59 +4,44 @@ use crate::core::{
     spaces::{ActionSpace, ObservationSpace, Space},
 };
 use crate::envs::setting::{SettingError, check};
+use crate::envs::spec::EnvConfig;
+use crate::settings;
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
 const OBS_LABELS: [&str; 4] = ["cart_pos", "cart_vel", "pole_angle", "pole_vel"];
 
-/// Settings for a [`CartPole`] environment.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CartPoleConfig {
-    /// Maximum steps per episode before truncation. Must be at least 1.
-    pub max_steps: usize,
-    /// Downward gravitational acceleration in m/s^2. Must be between 0 and 100.
-    pub gravity: f32,
-    /// Mass of the cart in kg. Must be between 0.001 and 1000.
-    pub cart_mass: f32,
-    /// Mass of the pole in kg. Must be between 0.001 and 1000.
-    pub pole_mass: f32,
-    /// Half the length of the pole in metres. Must be between 0.01 and 100.
-    pub pole_half_length: f32,
-    /// Magnitude of the horizontal force applied on each step in newtons. Must be above 0 and at
-    /// most 1000.
-    pub force_magnitude: f32,
-    /// Duration of one Euler integration step in seconds. Must be between 0.0001 and 1.
-    pub timestep: f32,
-    /// Distance of the cart from the centre that ends the episode, in metres. Must be between 0.1
-    /// and 1000.
-    pub position_limit: f32,
-    /// Pole angle from upright that ends the episode, in degrees. Must be between 0.1 and 180.
-    pub angle_limit_degrees: f32,
-    /// Half-width of the uniform starting range for position (metres), cart velocity (m/s),
-    /// pole angle (radians) and pole angular velocity (rad/s). Must be between 0 and 10. The
-    /// position and angle never start beyond their own limits, so a low limit narrows their range.
-    pub start_range: f32,
-    /// Reward given on a step that does not terminate. Must be finite.
-    pub step_reward: f32,
-    /// Reward given on the step that terminates the episode. Must be finite.
-    pub fall_reward: f32,
-}
-
-impl Default for CartPoleConfig {
-    fn default() -> Self {
-        CartPoleConfig {
-            max_steps: 500,
-            gravity: 9.8,
-            cart_mass: 1.0,
-            pole_mass: 0.1,
-            pole_half_length: 0.5,
-            force_magnitude: 10.0,
-            timestep: 0.02,
-            position_limit: 2.4,
-            angle_limit_degrees: 12.0,
-            start_range: 0.05,
-            step_reward: 1.0,
-            fall_reward: 0.0,
-        }
+settings! {
+    /// Settings for a [`CartPole`] environment.
+    #[derive(Copy)]
+    pub struct CartPoleConfig {
+        /// Maximum steps per episode before truncation. Must be at least 1.
+        pub max_steps: usize = 500,
+        /// Downward gravitational acceleration in m/s^2. Must be between 0 and 100.
+        pub gravity: f32 = 9.8,
+        /// Mass of the cart in kg. Must be between 0.001 and 1000.
+        pub cart_mass: f32 = 1.0,
+        /// Mass of the pole in kg. Must be between 0.001 and 1000.
+        pub pole_mass: f32 = 0.1,
+        /// Half the length of the pole in metres. Must be between 0.01 and 100.
+        pub pole_half_length: f32 = 0.5,
+        /// Magnitude of the horizontal force applied on each step in newtons. Must be above 0 and at
+        /// most 1000.
+        pub force_magnitude: f32 = 10.0,
+        /// Duration of one Euler integration step in seconds. Must be between 0.0001 and 1.
+        pub timestep: f32 = 0.02,
+        /// Distance of the cart from the centre that ends the episode, in metres. Must be between 0.1
+        /// and 1000.
+        pub position_limit: f32 = 2.4,
+        /// Pole angle from upright that ends the episode, in degrees. Must be between 0.1 and 180.
+        pub angle_limit_degrees: f32 = 12.0,
+        /// Half-width of the uniform starting range for position (metres), cart velocity (m/s),
+        /// pole angle (radians) and pole angular velocity (rad/s). Must be between 0 and 10. The
+        /// position and angle never start beyond their own limits, so a low limit narrows their range.
+        pub start_range: f32 = 0.05,
+        /// Reward given on a step that does not terminate. Must be finite.
+        pub step_reward: f32 = 1.0,
+        /// Reward given on the step that terminates the episode. Must be finite.
+        pub fall_reward: f32 = 0.0,
     }
 }
 
@@ -113,6 +98,16 @@ impl CartPoleConfig {
         check(self.step_reward.is_finite(), "step_reward", "finite")?;
         check(self.fall_reward.is_finite(), "fall_reward", "finite")?;
         Ok(())
+    }
+}
+
+impl EnvConfig for CartPoleConfig {
+    const NAME: &'static str = "CartPole";
+    const VERSION: u32 = 1;
+    type Env = CartPole;
+
+    fn build(&self) -> Result<Self::Env, SettingError> {
+        CartPole::new(*self)
     }
 }
 
@@ -453,9 +448,12 @@ mod tests {
 
     #[test]
     fn test_bad_settings_are_rejected() {
-        let assert_bad = |config: CartPoleConfig, setting, rule| {
-            let expected = SettingError { setting, rule };
-            assert_eq!(config.validate(), Err(expected), "{config:?}");
+        let assert_bad = |config: CartPoleConfig, setting: &str, rule: &str| {
+            let expected = SettingError::Invalid {
+                setting: setting.to_string(),
+                rule: rule.to_string(),
+            };
+            assert_eq!(config.validate(), Err(expected.clone()), "{config:?}");
             assert_eq!(CartPole::new(config).err(), Some(expected), "{config:?}");
         };
 

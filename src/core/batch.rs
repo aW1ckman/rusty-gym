@@ -7,6 +7,15 @@ use crate::core::{
     layout::{ActionKind, Actions, Layout, Observations},
     spaces::{ActionSpace, ObservationSpace, Space, SpaceError},
 };
+use crate::envs::setting::Value;
+
+/// Name, version and resolved settings of the environment running in a [`Batch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvDescription {
+    pub name: String,
+    pub version: u32,
+    pub settings: Vec<(String, Value)>,
+}
 
 /// Interface for stepping a batch of environments together.
 pub trait Batch: Send {
@@ -18,6 +27,12 @@ pub trait Batch: Send {
 
     /// Returns the action space shared by every environment in the batch.
     fn action_space(&self) -> &ActionSpace;
+
+    /// Returns the name, version and settings of the environment running in this batch, if it was
+    /// opened from a configuration, a registry or a server.
+    fn env(&self) -> Option<&EnvDescription> {
+        None
+    }
 
     /// Resets every environment in the batch and returns their first observations.
     /// `Some(seed)` reseeds the batch so that episodes can be repeated. `None` resets each
@@ -68,6 +83,7 @@ pub struct BatchEnv<E: Environment> {
     autoreset: Autoreset,
     observation_space: ObservationSpace,
     action_space: ActionSpace,
+    env: Option<EnvDescription>,
     obs_lens: Vec<usize>,
     action_buffer: <E::Action as ActionKind>::Buffer,
     observations: <E::Observation as Layout>::Store,
@@ -269,6 +285,37 @@ pub enum RefusalCode {
     BatchTooLarge,
     ServerFull,
     InvalidRequest,
+    UnknownSetting,
+    WrongSettingType,
+    WrongEnvironmentVersion,
+}
+
+/// Validates environment 0's spaces and checks that they match `E::Action` and `E::Observation`.
+pub(crate) fn validate_env_spaces<E: Environment>(
+    env: &E,
+) -> Result<(ObservationSpace, ActionSpace), BatchCreateError> {
+    let action_space = env.action_space();
+    action_space
+        .validate()
+        .map_err(BatchCreateError::InvalidSpace)?;
+    if !E::Action::matches(&action_space) {
+        return Err(BatchCreateError::ActionSpaceMismatch);
+    }
+
+    let observation_space = env.observation_space();
+    observation_space
+        .validate()
+        .map_err(BatchCreateError::InvalidSpace)?;
+    let part_spaces: Vec<Space> = observation_space
+        .parts
+        .iter()
+        .map(|part| part.space.clone())
+        .collect();
+    if !E::Observation::matches(&part_spaces) {
+        return Err(BatchCreateError::ObservationSpaceMismatch);
+    }
+
+    Ok((observation_space, action_space))
 }
 
 /// Checks that `actions` matches `action_space` and `env_count`, with every discrete action below
@@ -321,26 +368,7 @@ impl<E: Environment> BatchEnv<E> {
             return Err(BatchCreateError::Empty);
         }
 
-        let action_space = envs[0].action_space();
-        action_space
-            .validate()
-            .map_err(BatchCreateError::InvalidSpace)?;
-        if !E::Action::matches(&action_space) {
-            return Err(BatchCreateError::ActionSpaceMismatch);
-        }
-
-        let observation_space = envs[0].observation_space();
-        observation_space
-            .validate()
-            .map_err(BatchCreateError::InvalidSpace)?;
-        let part_spaces: Vec<Space> = observation_space
-            .parts
-            .iter()
-            .map(|part| part.space.clone())
-            .collect();
-        if !E::Observation::matches(&part_spaces) {
-            return Err(BatchCreateError::ObservationSpaceMismatch);
-        }
+        let (observation_space, action_space) = validate_env_spaces(&envs[0])?;
 
         for (index, env) in envs.iter().enumerate().skip(1) {
             if env.action_space() != action_space || env.observation_space() != observation_space {
@@ -364,6 +392,7 @@ impl<E: Environment> BatchEnv<E> {
             autoreset,
             observation_space,
             action_space,
+            env: None,
             obs_lens,
             action_buffer,
             observations,
@@ -379,6 +408,11 @@ impl<E: Environment> BatchEnv<E> {
         };
         batch.reset_all(None);
         Ok(batch)
+    }
+
+    pub(crate) fn with_env(mut self, env: EnvDescription) -> Self {
+        self.env = Some(env);
+        self
     }
 
     fn reset_all(&mut self, seed: Option<u64>) -> Observations<'_> {
@@ -409,6 +443,10 @@ impl<E: Environment> Batch for BatchEnv<E> {
 
     fn action_space(&self) -> &ActionSpace {
         &self.action_space
+    }
+
+    fn env(&self) -> Option<&EnvDescription> {
+        self.env.as_ref()
     }
 
     fn reset(&mut self, seed: Option<u64>) -> Result<Observations<'_>, BatchError> {

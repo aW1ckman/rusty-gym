@@ -18,11 +18,14 @@ use pyo3::{
 };
 use rusty_gym::{
     core::{
-        batch::{self, Autoreset, BatchError},
+        batch::{self, Autoreset, BatchError, ConnectionError, RefusalCode},
         layout::Actions,
         spaces::{ActionSpace, Space},
     },
-    envs::spec::{BatchSpec, EnvSpec},
+    envs::{
+        setting::{SettingError, Value},
+        spec::BatchSpecError,
+    },
     open::{Location, OpenError, open},
     remote::client::RemoteConfig,
 };
@@ -58,7 +61,7 @@ struct Batch {
     observation_high: Vec<f32>,
     part_name: String,
     autoreset: Autoreset,
-    env: EnvSpec,
+    settings: Vec<(String, Value)>,
 }
 
 struct State {
@@ -95,23 +98,14 @@ impl Batch {
         autoreset: &str,
         settings: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let spec = BatchSpec {
-            env: arguments::env_spec(env, settings)?,
-            count: arguments::whole_numbers(count, "count")?,
-            autoreset: arguments::autoreset(autoreset)?,
-        };
+        let spec = arguments::batch_spec(env, count, autoreset, settings)?;
         let timeout = arguments::timeout(timeout)?;
         let location = match address {
             Some(address) => Location::Remote(RemoteConfig { address, timeout }),
             None => Location::InProcess,
         };
 
-        let batch = py
-            .detach(|| open(&spec, &location))
-            .map_err(|err| match err {
-                OpenError::Spec(err) => PyValueError::new_err(err.to_string()),
-                OpenError::Connection(err) => PyConnectionError::new_err(err.to_string()),
-            })?;
+        let batch = py.detach(|| open(&spec, &location)).map_err(open_error)?;
         let unsupported = || {
             PyNotImplementedError::new_err(format!(
                 "{env} has spaces that the Python bindings do not support; use it from Rust"
@@ -147,6 +141,11 @@ impl Batch {
             return Err(unsupported());
         };
 
+        let settings = batch
+            .env()
+            .map(|desc| desc.settings.clone())
+            .unwrap_or_default();
+
         Ok(Batch {
             env_count: batch.env_count(),
             observation_len,
@@ -156,7 +155,7 @@ impl Batch {
             observation_high,
             part_name,
             autoreset: spec.autoreset,
-            env: spec.env,
+            settings,
             state: Mutex::new(State {
                 batch: Some(batch),
                 actions: Vec::new(),
@@ -185,7 +184,7 @@ impl Batch {
     /// Every setting of the environment with its value, as a new dictionary.
     #[getter]
     fn settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        arguments::settings_dict(py, &self.env)
+        arguments::settings_dict(py, &self.settings)
     }
 
     /// Starts a new episode in every environment and returns the first observations.
@@ -308,6 +307,36 @@ impl Batch {
             | BatchError::NonFiniteAction { .. } => PyValueError::new_err(err.to_string()),
             BatchError::Connection(_) => PyConnectionError::new_err(err.to_string()),
         }
+    }
+}
+
+fn open_error(err: OpenError) -> PyErr {
+    match err {
+        OpenError::Spec(BatchSpecError::Environment(
+            err @ (SettingError::Unknown { .. } | SettingError::WrongType { .. }),
+        )) => PyTypeError::new_err(err.to_string()),
+        OpenError::Spec(err) => PyValueError::new_err(err.to_string()),
+        OpenError::Connection(
+            ref inner @ ConnectionError::Refused {
+                code: RefusalCode::UnknownSetting | RefusalCode::WrongSettingType,
+                ref message,
+            },
+        ) => PyTypeError::new_err(if message.is_empty() {
+            inner.to_string()
+        } else {
+            message.clone()
+        }),
+        OpenError::Connection(
+            ref inner @ ConnectionError::Refused {
+                code: RefusalCode::UnknownEnvironment | RefusalCode::InvalidSettings,
+                ref message,
+            },
+        ) => PyValueError::new_err(if message.is_empty() {
+            inner.to_string()
+        } else {
+            message.clone()
+        }),
+        OpenError::Connection(err) => PyConnectionError::new_err(err.to_string()),
     }
 }
 

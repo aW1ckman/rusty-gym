@@ -4,41 +4,31 @@ use crate::core::{
     spaces::{ActionSpace, ObservationSpace, Space},
 };
 use crate::envs::setting::{SettingError, check};
+use crate::envs::spec::EnvConfig;
+use crate::settings;
 
 const OBS_LABELS: [&str; 2] = ["x", "y"];
 
-/// Settings for a [`GridWorld`] environment.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GridWorldConfig {
-    /// Width and height of the grid in cells. Each must be at least 2.
-    pub grid_size: (usize, usize),
-    /// Starting `(x, y)` cell in grid coordinates. Must lie inside `grid_size`.
-    pub start_pos: (usize, usize),
-    /// Goal `(x, y)` cell in grid coordinates, or `None` for the far corner
-    /// `(grid_size.0 - 1, grid_size.1 - 1)`. Must lie inside `grid_size` and differ from
-    /// `start_pos`.
-    pub goal_pos: Option<(usize, usize)>,
-    /// Maximum steps per episode before truncation. Must be at least 1.
-    pub max_steps: usize,
-    /// Reward given on reaching the goal. Must be finite.
-    pub goal_reward: f32,
-    /// Reward given when an episode reaches `max_steps` without reaching the goal. Must be finite.
-    pub timeout_reward: f32,
-    /// Reward given on any other step. Must be finite.
-    pub step_reward: f32,
-}
-
-impl Default for GridWorldConfig {
-    fn default() -> Self {
-        GridWorldConfig {
-            grid_size: (5, 5),
-            start_pos: (0, 0),
-            goal_pos: None,
-            max_steps: 100,
-            goal_reward: 1.0,
-            timeout_reward: -1.0,
-            step_reward: -0.01,
-        }
+settings! {
+    /// Settings for a [`GridWorld`] environment.
+    #[derive(Copy)]
+    pub struct GridWorldConfig {
+        /// Width and height of the grid in cells. Each must be at least 2.
+        pub grid_size: (usize, usize) = (5, 5),
+        /// Starting `(x, y)` cell in grid coordinates. Must lie inside `grid_size`.
+        pub start_pos: (usize, usize) = (0, 0),
+        /// Goal `(x, y)` cell in grid coordinates, or `None` for the far corner
+        /// `(grid_size.0 - 1, grid_size.1 - 1)`. Must lie inside `grid_size` and differ from
+        /// `start_pos`.
+        pub goal_pos: Option<(usize, usize)> = None,
+        /// Maximum steps per episode before truncation. Must be at least 1.
+        pub max_steps: usize = 100,
+        /// Reward given on reaching the goal. Must be finite.
+        pub goal_reward: f32 = 1.0,
+        /// Reward given when an episode reaches `max_steps` without reaching the goal. Must be finite.
+        pub timeout_reward: f32 = -1.0,
+        /// Reward given on any other step. Must be finite.
+        pub step_reward: f32 = -0.01,
     }
 }
 
@@ -81,6 +71,23 @@ impl GridWorldConfig {
         check(self.timeout_reward.is_finite(), "timeout_reward", "finite")?;
         check(self.step_reward.is_finite(), "step_reward", "finite")?;
         Ok(())
+    }
+}
+
+impl EnvConfig for GridWorldConfig {
+    const NAME: &'static str = "GridWorld";
+    const VERSION: u32 = 1;
+    type Env = GridWorld;
+
+    fn build(&self) -> Result<Self::Env, SettingError> {
+        GridWorld::new(*self)
+    }
+
+    fn resolved(&self) -> Self {
+        GridWorldConfig {
+            goal_pos: Some(self.goal()),
+            ..*self
+        }
     }
 }
 
@@ -384,9 +391,12 @@ mod tests {
 
     #[test]
     fn test_bad_settings_are_rejected() {
-        let assert_bad = |config: GridWorldConfig, setting, rule| {
-            let expected = SettingError { setting, rule };
-            assert_eq!(config.validate(), Err(expected), "{config:?}");
+        let assert_bad = |config: GridWorldConfig, setting: &str, rule: &str| {
+            let expected = SettingError::Invalid {
+                setting: setting.to_string(),
+                rule: rule.to_string(),
+            };
+            assert_eq!(config.validate(), Err(expected.clone()), "{config:?}");
             assert_eq!(GridWorld::new(config).err(), Some(expected), "{config:?}");
         };
 
