@@ -22,9 +22,11 @@ class VectorEnv(vector.VectorEnv[NDArray[np.float32], ArrayLike, NDArray[Any]]):
     """Steps many copies of one environment through Gymnasium's vector interface.
 
     The arguments and errors are those of `Batch`, except that `autoreset` defaults to
-    "next_step", as in Gymnasium's own vector environments. A finished environment then returns
-    its last observation, and restarts on the following step. That step ignores the action and
-    gives a reward of 0 and no flags, so training must skip its row.
+    "next_step", as in Gymnasium's own vector environments. Every environment setting is optional
+    and passed by keyword, `settings` shows them all with their values, and
+    `VectorEnv(env, num_envs, **other.settings)` opens a batch like another one. A finished
+    environment then returns its last observation, and restarts on the following step. That step
+    ignores the action and gives a reward of 0 and no flags, so training must skip its row.
 
     With "same_step", the last observations are in `infos["final_obs"]`, as Gymnasium defines.
     Several of its wrappers, such as NormalizeObservation, refuse that mode, and it is slower.
@@ -57,6 +59,11 @@ class VectorEnv(vector.VectorEnv[NDArray[np.float32], ArrayLike, NDArray[Any]]):
         self.single_action_space = spaces.Discrete(self._batch.action_count)
         self.observation_space = batch_space(self.single_observation_space, self.num_envs)
         self.action_space = batch_space(self.single_action_space, self.num_envs)
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        """Every setting of the environment with its value, as a new dictionary."""
+        return self._batch.settings
 
     def reset(
         self, *, seed: int | None = None, options: dict[str, Any] | None = None

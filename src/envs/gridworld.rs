@@ -2,57 +2,90 @@ use crate::core::{
     environment::{Environment, StepError, StepOutcome},
     spaces::Space,
 };
+use crate::envs::setting::{SettingError, check};
 use std::convert::TryFrom;
-use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GridWorldError {
-    GridTooSmall,
-    StartOutsideGrid,
-    GoalOutsideGrid,
-    StartIsGoal,
+/// Settings for a [`GridWorld`] environment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridWorldConfig {
+    /// Width and height of the grid in cells. Each must be at least 2.
+    pub grid_size: (usize, usize),
+    /// Starting `(x, y)` cell in grid coordinates. Must lie inside `grid_size`.
+    pub start_pos: (usize, usize),
+    /// Goal `(x, y)` cell in grid coordinates, or `None` for the far corner
+    /// `(grid_size.0 - 1, grid_size.1 - 1)`. Must lie inside `grid_size` and differ from
+    /// `start_pos`.
+    pub goal_pos: Option<(usize, usize)>,
+    /// Maximum steps per episode before truncation. Must be at least 1.
+    pub max_steps: usize,
+    /// Reward given on reaching the goal. Must be finite.
+    pub goal_reward: f32,
+    /// Reward given when an episode reaches `max_steps` without reaching the goal. Must be finite.
+    pub timeout_reward: f32,
+    /// Reward given on any other step. Must be finite.
+    pub step_reward: f32,
 }
 
-impl fmt::Display for GridWorldError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            GridWorldError::GridTooSmall => {
-                write!(
-                    f,
-                    "grid side is shorter than 2; use a width and height of at least 2"
-                )
-            }
-            GridWorldError::StartOutsideGrid => {
-                write!(
-                    f,
-                    "start position is outside the grid; choose coordinates within grid_size"
-                )
-            }
-            GridWorldError::GoalOutsideGrid => {
-                write!(
-                    f,
-                    "goal position is outside the grid; choose coordinates within grid_size"
-                )
-            }
-            GridWorldError::StartIsGoal => {
-                write!(
-                    f,
-                    "start and goal positions are the same; choose different cells"
-                )
-            }
+impl Default for GridWorldConfig {
+    fn default() -> Self {
+        GridWorldConfig {
+            grid_size: (5, 5),
+            start_pos: (0, 0),
+            goal_pos: None,
+            max_steps: 100,
+            goal_reward: 1.0,
+            timeout_reward: -1.0,
+            step_reward: -0.01,
         }
     }
 }
 
-impl std::error::Error for GridWorldError {}
+impl GridWorldConfig {
+    /// Returns the goal cell, resolving `None` to the far corner `(grid_size.0 - 1, grid_size.1 - 1)`.
+    /// On an unvalidated config with a zero side, each zero axis saturates to 0 rather than underflowing.
+    pub fn goal(&self) -> (usize, usize) {
+        self.goal_pos.unwrap_or((
+            self.grid_size.0.saturating_sub(1),
+            self.grid_size.1.saturating_sub(1),
+        ))
+    }
+
+    /// Checks that every setting is within its allowed range.
+    /// Fails with a [`SettingError`] naming the first invalid setting.
+    pub fn validate(&self) -> Result<(), SettingError> {
+        check(
+            self.grid_size.0 >= 2 && self.grid_size.1 >= 2,
+            "grid_size",
+            "at least 2 on each axis",
+        )?;
+        check(
+            self.start_pos.0 < self.grid_size.0 && self.start_pos.1 < self.grid_size.1,
+            "start_pos",
+            "inside grid_size",
+        )?;
+        let goal = self.goal();
+        check(
+            goal.0 < self.grid_size.0 && goal.1 < self.grid_size.1,
+            "goal_pos",
+            "inside grid_size",
+        )?;
+        check(
+            goal != self.start_pos,
+            "goal_pos",
+            "different from start_pos",
+        )?;
+        check(self.max_steps >= 1, "max_steps", "at least 1")?;
+        check(self.goal_reward.is_finite(), "goal_reward", "finite")?;
+        check(self.timeout_reward.is_finite(), "timeout_reward", "finite")?;
+        check(self.step_reward.is_finite(), "step_reward", "finite")?;
+        Ok(())
+    }
+}
 
 pub struct GridWorld {
-    grid_size: (usize, usize),
-    start_pos: (usize, usize),
+    config: GridWorldConfig,
     agent_pos: (usize, usize),
-    goal_pos: (usize, usize),
     steps: usize,
-    max_steps: usize,
     terminated: bool,
     truncated: bool,
     obs_labels: Vec<String>,
@@ -60,49 +93,19 @@ pub struct GridWorld {
 
 impl Default for GridWorld {
     fn default() -> Self {
-        GridWorld {
-            grid_size: (5, 5),
-            start_pos: (0, 0),
-            agent_pos: (0, 0),
-            goal_pos: (4, 4),
-            steps: 0,
-            max_steps: 100,
-            terminated: false,
-            truncated: false,
-            obs_labels: vec!["x".to_string(), "y".to_string()],
-        }
+        Self::new(GridWorldConfig::default()).expect("default GridWorldConfig is valid")
     }
 }
 
 impl GridWorld {
-    /// Creates a new `GridWorld` with the given size, start, goal and step limit.
-    /// Fails if either side is shorter than 2, if start or goal lies outside the grid,
-    /// or if start and goal are the same cell.
-    pub fn new(
-        grid_size: (usize, usize),
-        start_pos: (usize, usize),
-        goal_pos: (usize, usize),
-        max_steps: usize,
-    ) -> Result<Self, GridWorldError> {
-        if grid_size.0 < 2 || grid_size.1 < 2 {
-            return Err(GridWorldError::GridTooSmall);
-        }
-        if start_pos.0 >= grid_size.0 || start_pos.1 >= grid_size.1 {
-            return Err(GridWorldError::StartOutsideGrid);
-        }
-        if goal_pos.0 >= grid_size.0 || goal_pos.1 >= grid_size.1 {
-            return Err(GridWorldError::GoalOutsideGrid);
-        }
-        if start_pos == goal_pos {
-            return Err(GridWorldError::StartIsGoal);
-        }
+    /// Creates a new `GridWorld` from `config`, already reset and ready to step.
+    /// Fails with a [`SettingError`] if `config` is invalid.
+    pub fn new(config: GridWorldConfig) -> Result<Self, SettingError> {
+        config.validate()?;
         Ok(GridWorld {
-            grid_size,
-            start_pos,
-            agent_pos: start_pos,
-            goal_pos,
+            config,
+            agent_pos: config.start_pos,
             steps: 0,
-            max_steps,
             terminated: false,
             truncated: false,
             obs_labels: vec!["x".to_string(), "y".to_string()],
@@ -111,8 +114,8 @@ impl GridWorld {
 
     fn write_observation(&self, observation: &mut [f32]) {
         observation.copy_from_slice(&[
-            self.agent_pos.0 as f32 / (self.grid_size.0 - 1) as f32,
-            self.agent_pos.1 as f32 / (self.grid_size.1 - 1) as f32,
+            self.agent_pos.0 as f32 / (self.config.grid_size.0 - 1) as f32,
+            self.agent_pos.1 as f32 / (self.config.grid_size.1 - 1) as f32,
         ]);
     }
 }
@@ -128,7 +131,7 @@ impl Environment for GridWorld {
             self.observation_len(),
             "observation slice has the wrong length"
         );
-        self.agent_pos = self.start_pos;
+        self.agent_pos = self.config.start_pos;
         self.steps = 0;
         self.terminated = false;
         self.truncated = false;
@@ -173,22 +176,22 @@ impl Environment for GridWorld {
         match grid_action {
             GridWorldAction::Left => self.agent_pos.0 = self.agent_pos.0.saturating_sub(1),
             GridWorldAction::Right => {
-                self.agent_pos.0 = (self.agent_pos.0 + 1).min(self.grid_size.0 - 1)
+                self.agent_pos.0 = (self.agent_pos.0 + 1).min(self.config.grid_size.0 - 1)
             }
             GridWorldAction::Up => {
-                self.agent_pos.1 = (self.agent_pos.1 + 1).min(self.grid_size.1 - 1)
+                self.agent_pos.1 = (self.agent_pos.1 + 1).min(self.config.grid_size.1 - 1)
             }
             GridWorldAction::Down => self.agent_pos.1 = self.agent_pos.1.saturating_sub(1),
         }
 
-        if self.agent_pos == self.goal_pos {
-            reward = 1.0;
+        if self.agent_pos == self.config.goal() {
+            reward = self.config.goal_reward;
             self.terminated = true;
-        } else if self.steps >= self.max_steps {
-            reward = -1.0;
+        } else if self.steps >= self.config.max_steps {
+            reward = self.config.timeout_reward;
             self.truncated = true;
         } else {
-            reward = -0.01;
+            reward = self.config.step_reward;
         }
 
         self.write_observation(observation);
@@ -308,7 +311,11 @@ mod tests {
 
     #[test]
     fn test_goal_reached() {
-        let mut env = GridWorld::new((2, 2), (0, 0), (1, 1), 100).unwrap();
+        let mut env = GridWorld::new(GridWorldConfig {
+            grid_size: (2, 2),
+            ..Default::default()
+        })
+        .unwrap();
         env.step(0).unwrap();
         let result = env.step(3).unwrap();
         assert!(result.terminated);
@@ -318,7 +325,11 @@ mod tests {
 
     #[test]
     fn test_step_count_threshold() {
-        let mut env = GridWorld::new((5, 5), (0, 0), (4, 4), 4).unwrap();
+        let mut env = GridWorld::new(GridWorldConfig {
+            max_steps: 4,
+            ..Default::default()
+        })
+        .unwrap();
         env.step(0).unwrap();
         env.step(1).unwrap();
         env.step(2).unwrap();
@@ -329,42 +340,213 @@ mod tests {
     }
 
     #[test]
-    fn test_new_rejects_bad_grids() {
-        for size in [(0, 5), (1, 5), (5, 1), (1, 1)] {
-            assert_eq!(
-                GridWorld::new(size, (0, 0), (0, 0), 10).err(),
-                Some(GridWorldError::GridTooSmall)
-            );
-        }
+    fn test_default_goal_is_far_corner() {
+        let config = GridWorldConfig {
+            grid_size: (8, 8),
+            ..Default::default()
+        };
+        assert_eq!(config.goal(), (7, 7));
 
-        for start in [(5, 0), (0, 5), (6, 2), (2, 6)] {
-            assert_eq!(
-                GridWorld::new((5, 5), start, (4, 4), 10).err(),
-                Some(GridWorldError::StartOutsideGrid)
-            );
+        let mut env = GridWorld::new(config).unwrap();
+        for _ in 0..7 {
+            let res = env.step(GridWorldAction::Right as usize).unwrap();
+            assert!(!res.terminated);
         }
-
-        for goal in [(5, 0), (0, 5), (6, 2), (2, 6)] {
-            assert_eq!(
-                GridWorld::new((5, 5), (0, 0), goal, 10).err(),
-                Some(GridWorldError::GoalOutsideGrid)
-            );
+        for _ in 0..6 {
+            let res = env.step(GridWorldAction::Up as usize).unwrap();
+            assert!(!res.terminated);
         }
+        let last = env.step(GridWorldAction::Up as usize).unwrap();
+        assert!(last.terminated);
+        assert_eq!(last.observation, vec![1.0, 1.0]);
+    }
 
-        assert_eq!(
-            GridWorld::new((5, 5), (2, 2), (2, 2), 10).err(),
-            Some(GridWorldError::StartIsGoal)
+    #[test]
+    fn test_goal_saturates_on_zero_grid() {
+        let config = GridWorldConfig {
+            grid_size: (0, 0),
+            ..Default::default()
+        };
+        assert_eq!(config.goal(), (0, 0));
+    }
+
+    #[test]
+    fn test_bad_settings_are_rejected() {
+        let assert_bad = |config: GridWorldConfig, setting, rule| {
+            let expected = SettingError { setting, rule };
+            assert_eq!(config.validate(), Err(expected), "{config:?}");
+            assert_eq!(GridWorld::new(config).err(), Some(expected), "{config:?}");
+        };
+
+        type Setter = fn(&mut GridWorldConfig, f32);
+        type Case = (
+            Setter,
+            &'static str,
+            &'static str,
+            &'static [f32],
+            &'static [f32],
         );
+        let cases: [Case; 3] = [
+            (
+                |c, v| c.goal_reward = v,
+                "goal_reward",
+                "finite",
+                &[],
+                &[-100.0, 0.0, 100.0],
+            ),
+            (
+                |c, v| c.timeout_reward = v,
+                "timeout_reward",
+                "finite",
+                &[],
+                &[-100.0, 0.0, 100.0],
+            ),
+            (
+                |c, v| c.step_reward = v,
+                "step_reward",
+                "finite",
+                &[],
+                &[-100.0, 0.0, 100.0],
+            ),
+        ];
+
+        for (set, name, rule, bad, good) in cases {
+            for &v in bad
+                .iter()
+                .chain(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY])
+            {
+                let mut config = GridWorldConfig::default();
+                set(&mut config, v);
+                assert_bad(config, name, rule);
+            }
+            for &v in good {
+                let mut config = GridWorldConfig::default();
+                set(&mut config, v);
+                assert_eq!(config.validate(), Ok(()), "{config:?}");
+                assert!(GridWorld::new(config).is_ok(), "{config:?}");
+            }
+        }
+
+        type Edit = fn(&mut GridWorldConfig);
+        let other: [(Edit, &str, &str); 11] = [
+            (
+                |c| c.grid_size = (0, 5),
+                "grid_size",
+                "at least 2 on each axis",
+            ),
+            (
+                |c| c.grid_size = (1, 5),
+                "grid_size",
+                "at least 2 on each axis",
+            ),
+            (
+                |c| c.grid_size = (5, 0),
+                "grid_size",
+                "at least 2 on each axis",
+            ),
+            (
+                |c| c.grid_size = (5, 1),
+                "grid_size",
+                "at least 2 on each axis",
+            ),
+            (|c| c.start_pos = (5, 0), "start_pos", "inside grid_size"),
+            (|c| c.start_pos = (0, 5), "start_pos", "inside grid_size"),
+            (
+                |c| c.goal_pos = Some((5, 0)),
+                "goal_pos",
+                "inside grid_size",
+            ),
+            (
+                |c| c.goal_pos = Some((0, 5)),
+                "goal_pos",
+                "inside grid_size",
+            ),
+            (
+                |c| {
+                    c.start_pos = (2, 2);
+                    c.goal_pos = Some((2, 2));
+                },
+                "goal_pos",
+                "different from start_pos",
+            ),
+            (
+                |c| {
+                    c.start_pos = (4, 4);
+                    c.goal_pos = None;
+                },
+                "goal_pos",
+                "different from start_pos",
+            ),
+            (|c| c.max_steps = 0, "max_steps", "at least 1"),
+        ];
+
+        for (set, name, rule) in other {
+            let mut config = GridWorldConfig::default();
+            set(&mut config);
+            assert_bad(config, name, rule);
+        }
     }
 
     #[test]
     fn test_new_accepts_valid_grid() {
-        let mut env = GridWorld::new((2, 3), (1, 0), (0, 2), 10).unwrap();
+        let mut env = GridWorld::new(GridWorldConfig {
+            grid_size: (2, 3),
+            start_pos: (1, 0),
+            goal_pos: Some((0, 2)),
+            max_steps: 10,
+            ..Default::default()
+        })
+        .unwrap();
         assert_eq!(env.reset(None), vec![1.0, 0.0]);
         env.step(2).unwrap();
         env.step(0).unwrap();
         let result = env.step(0).unwrap();
         assert!(result.terminated);
         assert_eq!(result.reward, 1.0);
+    }
+
+    #[test]
+    fn test_each_setting_has_an_effect() {
+        let trace = |config: GridWorldConfig| {
+            let mut env = GridWorld::new(config).unwrap();
+            let bounds = env.observation_bounds();
+            let mut episodes = Vec::new();
+            // Episode 1 walks straight to (4, 4); episode 2 stays at the wall until timeout.
+            let sequences: [&[usize]; 2] = [&[3, 3, 3, 3, 0, 0, 0, 0], &[2; 105]];
+            for actions in sequences {
+                let start = env.reset(Some(1));
+                let mut steps = Vec::new();
+                for &action in actions {
+                    if env.is_terminal() {
+                        break;
+                    }
+                    steps.push(env.step(action).unwrap());
+                }
+                episodes.push((start, steps));
+            }
+            (bounds, episodes)
+        };
+
+        let baseline = trace(GridWorldConfig::default());
+        type Edit = fn(&mut GridWorldConfig);
+        let variants: [(Edit, &str); 7] = [
+            (|c| c.grid_size = (6, 5), "grid_size"),
+            (|c| c.start_pos = (1, 0), "start_pos"),
+            (|c| c.goal_pos = Some((1, 0)), "goal_pos"),
+            (|c| c.max_steps = 5, "max_steps"),
+            (|c| c.goal_reward = 2.5, "goal_reward"),
+            (|c| c.timeout_reward = -2.5, "timeout_reward"),
+            (|c| c.step_reward = -0.05, "step_reward"),
+        ];
+
+        for (set, name) in variants {
+            let mut config = GridWorldConfig::default();
+            set(&mut config);
+            assert_ne!(
+                trace(config),
+                baseline,
+                "changing {name} had no effect on episode or space"
+            );
+        }
     }
 }

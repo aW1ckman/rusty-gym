@@ -22,9 +22,13 @@
 //!
 //! # Field details
 //!
-//! - Settings are empty for `CartPole` and `Pong`.
-//! - For `GridWorld`, settings are seven `u64` values in order: grid width, grid height,
-//!   start x, start y, goal x, goal y, step limit.
+//! - For `GridWorld`, settings are: grid width (`u64`), grid height (`u64`), start x (`u64`),
+//!   start y (`u64`), goal flag (`u8`: `0` for none or `1` followed by goal x and goal y as
+//!   `u64`), step limit (`u64`), goal reward (`f32`), timeout reward (`f32`), step reward (`f32`).
+//! - For `CartPole`, settings are: step limit (`u64`), followed by eleven `f32` values in the
+//!   order of [`CartPoleConfig`].
+//! - For `Pong`, settings are: step limit (`u64`), followed by fifteen `f32` values in the order
+//!   of [`PongConfig`].
 //! - The restart mode is `0` for `Autoreset::SameStep` or `1` for `Autoreset::NextStep`.
 //! - Each flag in `Stepped` is one byte: `0` for false or `1` for true.
 //! - In `Stepped`, the finished indices are the exact environments with `terminated` or
@@ -55,12 +59,19 @@ use crate::core::{
     environment::Environment,
     spaces::Space,
 };
-use crate::envs::spec::{BatchSpec, EnvSpec};
+use crate::envs::{
+    cartpole::CartPoleConfig,
+    gridworld::GridWorldConfig,
+    pong::PongConfig,
+    spec::{BatchSpec, EnvSpec},
+};
 
-pub(super) const VERSION: u32 = 3;
+pub(super) const VERSION: u32 = 4;
 pub(super) const HEADER_LEN: usize = 5;
 pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
 
+// Room for any `Open` body. The buffer grows if a new setting makes one longer.
+const OPEN_LEN_HINT: usize = 128;
 const MARKER: &[u8; 4] = b"RGYM";
 
 // Refusal code numbers are part of the fixed wire format and must never change.
@@ -444,15 +455,19 @@ fn finish_message(kind: MessageKind, out: &mut [u8]) {
     out[4] = kind as u8;
 }
 
+fn write_usize_setting(value: usize, out: &mut Vec<u8>) {
+    out.extend_from_slice(&usize_to_u64(value, "environment setting").to_le_bytes());
+}
+
+fn write_f32_setting(value: f32, out: &mut Vec<u8>) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
 /// Encodes an `Open` request into `out`, clearing any previous contents.
-/// Panics if `spec.count` does not fit in a `u32` or if a `GridWorld` setting does not fit in a `u64`.
+/// Panics if `spec.count` does not fit in a `u32` or if an integer setting does not fit in a `u64`.
 pub(super) fn encode_open(spec: &BatchSpec, out: &mut Vec<u8>) {
     let name = spec.env.name();
-    let settings_len = match spec.env {
-        EnvSpec::GridWorld { .. } => 7 * 8,
-        EnvSpec::CartPole | EnvSpec::Pong => 0,
-    };
-    begin_message(out, 4 + 4 + 4 + name.len() + settings_len + 4 + 1);
+    begin_message(out, OPEN_LEN_HINT);
 
     out.extend_from_slice(MARKER);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -460,25 +475,102 @@ pub(super) fn encode_open(spec: &BatchSpec, out: &mut Vec<u8>) {
     out.extend_from_slice(name.as_bytes());
 
     match spec.env {
-        EnvSpec::GridWorld {
+        EnvSpec::GridWorld(GridWorldConfig {
             grid_size,
             start_pos,
             goal_pos,
             max_steps,
-        } => {
+            goal_reward,
+            timeout_reward,
+            step_reward,
+        }) => {
+            write_usize_setting(grid_size.0, out);
+            write_usize_setting(grid_size.1, out);
+            write_usize_setting(start_pos.0, out);
+            write_usize_setting(start_pos.1, out);
+            match goal_pos {
+                None => out.push(0),
+                Some((x, y)) => {
+                    out.push(1);
+                    write_usize_setting(x, out);
+                    write_usize_setting(y, out);
+                }
+            }
+            write_usize_setting(max_steps, out);
+            write_f32_setting(goal_reward, out);
+            write_f32_setting(timeout_reward, out);
+            write_f32_setting(step_reward, out);
+        }
+        EnvSpec::CartPole(CartPoleConfig {
+            max_steps,
+            gravity,
+            cart_mass,
+            pole_mass,
+            pole_half_length,
+            force_magnitude,
+            timestep,
+            position_limit,
+            angle_limit_degrees,
+            start_range,
+            step_reward,
+            fall_reward,
+        }) => {
+            write_usize_setting(max_steps, out);
             for setting in [
-                grid_size.0,
-                grid_size.1,
-                start_pos.0,
-                start_pos.1,
-                goal_pos.0,
-                goal_pos.1,
-                max_steps,
+                gravity,
+                cart_mass,
+                pole_mass,
+                pole_half_length,
+                force_magnitude,
+                timestep,
+                position_limit,
+                angle_limit_degrees,
+                start_range,
+                step_reward,
+                fall_reward,
             ] {
-                out.extend_from_slice(&usize_to_u64(setting, "GridWorld setting").to_le_bytes());
+                write_f32_setting(setting, out);
             }
         }
-        EnvSpec::CartPole | EnvSpec::Pong => {}
+        EnvSpec::Pong(PongConfig {
+            max_steps,
+            hit_reward,
+            score_reward,
+            concede_reward,
+            ball_speed,
+            max_vertical_ratio,
+            serve_vertical_ratio,
+            hit_angle_factor,
+            ball_size,
+            paddle_height,
+            paddle_width,
+            paddle_margin,
+            agent_paddle_speed,
+            opponent_paddle_speed,
+            opponent_reaction,
+            opponent_error,
+        }) => {
+            write_usize_setting(max_steps, out);
+            for setting in [
+                hit_reward,
+                score_reward,
+                concede_reward,
+                ball_speed,
+                max_vertical_ratio,
+                serve_vertical_ratio,
+                hit_angle_factor,
+                ball_size,
+                paddle_height,
+                paddle_width,
+                paddle_margin,
+                agent_paddle_speed,
+                opponent_paddle_speed,
+                opponent_reaction,
+                opponent_error,
+            ] {
+                write_f32_setting(setting, out);
+            }
+        }
     }
 
     out.extend_from_slice(&usize_to_u32(spec.count, "batch count").to_le_bytes());
@@ -601,6 +693,11 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    fn read_f32(&mut self) -> Result<f32, MessageError> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().unwrap();
+        Ok(f32::from_le_bytes(bytes))
+    }
+
     fn read_usize_setting(&mut self) -> Result<usize, MessageError> {
         let raw = self.read_u64()?;
         usize::try_from(raw).map_err(|_| {
@@ -690,18 +787,97 @@ pub(super) fn decode_open(body: &[u8]) -> Result<BatchSpec, MessageError> {
             let height = reader.read_usize_setting()?;
             let start_x = reader.read_usize_setting()?;
             let start_y = reader.read_usize_setting()?;
-            let goal_x = reader.read_usize_setting()?;
-            let goal_y = reader.read_usize_setting()?;
+            let goal_pos = match reader.read_u8()? {
+                0 => None,
+                1 => {
+                    let goal_x = reader.read_usize_setting()?;
+                    let goal_y = reader.read_usize_setting()?;
+                    Some((goal_x, goal_y))
+                }
+                _ => {
+                    return Err(MessageError::Malformed(
+                        "goal_pos flag must be 0 or 1; send a valid flag",
+                    ));
+                }
+            };
             let max_steps = reader.read_usize_setting()?;
-            EnvSpec::GridWorld {
+            let goal_reward = reader.read_f32()?;
+            let timeout_reward = reader.read_f32()?;
+            let step_reward = reader.read_f32()?;
+            EnvSpec::GridWorld(GridWorldConfig {
                 grid_size: (width, height),
                 start_pos: (start_x, start_y),
-                goal_pos: (goal_x, goal_y),
+                goal_pos,
                 max_steps,
-            }
+                goal_reward,
+                timeout_reward,
+                step_reward,
+            })
         }
-        "CartPole" => EnvSpec::CartPole,
-        "Pong" => EnvSpec::Pong,
+        "CartPole" => {
+            let max_steps = reader.read_usize_setting()?;
+            let gravity = reader.read_f32()?;
+            let cart_mass = reader.read_f32()?;
+            let pole_mass = reader.read_f32()?;
+            let pole_half_length = reader.read_f32()?;
+            let force_magnitude = reader.read_f32()?;
+            let timestep = reader.read_f32()?;
+            let position_limit = reader.read_f32()?;
+            let angle_limit_degrees = reader.read_f32()?;
+            let start_range = reader.read_f32()?;
+            let step_reward = reader.read_f32()?;
+            let fall_reward = reader.read_f32()?;
+            EnvSpec::CartPole(CartPoleConfig {
+                max_steps,
+                gravity,
+                cart_mass,
+                pole_mass,
+                pole_half_length,
+                force_magnitude,
+                timestep,
+                position_limit,
+                angle_limit_degrees,
+                start_range,
+                step_reward,
+                fall_reward,
+            })
+        }
+        "Pong" => {
+            let max_steps = reader.read_usize_setting()?;
+            let hit_reward = reader.read_f32()?;
+            let score_reward = reader.read_f32()?;
+            let concede_reward = reader.read_f32()?;
+            let ball_speed = reader.read_f32()?;
+            let max_vertical_ratio = reader.read_f32()?;
+            let serve_vertical_ratio = reader.read_f32()?;
+            let hit_angle_factor = reader.read_f32()?;
+            let ball_size = reader.read_f32()?;
+            let paddle_height = reader.read_f32()?;
+            let paddle_width = reader.read_f32()?;
+            let paddle_margin = reader.read_f32()?;
+            let agent_paddle_speed = reader.read_f32()?;
+            let opponent_paddle_speed = reader.read_f32()?;
+            let opponent_reaction = reader.read_f32()?;
+            let opponent_error = reader.read_f32()?;
+            EnvSpec::Pong(PongConfig {
+                max_steps,
+                hit_reward,
+                score_reward,
+                concede_reward,
+                ball_speed,
+                max_vertical_ratio,
+                serve_vertical_ratio,
+                hit_angle_factor,
+                ball_size,
+                paddle_height,
+                paddle_width,
+                paddle_margin,
+                agent_paddle_speed,
+                opponent_paddle_speed,
+                opponent_reaction,
+                opponent_error,
+            })
+        }
         _ => {
             return Err(MessageError::UnknownEnvironment {
                 name: name.to_string(),
@@ -912,6 +1088,12 @@ mod tests {
         shape: BatchShape,
         open_spec: BatchSpec,
         open_bytes: Vec<u8>,
+        open_grid_none_spec: BatchSpec,
+        open_grid_none_bytes: Vec<u8>,
+        open_cartpole_spec: BatchSpec,
+        open_cartpole_bytes: Vec<u8>,
+        open_pong_spec: BatchSpec,
+        open_pong_bytes: Vec<u8>,
         reset_none_bytes: Vec<u8>,
         reset_some_seed: u64,
         reset_some_bytes: Vec<u8>,
@@ -930,30 +1112,160 @@ mod tests {
         let shape = BatchShape::new(2, 2, 3).unwrap();
 
         let open_spec = BatchSpec {
-            env: EnvSpec::GridWorld {
+            env: GridWorldConfig {
                 grid_size: (5, 7),
                 start_pos: (1, 2),
-                goal_pos: (3, 4),
+                goal_pos: Some((3, 4)),
                 max_steps: 99,
-            },
+                goal_reward: 1.5,
+                timeout_reward: -0.5,
+                step_reward: -0.25,
+            }
+            .into(),
             count: 6,
             autoreset: Autoreset::NextStep,
         };
-        // Body: 4 (marker) + 4 (version) + 4 (name_len) + 9 ("GridWorld") + 56 (7 * u64) + 4 (count) + 1 (restart mode) = 82 (0x52)
+        // Body: 4 (marker) + 4 (version) + 4 (name_len) + 9 ("GridWorld") + 69 (settings) + 4 (count) + 1 (restart mode) = 95
         let open_bytes = vec![
-            82, 0, 0, 0, 1, // header: len=82, kind=Open(1)
+            95, 0, 0, 0, 1, // header: len=95, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            3, 0, 0, 0, // version=3
+            4, 0, 0, 0, // version=4
             9, 0, 0, 0, // name_len=9
             b'G', b'r', b'i', b'd', b'W', b'o', b'r', b'l', b'd', // name
             5, 0, 0, 0, 0, 0, 0, 0, // grid_size.0 = 5
             7, 0, 0, 0, 0, 0, 0, 0, // grid_size.1 = 7
             1, 0, 0, 0, 0, 0, 0, 0, // start_pos.0 = 1
             2, 0, 0, 0, 0, 0, 0, 0, // start_pos.1 = 2
+            1, // goal_pos = Some
             3, 0, 0, 0, 0, 0, 0, 0, // goal_pos.0 = 3
             4, 0, 0, 0, 0, 0, 0, 0, // goal_pos.1 = 4
             99, 0, 0, 0, 0, 0, 0, 0, // max_steps = 99
+            0x00, 0x00, 0xc0, 0x3f, // goal_reward = 1.5
+            0x00, 0x00, 0x00, 0xbf, // timeout_reward = -0.5
+            0x00, 0x00, 0x80, 0xbe, // step_reward = -0.25
             6, 0, 0, 0, // count = 6
+            1, // restart mode = NextStep
+        ];
+
+        let open_grid_none_spec = BatchSpec::new(
+            GridWorldConfig {
+                grid_size: (6, 8),
+                start_pos: (2, 3),
+                goal_pos: None,
+                max_steps: 42,
+                goal_reward: 2.0,
+                timeout_reward: -1.5,
+                step_reward: -0.5,
+            },
+            4,
+        );
+        // Body: 4 + 4 + 4 + 9 + 53 + 4 + 1 = 79
+        let open_grid_none_bytes = vec![
+            79, 0, 0, 0, 1, // header: len=79, kind=Open(1)
+            b'R', b'G', b'Y', b'M', // marker
+            4, 0, 0, 0, // version=4
+            9, 0, 0, 0, // name_len=9
+            b'G', b'r', b'i', b'd', b'W', b'o', b'r', b'l', b'd', // name
+            6, 0, 0, 0, 0, 0, 0, 0, // grid_size.0 = 6
+            8, 0, 0, 0, 0, 0, 0, 0, // grid_size.1 = 8
+            2, 0, 0, 0, 0, 0, 0, 0, // start_pos.0 = 2
+            3, 0, 0, 0, 0, 0, 0, 0, // start_pos.1 = 3
+            0, // goal_pos = None
+            42, 0, 0, 0, 0, 0, 0, 0, // max_steps = 42
+            0x00, 0x00, 0x00, 0x40, // goal_reward = 2.0
+            0x00, 0x00, 0xc0, 0xbf, // timeout_reward = -1.5
+            0x00, 0x00, 0x00, 0xbf, // step_reward = -0.5
+            4, 0, 0, 0, // count = 4
+            0, // restart mode = SameStep
+        ];
+
+        let open_cartpole_spec = BatchSpec::new(
+            CartPoleConfig {
+                max_steps: 250,
+                gravity: 9.0,
+                cart_mass: 1.5,
+                pole_mass: 0.25,
+                pole_half_length: 0.75,
+                force_magnitude: 12.0,
+                timestep: 0.0625,
+                position_limit: 3.5,
+                angle_limit_degrees: 15.0,
+                start_range: 0.125,
+                step_reward: 2.5,
+                fall_reward: -1.0,
+            },
+            8,
+        );
+        // Body: 4 + 4 + 4 + 8 ("CartPole") + 52 + 4 + 1 = 77
+        let open_cartpole_bytes = vec![
+            77, 0, 0, 0, 1, // header: len=77, kind=Open(1)
+            b'R', b'G', b'Y', b'M', // marker
+            4, 0, 0, 0, // version=4
+            8, 0, 0, 0, // name_len=8
+            b'C', b'a', b'r', b't', b'P', b'o', b'l', b'e', // name
+            250, 0, 0, 0, 0, 0, 0, 0, // max_steps = 250
+            0x00, 0x00, 0x10, 0x41, // gravity = 9.0
+            0x00, 0x00, 0xc0, 0x3f, // cart_mass = 1.5
+            0x00, 0x00, 0x80, 0x3e, // pole_mass = 0.25
+            0x00, 0x00, 0x40, 0x3f, // pole_half_length = 0.75
+            0x00, 0x00, 0x40, 0x41, // force_magnitude = 12.0
+            0x00, 0x00, 0x80, 0x3d, // timestep = 0.0625
+            0x00, 0x00, 0x60, 0x40, // position_limit = 3.5
+            0x00, 0x00, 0x70, 0x41, // angle_limit_degrees = 15.0
+            0x00, 0x00, 0x00, 0x3e, // start_range = 0.125
+            0x00, 0x00, 0x20, 0x40, // step_reward = 2.5
+            0x00, 0x00, 0x80, 0xbf, // fall_reward = -1.0
+            8, 0, 0, 0, // count = 8
+            0, // restart mode = SameStep
+        ];
+
+        let open_pong_spec = BatchSpec {
+            env: PongConfig {
+                max_steps: 200,
+                hit_reward: 0.25,
+                score_reward: 2.0,
+                concede_reward: -1.5,
+                ball_speed: 0.125,
+                max_vertical_ratio: 1.5,
+                serve_vertical_ratio: 0.75,
+                hit_angle_factor: 0.5,
+                ball_size: 0.03125,
+                paddle_height: 0.1875,
+                paddle_width: 0.0625,
+                paddle_margin: 0.09375,
+                agent_paddle_speed: 0.3125,
+                opponent_paddle_speed: 0.375,
+                opponent_reaction: 0.625,
+                opponent_error: 0.875,
+            }
+            .into(),
+            count: 3,
+            autoreset: Autoreset::NextStep,
+        };
+        // Body: 4 + 4 + 4 + 4 ("Pong") + 68 + 4 + 1 = 89
+        let open_pong_bytes = vec![
+            89, 0, 0, 0, 1, // header: len=89, kind=Open(1)
+            b'R', b'G', b'Y', b'M', // marker
+            4, 0, 0, 0, // version=4
+            4, 0, 0, 0, // name_len=4
+            b'P', b'o', b'n', b'g', // name
+            200, 0, 0, 0, 0, 0, 0, 0, // max_steps = 200
+            0x00, 0x00, 0x80, 0x3e, // hit_reward = 0.25
+            0x00, 0x00, 0x00, 0x40, // score_reward = 2.0
+            0x00, 0x00, 0xc0, 0xbf, // concede_reward = -1.5
+            0x00, 0x00, 0x00, 0x3e, // ball_speed = 0.125
+            0x00, 0x00, 0xc0, 0x3f, // max_vertical_ratio = 1.5
+            0x00, 0x00, 0x40, 0x3f, // serve_vertical_ratio = 0.75
+            0x00, 0x00, 0x00, 0x3f, // hit_angle_factor = 0.5
+            0x00, 0x00, 0x00, 0x3d, // ball_size = 0.03125
+            0x00, 0x00, 0x40, 0x3e, // paddle_height = 0.1875
+            0x00, 0x00, 0x80, 0x3d, // paddle_width = 0.0625
+            0x00, 0x00, 0xc0, 0x3d, // paddle_margin = 0.09375
+            0x00, 0x00, 0xa0, 0x3e, // agent_paddle_speed = 0.3125
+            0x00, 0x00, 0xc0, 0x3e, // opponent_paddle_speed = 0.375
+            0x00, 0x00, 0x20, 0x3f, // opponent_reaction = 0.625
+            0x00, 0x00, 0x60, 0x3f, // opponent_error = 0.875
+            3, 0, 0, 0, // count = 3
             1, // restart mode = NextStep
         ];
 
@@ -1032,6 +1344,12 @@ mod tests {
             shape,
             open_spec,
             open_bytes,
+            open_grid_none_spec,
+            open_grid_none_bytes,
+            open_cartpole_spec,
+            open_cartpole_bytes,
+            open_pong_spec,
+            open_pong_bytes,
             reset_none_bytes,
             reset_some_seed,
             reset_some_bytes,
@@ -1059,12 +1377,19 @@ mod tests {
         let ex = fixed_examples();
         let mut out = vec![0xaa; 32];
 
-        // Open
-        encode_open(&ex.open_spec, &mut out);
-        assert_eq!(out, ex.open_bytes);
-        let (header, body) = decode_header_and_body(&ex.open_bytes);
-        assert_eq!(header.kind, MessageKind::Open);
-        assert_eq!(decode_open(body).unwrap(), ex.open_spec);
+        // Open (GridWorld with Some goal, GridWorld with None goal, CartPole, Pong)
+        for (spec, expected_bytes) in [
+            (&ex.open_spec, &ex.open_bytes),
+            (&ex.open_grid_none_spec, &ex.open_grid_none_bytes),
+            (&ex.open_cartpole_spec, &ex.open_cartpole_bytes),
+            (&ex.open_pong_spec, &ex.open_pong_bytes),
+        ] {
+            encode_open(spec, &mut out);
+            assert_eq!(&out, expected_bytes);
+            let (header, body) = decode_header_and_body(expected_bytes);
+            assert_eq!(header.kind, MessageKind::Open);
+            assert_eq!(decode_open(body).unwrap(), *spec);
+        }
 
         // Reset (None)
         encode_reset(None, &mut out);
@@ -1134,24 +1459,74 @@ mod tests {
     fn test_specs_survive_a_round_trip() {
         let specs = [
             BatchSpec {
-                env: EnvSpec::GridWorld {
+                env: GridWorldConfig {
                     grid_size: (8, 9),
                     start_pos: (1, 2),
-                    goal_pos: (3, 4),
+                    goal_pos: Some((3, 4)),
                     max_steps: 55,
-                },
+                    goal_reward: 2.25,
+                    timeout_reward: -3.5,
+                    step_reward: -0.125,
+                }
+                .into(),
                 count: u32::MAX as usize,
                 autoreset: Autoreset::SameStep,
             },
             BatchSpec {
-                env: EnvSpec::CartPole,
+                env: GridWorldConfig {
+                    grid_size: (10, 11),
+                    start_pos: (2, 3),
+                    goal_pos: None,
+                    max_steps: 77,
+                    goal_reward: 4.5,
+                    timeout_reward: -2.5,
+                    step_reward: -0.5,
+                }
+                .into(),
+                count: 17,
+                autoreset: Autoreset::NextStep,
+            },
+            BatchSpec {
+                env: CartPoleConfig {
+                    max_steps: 321,
+                    gravity: 11.25,
+                    cart_mass: 1.75,
+                    pole_mass: 0.375,
+                    pole_half_length: 0.625,
+                    force_magnitude: 14.5,
+                    timestep: 0.03125,
+                    position_limit: 4.25,
+                    angle_limit_degrees: 18.5,
+                    start_range: 0.09375,
+                    step_reward: 3.25,
+                    fall_reward: -2.75,
+                }
+                .into(),
                 count: u32::MAX as usize,
                 autoreset: Autoreset::SameStep,
             },
             BatchSpec {
-                env: EnvSpec::Pong,
+                env: PongConfig {
+                    max_steps: 654,
+                    hit_reward: 0.375,
+                    score_reward: 3.5,
+                    concede_reward: -2.25,
+                    ball_speed: 0.0625,
+                    max_vertical_ratio: 1.75,
+                    serve_vertical_ratio: 0.875,
+                    hit_angle_factor: 0.4375,
+                    ball_size: 0.015625,
+                    paddle_height: 0.25,
+                    paddle_width: 0.03125,
+                    paddle_margin: 0.09375,
+                    agent_paddle_speed: 0.125,
+                    opponent_paddle_speed: 0.1875,
+                    opponent_reaction: 0.5625,
+                    opponent_error: 0.6875,
+                }
+                .into(),
                 count: u32::MAX as usize,
-                autoreset: Autoreset::SameStep,
+                autoreset: Autoreset::NextStep,
             },
         ];
 
@@ -1172,14 +1547,15 @@ mod tests {
         const SEED: u64 = 12345;
 
         let specs = [
-            EnvSpec::GridWorld {
+            EnvSpec::from(GridWorldConfig {
                 grid_size: (4, 4),
                 start_pos: (0, 0),
-                goal_pos: (3, 3),
+                goal_pos: Some((3, 3)),
                 max_steps: 20,
-            },
-            EnvSpec::CartPole,
-            EnvSpec::Pong,
+                ..Default::default()
+            }),
+            EnvSpec::from(CartPoleConfig::default()),
+            EnvSpec::from(PongConfig::default()),
         ];
 
         let cases = specs.into_iter().flat_map(|env_spec| {
@@ -1269,9 +1645,14 @@ mod tests {
             );
         };
 
-        check_cut_and_extended(&ex.open_bytes[HEADER_LEN..], &mut |b| {
-            decode_open(b).is_err()
-        });
+        for open_msg in [
+            &ex.open_bytes,
+            &ex.open_grid_none_bytes,
+            &ex.open_cartpole_bytes,
+            &ex.open_pong_bytes,
+        ] {
+            check_cut_and_extended(&open_msg[HEADER_LEN..], &mut |b| decode_open(b).is_err());
+        }
         check_cut_and_extended(&ex.reset_none_bytes[HEADER_LEN..], &mut |b| {
             decode_reset(b).is_err()
         });
@@ -1354,6 +1735,14 @@ mod tests {
         huge_name_len.extend_from_slice(b"ab");
         assert!(matches!(
             decode_open(&huge_name_len),
+            Err(MessageError::Malformed(_))
+        ));
+
+        // goal_pos flag of 2 (at offset 4 + 4 + 4 + 9 + 32 = 53 inside open_bytes body)
+        let mut bad_goal_flag = ex.open_bytes[HEADER_LEN..].to_vec();
+        bad_goal_flag[53] = 2;
+        assert!(matches!(
+            decode_open(&bad_goal_flag),
             Err(MessageError::Malformed(_))
         ));
 

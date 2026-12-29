@@ -387,7 +387,11 @@ impl Batch for BatchEnv {
 mod tests {
     use super::*;
     use crate::core::environment::{StepError, StepOutcome};
-    use crate::envs::{cartpole::CartPole, gridworld::GridWorld, pong::Pong};
+    use crate::envs::{
+        cartpole::CartPole,
+        gridworld::{GridWorld, GridWorldConfig},
+        pong::Pong,
+    };
 
     struct StubEnv {
         action_space: Space,
@@ -552,7 +556,16 @@ mod tests {
     fn test_matches_single_environments() {
         for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
             check_matches_single(autoreset, || {
-                Box::new(GridWorld::new((3, 3), (0, 0), (2, 2), 12).unwrap())
+                Box::new(
+                    GridWorld::new(GridWorldConfig {
+                        grid_size: (3, 3),
+                        start_pos: (0, 0),
+                        goal_pos: Some((2, 2)),
+                        max_steps: 12,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
             });
             check_matches_single(autoreset, || Box::new(CartPole::default()));
             check_matches_single(autoreset, || Box::new(Pong::default()));

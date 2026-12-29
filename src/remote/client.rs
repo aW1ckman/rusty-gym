@@ -226,9 +226,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::core::batch::Autoreset;
     use crate::core::batch::RefusalCode;
-    use crate::envs::spec::EnvSpec;
+    use crate::envs::cartpole::CartPoleConfig;
     use crate::remote::protocol::{
         ANY_KIND, HEADER_LEN, Refusal, decode_open, encode_failed, encode_observations,
         encode_opened, encode_stepped,
@@ -252,11 +251,7 @@ mod tests {
         count: usize,
         timeout: Duration,
     ) -> Result<RemoteBatch, ConnectionError> {
-        let spec = BatchSpec {
-            env: EnvSpec::CartPole,
-            count,
-            autoreset: Autoreset::SameStep,
-        };
+        let spec = BatchSpec::new(CartPoleConfig::default(), count);
         let first = spec.validate().unwrap();
         let config = RemoteConfig {
             address: addr.to_string(),

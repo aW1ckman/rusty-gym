@@ -1,23 +1,182 @@
 pub mod cartpole;
 pub mod gridworld;
 pub mod pong;
+pub mod setting;
 pub mod spec;
 
 #[cfg(test)]
 mod tests {
-    use super::{cartpole::CartPole, gridworld::GridWorld, pong::Pong};
+    use super::{
+        cartpole::{CartPole, CartPoleConfig},
+        gridworld::{GridWorld, GridWorldConfig},
+        pong::{Pong, PongConfig},
+    };
     use crate::core::{
         environment::{Environment, StepError},
         spaces::Space,
     };
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    fn all_envs() -> Vec<Box<dyn Environment>> {
+    fn default_envs() -> Vec<Box<dyn Environment>> {
         vec![
             Box::new(GridWorld::default()),
             Box::new(CartPole::default()),
             Box::new(Pong::default()),
         ]
+    }
+
+    fn unusual_envs() -> Vec<Box<dyn Environment>> {
+        let mut envs: Vec<Box<dyn Environment>> = Vec::new();
+
+        let gw_setters: [fn(&mut GridWorldConfig); 10] = [
+            |c| c.grid_size = (2, 2),
+            |c| c.grid_size = (50, 2),
+            |c| c.grid_size = (2, 50),
+            |c| c.start_pos = (4, 0),
+            |c| {
+                c.start_pos = (4, 4);
+                c.goal_pos = Some((0, 0));
+            },
+            |c| c.goal_pos = Some((0, 1)),
+            |c| c.max_steps = 1,
+            |c| c.goal_reward = -100.0,
+            |c| c.timeout_reward = 100.0,
+            |c| c.step_reward = 0.0,
+        ];
+        for set in gw_setters {
+            let mut config = GridWorldConfig::default();
+            set(&mut config);
+            envs.push(Box::new(GridWorld::new(config).unwrap()));
+        }
+
+        let cp_setters: [fn(&mut CartPoleConfig); 27] = [
+            |c| c.max_steps = 1,
+            |c| c.gravity = 0.0,
+            |c| c.gravity = 100.0,
+            |c| c.cart_mass = 0.001,
+            |c| c.cart_mass = 1000.0,
+            |c| c.pole_mass = 0.001,
+            |c| c.pole_mass = 1000.0,
+            |c| c.pole_half_length = 0.01,
+            |c| c.pole_half_length = 100.0,
+            |c| c.force_magnitude = 1e-4,
+            |c| c.force_magnitude = 1000.0,
+            |c| c.timestep = 0.0001,
+            |c| c.timestep = 1.0,
+            |c| c.position_limit = 0.1,
+            |c| c.position_limit = 1000.0,
+            |c| {
+                c.angle_limit_degrees = 0.1;
+                c.start_range = 0.0;
+            },
+            |c| c.angle_limit_degrees = 180.0,
+            |c| c.start_range = 0.0,
+            |c| c.start_range = 10.0,
+            |c| c.angle_limit_degrees = 0.1,
+            |c| c.start_range = c.angle_limit_degrees.to_radians(),
+            |c| c.step_reward = -10.0,
+            |c| c.fall_reward = 10.0,
+            // Combined corners for CartPole physics.
+            |c| {
+                *c = CartPoleConfig {
+                    gravity: 100.0,
+                    cart_mass: 0.001,
+                    pole_mass: 0.001,
+                    pole_half_length: 0.01,
+                    force_magnitude: 1000.0,
+                    timestep: 1.0,
+                    position_limit: 1000.0,
+                    angle_limit_degrees: 180.0,
+                    start_range: 180.0_f32.to_radians(),
+                    ..*c
+                };
+            },
+            |c| {
+                *c = CartPoleConfig {
+                    gravity: 100.0,
+                    cart_mass: 0.001,
+                    pole_mass: 1000.0,
+                    pole_half_length: 0.01,
+                    force_magnitude: 1000.0,
+                    timestep: 1.0,
+                    ..*c
+                };
+            },
+            |c| {
+                *c = CartPoleConfig {
+                    gravity: 0.0,
+                    cart_mass: 1000.0,
+                    pole_mass: 0.001,
+                    pole_half_length: 100.0,
+                    force_magnitude: 1e-4,
+                    timestep: 0.0001,
+                    ..*c
+                };
+            },
+            |c| {
+                *c = CartPoleConfig {
+                    gravity: 100.0,
+                    cart_mass: 0.001,
+                    pole_mass: 0.001,
+                    pole_half_length: 0.01,
+                    force_magnitude: 1000.0,
+                    timestep: 0.0001,
+                    position_limit: 0.1,
+                    angle_limit_degrees: 0.1,
+                    start_range: 0.1_f32.to_radians(),
+                    ..*c
+                };
+            },
+        ];
+        for set in cp_setters {
+            let mut config = CartPoleConfig::default();
+            set(&mut config);
+            envs.push(Box::new(CartPole::new(config).unwrap()));
+        }
+
+        let pong_setters: [fn(&mut PongConfig); 28] = [
+            |c| c.max_steps = 1,
+            |c| c.hit_reward = -5.0,
+            |c| c.score_reward = 0.0,
+            |c| c.concede_reward = 5.0,
+            |c| c.ball_speed = 1e-4,
+            |c| c.ball_speed = 1.0,
+            |c| c.max_vertical_ratio = 0.0,
+            |c| c.max_vertical_ratio = 10.0,
+            |c| c.serve_vertical_ratio = 0.0,
+            |c| c.serve_vertical_ratio = 10.0,
+            |c| c.hit_angle_factor = 0.0,
+            |c| c.hit_angle_factor = 100.0,
+            |c| c.ball_size = 1e-4,
+            |c| c.ball_size = 0.43,
+            |c| c.paddle_height = 1e-4,
+            |c| c.paddle_height = 1.0,
+            |c| c.paddle_width = 1e-4,
+            |c| c.paddle_width = 0.44,
+            |c| c.paddle_margin = 0.0,
+            |c| c.paddle_margin = 0.46,
+            |c| c.agent_paddle_speed = 0.0,
+            |c| c.agent_paddle_speed = 1.0,
+            |c| c.opponent_paddle_speed = 0.0,
+            |c| c.opponent_paddle_speed = 1.0,
+            |c| c.opponent_reaction = 0.0,
+            |c| c.opponent_reaction = 1.0,
+            |c| c.opponent_error = 0.0,
+            |c| c.opponent_error = 10.0,
+        ];
+        for set in pong_setters {
+            let mut config = PongConfig::default();
+            set(&mut config);
+            envs.push(Box::new(Pong::new(config).unwrap()));
+        }
+
+        envs
+    }
+
+    fn all_envs() -> Vec<Box<dyn Environment>> {
+        let mut envs = default_envs();
+        envs.extend(unusual_envs());
+        envs
     }
 
     fn num_actions(env: &dyn Environment) -> usize {
@@ -33,6 +192,11 @@ mod tests {
         };
         assert_eq!(obs.len(), low.len(), "{} observation length", env.name());
         for (i, &val) in obs.iter().enumerate() {
+            assert!(
+                val.is_finite(),
+                "{} observation[{i}] = {val} is not finite",
+                env.name()
+            );
             assert!(
                 val >= low[i] && val <= high[i],
                 "{} observation[{i}] = {val} outside [{}, {}]",
@@ -50,10 +214,10 @@ mod tests {
             env_a.reset(Some(1));
             env_b.reset(Some(1));
 
-            for _ in 0..1000 {
+            for _ in 0..100 {
                 assert_eq!(env_a.step(n), Err(StepError::InvalidAction(n)));
             }
-            for _ in 0..1000 {
+            for _ in 0..100 {
                 assert_eq!(
                     env_a.step(usize::MAX),
                     Err(StepError::InvalidAction(usize::MAX))
@@ -100,17 +264,19 @@ mod tests {
 
     #[test]
     fn test_observations_stay_within_bounds() {
-        for mut env in all_envs() {
-            let n = num_actions(env.as_ref());
-            for seed in 0..50 {
-                let obs = env.reset(Some(seed));
-                assert_within_bounds(env.as_ref(), &obs);
+        for (envs, seeds) in [(default_envs(), 50u64), (unusual_envs(), 5u64)] {
+            for mut env in envs {
+                let n = num_actions(env.as_ref());
+                for seed in 0..seeds {
+                    let obs = env.reset(Some(seed));
+                    assert_within_bounds(env.as_ref(), &obs);
 
-                let mut step = 0;
-                while !env.is_terminal() {
-                    let res = env.step(step % n).unwrap();
-                    assert_within_bounds(env.as_ref(), &res.observation);
-                    step += 1;
+                    let mut step = 0;
+                    while !env.is_terminal() {
+                        let res = env.step(step % n).unwrap();
+                        assert_within_bounds(env.as_ref(), &res.observation);
+                        step += 1;
+                    }
                 }
             }
         }
@@ -154,10 +320,10 @@ mod tests {
 
     #[test]
     fn test_wrong_buffer_length_panics() {
-        for make in 0..all_envs().len() {
+        for make in 0..default_envs().len() {
             for extra in [-1, 1] {
                 let call = |step: bool| {
-                    let mut env = all_envs().swap_remove(make);
+                    let mut env = default_envs().swap_remove(make);
                     env.reset(Some(1));
                     let len = env.observation_len().checked_add_signed(extra).unwrap();
                     let mut buf = vec![0.0; len];
