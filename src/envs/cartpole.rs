@@ -1,6 +1,7 @@
 use crate::core::{
     environment::{Environment, StepError, StepOutcome},
-    spaces::Space,
+    layout::{Array, Discrete},
+    spaces::{ActionSpace, ObservationSpace, Space},
 };
 use crate::envs::setting::{SettingError, check};
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
@@ -162,6 +163,10 @@ impl CartPole {
         self.rng.random_range(-half_width..half_width)
     }
 
+    fn is_terminal(&self) -> bool {
+        self.terminated || self.truncated
+    }
+
     fn write_observation(&self, observation: &mut [f32]) {
         let pos_bound = self.position_bound();
         let angle_bound = self.angle_bound();
@@ -181,14 +186,31 @@ impl Default for CartPole {
 }
 
 impl Environment for CartPole {
-    fn observation_len(&self) -> usize {
-        4
+    type Action = Discrete;
+    type Observation = Array<f32>;
+
+    fn action_space(&self) -> ActionSpace {
+        ActionSpace::Discrete(2)
+    }
+
+    fn observation_space(&self) -> ObservationSpace {
+        let pos_bound = self.position_bound();
+        let angle_bound = self.angle_bound();
+        ObservationSpace::single(
+            "state",
+            Space::Real {
+                shape: vec![OBS_LABELS.len()],
+                low: vec![-pos_bound, -f32::INFINITY, -angle_bound, -f32::INFINITY],
+                high: vec![pos_bound, f32::INFINITY, angle_bound, f32::INFINITY],
+                labels: OBS_LABELS.map(String::from).into(),
+            },
+        )
     }
 
     fn reset_into(&mut self, seed: Option<u64>, observation: &mut [f32]) {
         assert_eq!(
             observation.len(),
-            self.observation_len(),
+            OBS_LABELS.len(),
             "observation slice has the wrong length"
         );
         if let Some(seed) = seed {
@@ -208,19 +230,19 @@ impl Environment for CartPole {
 
     fn step_into(
         &mut self,
-        action: usize,
+        action: u32,
         observation: &mut [f32],
     ) -> Result<StepOutcome, StepError> {
         assert_eq!(
             observation.len(),
-            self.observation_len(),
+            OBS_LABELS.len(),
             "observation slice has the wrong length"
         );
         if self.is_terminal() {
             return Err(StepError::EpisodeEnded);
         }
         let cartpole_action =
-            CartPoleAction::try_from(action).map_err(|_| StepError::InvalidAction(action))?;
+            CartPoleAction::try_from(action).map_err(|_| StepError::InvalidAction)?;
         self.steps += 1;
 
         let force = match cartpole_action {
@@ -277,28 +299,6 @@ impl Environment for CartPole {
             truncated: self.truncated,
         })
     }
-
-    fn is_terminal(&self) -> bool {
-        self.terminated || self.truncated
-    }
-
-    fn observation_bounds(&self) -> Space {
-        let pos_bound = self.position_bound();
-        let angle_bound = self.angle_bound();
-        Space::Box {
-            low: vec![-pos_bound, -f32::INFINITY, -angle_bound, -f32::INFINITY],
-            high: vec![pos_bound, f32::INFINITY, angle_bound, f32::INFINITY],
-            labels: OBS_LABELS.map(String::from).into(),
-        }
-    }
-
-    fn action_space(&self) -> Space {
-        Space::Discrete(2)
-    }
-
-    fn name(&self) -> &str {
-        "CartPole"
-    }
 }
 
 /// Directions to push the cart.
@@ -308,10 +308,10 @@ pub enum CartPoleAction {
     Right = 1,
 }
 
-impl TryFrom<usize> for CartPoleAction {
+impl TryFrom<u32> for CartPoleAction {
     type Error = ();
 
-    fn try_from(value: usize) -> Result<Self, Self::Error> {
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(CartPoleAction::Left),
             1 => Ok(CartPoleAction::Right),
@@ -375,8 +375,9 @@ mod tests {
     #[test]
     fn test_observation_bounds_are_twice_limits() {
         let env = CartPole::default();
-        let Space::Box { low, high, .. } = env.observation_bounds() else {
-            panic!("expected box observation bounds");
+        let space = env.observation_space();
+        let Space::Real { low, high, .. } = &space.parts[0].space else {
+            panic!("expected real observation space");
         };
         assert_eq!(low[0], -4.8);
         assert_eq!(high[0], 4.8);
@@ -589,7 +590,7 @@ mod tests {
     fn test_each_setting_has_an_effect() {
         let trace = |config: CartPoleConfig| {
             let mut env = CartPole::new(config).unwrap();
-            let bounds = env.observation_bounds();
+            let space = env.observation_space();
             let start = env.reset(Some(7));
             let mut steps = Vec::new();
             for _ in 0..50 {
@@ -598,7 +599,7 @@ mod tests {
                 }
                 steps.push(env.step(1).unwrap());
             }
-            (bounds, start, steps)
+            (space, start, steps)
         };
 
         let baseline = trace(CartPoleConfig::default());

@@ -20,6 +20,7 @@ rusty-gym = { git = "https://github.com/aW1ckman/rusty-gym" }
 This example steps 1,024 CartPoles for 500 steps, and pushes every cart to the right.
 
 ```rust
+use rusty_gym::core::layout::Actions;
 use rusty_gym::envs::cartpole::CartPoleConfig;
 use rusty_gym::envs::spec::BatchSpec;
 use rusty_gym::open::{Location, open};
@@ -32,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let actions = vec![1; batch.env_count()];
     let mut total_reward = 0.0;
     for _ in 0..500 {
-        let step = batch.step(&actions)?;
+        let step = batch.step(Actions::Discrete(&actions))?;
         total_reward += step.rewards.iter().sum::<f32>();
     }
     println!("total reward: {total_reward}");

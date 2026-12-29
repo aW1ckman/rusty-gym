@@ -1,6 +1,7 @@
 use crate::core::{
     environment::{Environment, StepError, StepOutcome},
-    spaces::Space,
+    layout::{Array, Discrete},
+    spaces::{ActionSpace, ObservationSpace, Space},
 };
 use crate::envs::setting::{SettingError, check};
 
@@ -111,6 +112,10 @@ impl GridWorld {
         })
     }
 
+    fn is_terminal(&self) -> bool {
+        self.terminated || self.truncated
+    }
+
     fn write_observation(&self, observation: &mut [f32]) {
         observation.copy_from_slice(&[
             self.agent_pos.0 as f32 / (self.config.grid_size.0 - 1) as f32,
@@ -120,14 +125,29 @@ impl GridWorld {
 }
 
 impl Environment for GridWorld {
-    fn observation_len(&self) -> usize {
-        2
+    type Action = Discrete;
+    type Observation = Array<f32>;
+
+    fn action_space(&self) -> ActionSpace {
+        ActionSpace::Discrete(4)
+    }
+
+    fn observation_space(&self) -> ObservationSpace {
+        ObservationSpace::single(
+            "state",
+            Space::Real {
+                shape: vec![OBS_LABELS.len()],
+                low: vec![0.0, 0.0],
+                high: vec![1.0, 1.0],
+                labels: OBS_LABELS.map(String::from).into(),
+            },
+        )
     }
 
     fn reset_into(&mut self, _seed: Option<u64>, observation: &mut [f32]) {
         assert_eq!(
             observation.len(),
-            self.observation_len(),
+            OBS_LABELS.len(),
             "observation slice has the wrong length"
         );
         self.agent_pos = self.config.start_pos;
@@ -138,30 +158,14 @@ impl Environment for GridWorld {
         self.write_observation(observation);
     }
 
-    fn is_terminal(&self) -> bool {
-        self.terminated || self.truncated
-    }
-    fn action_space(&self) -> Space {
-        Space::Discrete(4)
-    }
-    fn name(&self) -> &str {
-        "GridWorld"
-    }
-    fn observation_bounds(&self) -> Space {
-        Space::Box {
-            low: vec![0.0, 0.0],
-            high: vec![1.0, 1.0],
-            labels: OBS_LABELS.map(String::from).into(),
-        }
-    }
     fn step_into(
         &mut self,
-        action: usize,
+        action: u32,
         observation: &mut [f32],
     ) -> Result<StepOutcome, StepError> {
         assert_eq!(
             observation.len(),
-            self.observation_len(),
+            OBS_LABELS.len(),
             "observation slice has the wrong length"
         );
         if self.is_terminal() {
@@ -169,7 +173,7 @@ impl Environment for GridWorld {
         }
         let reward;
         let grid_action =
-            GridWorldAction::try_from(action).map_err(|_| StepError::InvalidAction(action))?;
+            GridWorldAction::try_from(action).map_err(|_| StepError::InvalidAction)?;
 
         self.steps += 1;
         match grid_action {
@@ -212,10 +216,10 @@ pub enum GridWorldAction {
     Right = 3,
 }
 
-impl TryFrom<usize> for GridWorldAction {
+impl TryFrom<u32> for GridWorldAction {
     type Error = ();
 
-    fn try_from(value: usize) -> Result<Self, Self::Error> {
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(GridWorldAction::Up),
             1 => Ok(GridWorldAction::Down),
@@ -249,7 +253,7 @@ mod tests {
     #[test]
     fn test_seed_is_ignored() {
         let mut env = GridWorld::default();
-        let mut start = vec![0.0; env.observation_len()];
+        let mut start = vec![0.0; OBS_LABELS.len()];
         env.write_observation(&mut start);
 
         for seed in [Some(1), Some(2), None] {
@@ -357,14 +361,14 @@ mod tests {
 
         let mut env = GridWorld::new(config).unwrap();
         for _ in 0..7 {
-            let res = env.step(GridWorldAction::Right as usize).unwrap();
+            let res = env.step(GridWorldAction::Right as u32).unwrap();
             assert!(!res.terminated);
         }
         for _ in 0..6 {
-            let res = env.step(GridWorldAction::Up as usize).unwrap();
+            let res = env.step(GridWorldAction::Up as u32).unwrap();
             assert!(!res.terminated);
         }
-        let last = env.step(GridWorldAction::Up as usize).unwrap();
+        let last = env.step(GridWorldAction::Up as u32).unwrap();
         assert!(last.terminated);
         assert_eq!(last.observation, vec![1.0, 1.0]);
     }
@@ -517,10 +521,10 @@ mod tests {
     fn test_each_setting_has_an_effect() {
         let trace = |config: GridWorldConfig| {
             let mut env = GridWorld::new(config).unwrap();
-            let bounds = env.observation_bounds();
+            let space = env.observation_space();
             let mut episodes = Vec::new();
             // Episode 1 walks straight to (4, 4); episode 2 stays at the wall until timeout.
-            let sequences: [&[usize]; 2] = [&[3, 3, 3, 3, 0, 0, 0, 0], &[2; 105]];
+            let sequences: [&[u32]; 2] = [&[3, 3, 3, 3, 0, 0, 0, 0], &[2; 105]];
             for actions in sequences {
                 let start = env.reset(Some(1));
                 let mut steps = Vec::new();
@@ -532,7 +536,7 @@ mod tests {
                 }
                 episodes.push((start, steps));
             }
-            (bounds, episodes)
+            (space, episodes)
         };
 
         let baseline = trace(GridWorldConfig::default());

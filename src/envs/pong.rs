@@ -2,7 +2,8 @@ use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus, seq::IndexedRandom};
 
 use crate::core::{
     environment::{Environment, StepError, StepOutcome},
-    spaces::Space,
+    layout::{Array, Discrete},
+    spaces::{ActionSpace, ObservationSpace, Space},
 };
 use crate::envs::setting::{SettingError, check};
 
@@ -214,6 +215,10 @@ impl Pong {
             .serve_vertical_ratio
             .min(self.config.max_vertical_ratio);
         self.config.ball_speed * ratio
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.terminated || self.truncated
     }
 
     fn write_observation(&self, observation: &mut [f32]) {
@@ -484,14 +489,30 @@ impl Pong {
 }
 
 impl Environment for Pong {
-    fn observation_len(&self) -> usize {
-        6
+    type Action = Discrete;
+    type Observation = Array<f32>;
+
+    fn action_space(&self) -> ActionSpace {
+        ActionSpace::Discrete(3)
+    }
+
+    fn observation_space(&self) -> ObservationSpace {
+        let max_vy = self.max_vy();
+        ObservationSpace::single(
+            "state",
+            Space::Real {
+                shape: vec![OBS_LABELS.len()],
+                low: vec![0.0, 0.0, -self.config.ball_speed, -max_vy, 0.0, 0.0],
+                high: vec![1.0, 1.0, self.config.ball_speed, max_vy, 1.0, 1.0],
+                labels: OBS_LABELS.map(String::from).into(),
+            },
+        )
     }
 
     fn reset_into(&mut self, seed: Option<u64>, observation: &mut [f32]) {
         assert_eq!(
             observation.len(),
-            self.observation_len(),
+            OBS_LABELS.len(),
             "observation slice has the wrong length"
         );
         if let Some(seed) = seed {
@@ -520,19 +541,18 @@ impl Environment for Pong {
 
     fn step_into(
         &mut self,
-        action: usize,
+        action: u32,
         observation: &mut [f32],
     ) -> Result<StepOutcome, StepError> {
         assert_eq!(
             observation.len(),
-            self.observation_len(),
+            OBS_LABELS.len(),
             "observation slice has the wrong length"
         );
         if self.is_terminal() {
             return Err(StepError::EpisodeEnded);
         }
-        let pong_action =
-            PongAction::try_from(action).map_err(|_| StepError::InvalidAction(action))?;
+        let pong_action = PongAction::try_from(action).map_err(|_| StepError::InvalidAction)?;
         self.steps += 1;
         // Move paddles first
         self.agent_paddle.move_paddle(pong_action);
@@ -572,27 +592,6 @@ impl Environment for Pong {
             truncated: self.truncated,
         })
     }
-
-    fn is_terminal(&self) -> bool {
-        self.terminated || self.truncated
-    }
-
-    fn observation_bounds(&self) -> Space {
-        let max_vy = self.max_vy();
-        Space::Box {
-            low: vec![0.0, 0.0, -self.config.ball_speed, -max_vy, 0.0, 0.0],
-            high: vec![1.0, 1.0, self.config.ball_speed, max_vy, 1.0, 1.0],
-            labels: OBS_LABELS.map(String::from).into(),
-        }
-    }
-
-    fn action_space(&self) -> Space {
-        Space::Discrete(3)
-    }
-
-    fn name(&self) -> &str {
-        "Pong"
-    }
 }
 
 /// Moves of the agent's paddle.
@@ -603,10 +602,10 @@ pub enum PongAction {
     Down = 2,
 }
 
-impl TryFrom<usize> for PongAction {
+impl TryFrom<u32> for PongAction {
     type Error = ();
 
-    fn try_from(value: usize) -> Result<Self, Self::Error> {
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(PongAction::Stay),
             1 => Ok(PongAction::Up),
@@ -989,7 +988,7 @@ mod tests {
         let start = env.reset(Some(0))[5];
         let mut moved = false;
         while !env.is_terminal() {
-            moved |= env.step(PongAction::Stay as usize).unwrap().observation[5] != start;
+            moved |= env.step(PongAction::Stay as u32).unwrap().observation[5] != start;
         }
         assert!(moved);
     }
@@ -1170,7 +1169,7 @@ mod tests {
     fn test_each_setting_has_an_effect() {
         let trace = |config: PongConfig| {
             let mut env = Pong::new(config).unwrap();
-            let bounds = env.observation_bounds();
+            let space = env.observation_space();
             let mut episodes = Vec::new();
             // Run several fixed seeds with fixed actions so hits, scores and concedes all occur.
             for seed in 0..40 {
@@ -1180,12 +1179,16 @@ mod tests {
                     if env.is_terminal() {
                         break;
                     }
-                    let action = if seed < 20 { 0 } else { (step_idx / 4) % 3 };
+                    let action = if seed < 20 {
+                        0
+                    } else {
+                        ((step_idx / 4) % 3) as u32
+                    };
                     steps.push(env.step(action).unwrap());
                 }
                 episodes.push((start, steps));
             }
-            (bounds, episodes)
+            (space, episodes)
         };
 
         let default = PongConfig::default();
