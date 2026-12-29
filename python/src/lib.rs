@@ -21,15 +21,17 @@ use rusty_gym::{
         batch::{self, Autoreset, BatchError},
         spaces::Space,
     },
-    envs::spec::BatchSpec,
+    envs::spec::{BatchSpec, EnvSpec},
     open::{Location, OpenError, open},
     remote::client::RemoteConfig,
 };
 
 /// Steps many copies of one environment with a single call.
 ///
-/// `env` is "CartPole", "GridWorld" or "Pong". GridWorld needs the settings `grid_size`,
-/// `start_pos` and `goal_pos`, which are pairs of whole numbers, and `max_steps`.
+/// `env` is "CartPole", "GridWorld" or "Pong". Every environment setting is optional and passed
+/// by keyword, so `Batch("GridWorld", 64)` is valid. `settings` returns a dictionary of every
+/// setting with its value, and `Batch(env, count, **other.settings)` opens a batch like another
+/// one.
 /// The batch runs in this process, or on the server at `address`, such as "127.0.0.1:7450".
 /// `timeout` limits each exchange with the server, in seconds.
 ///
@@ -54,6 +56,7 @@ struct Batch {
     observation_low: Vec<f32>,
     observation_high: Vec<f32>,
     autoreset: Autoreset,
+    env: EnvSpec,
 }
 
 struct State {
@@ -123,6 +126,7 @@ impl Batch {
             observation_low: low,
             observation_high: high,
             autoreset: spec.autoreset,
+            env: spec.env,
             state: Mutex::new(State {
                 batch: Some(batch),
                 actions: Vec::new(),
@@ -146,6 +150,12 @@ impl Batch {
     #[getter]
     fn autoreset(&self) -> &'static str {
         arguments::autoreset_name(self.autoreset)
+    }
+
+    /// Every setting of the environment with its value, as a new dictionary.
+    #[getter]
+    fn settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        arguments::settings_dict(py, &self.env)
     }
 
     /// Starts a new episode in every environment and returns the first observations.

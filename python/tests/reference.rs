@@ -1,5 +1,5 @@
 //! Prints the results of a fixed run as raw bytes, for the Python tests to compare with theirs.
-//! Takes the environment and the restart mode as arguments.
+//! Takes the environment, the restart mode and an optional "changed" flag as arguments.
 
 use std::{
     env,
@@ -12,7 +12,12 @@ use rusty_gym::{
         batch::{Autoreset, Batch},
         spaces::Space,
     },
-    envs::spec::{BatchSpec, EnvSpec},
+    envs::{
+        cartpole::CartPoleConfig,
+        gridworld::GridWorldConfig,
+        pong::PongConfig,
+        spec::{BatchSpec, EnvSpec},
+    },
 };
 
 const COUNT: usize = 5;
@@ -21,16 +26,34 @@ const STEPS: usize = 600;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let env = match args[0].as_str() {
-        "GridWorld" => EnvSpec::GridWorld {
+    let changed = match args.get(2).map(String::as_str) {
+        None | Some("default") => false,
+        Some("changed") => true,
+        Some(other) => return Err(format!("unknown variant {other}").into()),
+    };
+    let env = match (args[0].as_str(), changed) {
+        ("GridWorld", false) => EnvSpec::from(GridWorldConfig {
             grid_size: (4, 5),
             start_pos: (0, 1),
-            goal_pos: (3, 4),
+            goal_pos: Some((3, 4)),
             max_steps: 20,
-        },
-        "CartPole" => EnvSpec::CartPole,
-        "Pong" => EnvSpec::Pong,
-        other => return Err(format!("unknown environment {other}").into()),
+            ..Default::default()
+        }),
+        ("GridWorld", true) => EnvSpec::from(GridWorldConfig {
+            grid_size: (4, 6),
+            ..Default::default()
+        }),
+        ("CartPole", false) => EnvSpec::from(CartPoleConfig::default()),
+        ("CartPole", true) => EnvSpec::from(CartPoleConfig {
+            gravity: 12.0,
+            ..Default::default()
+        }),
+        ("Pong", false) => EnvSpec::from(PongConfig::default()),
+        ("Pong", true) => EnvSpec::from(PongConfig {
+            ball_speed: 0.04,
+            ..Default::default()
+        }),
+        (other, _) => return Err(format!("unknown environment {other}").into()),
     };
     let autoreset = match args[1].as_str() {
         "same_step" => Autoreset::SameStep,

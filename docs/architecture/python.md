@@ -64,7 +64,7 @@ class Batch:
         address: str | None = None,     # None runs in-process
         timeout: float = 30.0,          # seconds, used only with an address
         autoreset: str = "same_step",   # or "next_step"
-        **settings,                     # such as grid_size for GridWorld
+        **settings,                     # all optional, such as hit_reward for Pong
     ) -> None: ...
 
     # Read-only
@@ -72,6 +72,7 @@ class Batch:
     observation_len: int
     action_count: int
     autoreset: str                      # "same_step" or "next_step"
+    settings: dict                      # every setting in use, as a new dictionary
     observation_low: np.ndarray         # one value for each part of an observation
     observation_high: np.ndarray
     observation_labels: list[str]
@@ -104,7 +105,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
     ) -> None: ...
 ```
 
-`Batch` follows the Rust interface name for name. `VectorEnv` follows Gymnasium, and its `reset` rejects any `options`. A misspelt or missing setting raises `TypeError`. Code that is handed a `Batch` can read `autoreset` to find out which mode it uses. `VectorEnv` reports its mode in `metadata["autoreset_mode"]`, where Gymnasium expects it.
+`Batch` follows the Rust interface name for name. `VectorEnv` follows Gymnasium, and its `reset` rejects any `options`. Every setting has a default, and a misspelt one raises `TypeError` with a list of the right names. `settings` also exists on `VectorEnv`. [The settings design](settings.md) lists them all. Code that is handed a `Batch` can read `autoreset` to find out which mode it uses. `VectorEnv` reports its mode in `metadata["autoreset_mode"]`, where Gymnasium expects it.
 
 Both classes are public. Offering only `VectorEnv` would leave one interface to document, but it would make every user install Gymnasium. It would also lose the compact `final_observations`, because Gymnasium puts the last observations in an array of Python objects. Reconsider if nobody uses `Batch` directly.
 
@@ -138,7 +139,7 @@ impl BatchEnv {
 | The following step | An ordinary step | Ignores the action, restarts, and gives a reward of 0 and no flags |
 | `final_observations` | Last observation of each finished episode | The same |
 
-An ignored action must still be valid, so that one check covers every step. `final_observations` means the same in both modes, which leaves the reply from the server unchanged. `Open` gains one byte for the mode, and that raises the message version to 2.
+An ignored action must still be valid, so that one check covers every step. `final_observations` means the same in both modes, which leaves the reply from the server unchanged. `Open` carries one byte for the mode.
 
 In next-step mode, the rows to skip are the previous step's `final_indices`. Those environments restarted instead of acting, so their rows are not transitions and must stay out of the training data. After a call to `reset` there is nothing to skip.
 
@@ -174,7 +175,7 @@ Two threads cannot use one batch at the same time. The second call raises `Runti
 | Cause | Python error |
 |---|---|
 | Invalid count, setting value, seed or action | `ValueError` |
-| Wrong type, or an unknown or missing setting | `TypeError` |
+| Wrong type, or an unknown setting | `TypeError` |
 | Any `ConnectionError` in Rust | `ConnectionError`, with the same message |
 | A closed batch, or one in use by another thread | `RuntimeError` |
 | A panic in Rust | `pyo3_runtime.PanicException`, and `RuntimeError` on later calls |
@@ -212,6 +213,7 @@ Gymnasium's `SyncVectorEnv` took about 1,000 µs for 256 of its own CartPoles. I
 Python tests use pytest and start a real server on a free port. A small Rust program, `python/tests/reference.rs`, prints the results that the Python ones must match byte for byte. The tests cover the following.
 
 - The same results as Rust for a fixed seed and actions, for every environment, both restart modes and both locations
+- The same again with a changed setting, and a round trip of every setting through `settings`
 - The `autoreset` property in both modes, in-process and on a server
 - In next-step mode, a reward of 0, no flags and an ignored action in the rows named by the previous step's `final_indices`, and an ordinary first step after a `reset`
 - Stored arrays that stay the same after later steps

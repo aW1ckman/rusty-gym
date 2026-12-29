@@ -164,6 +164,28 @@ def test_connection_settings_reach_the_batch():
         VectorEnv("CartPole", 1, timeout=-1.0)
 
 
+def test_settings_reach_the_batch_and_observation_space():
+    env = VectorEnv("CartPole", 2, position_limit=5.0, angle_limit_degrees=24.0)
+    expected = Batch("CartPole", 2, position_limit=5.0, angle_limit_degrees=24.0).settings
+    assert env.settings == expected
+    assert env.settings["position_limit"] == 5.0
+    assert env.settings["angle_limit_degrees"] == 24.0
+
+    expected_angle = np.float32(np.deg2rad(24.0) * 2.0)
+    np.testing.assert_allclose(env.single_observation_space.high[0], 10.0)
+    np.testing.assert_allclose(env.single_observation_space.low[0], -10.0)
+    np.testing.assert_allclose(env.single_observation_space.high[2], expected_angle)
+    np.testing.assert_allclose(env.single_observation_space.low[2], -expected_angle)
+    np.testing.assert_allclose(env.observation_space.high[:, 0], 10.0)
+    np.testing.assert_allclose(env.observation_space.high[:, 2], expected_angle)
+
+    returned = env.settings
+    returned["position_limit"] = 99.0
+    assert env.settings["position_limit"] == 5.0
+    env.close()
+    assert env.settings == expected
+
+
 def test_close_ends_the_batch():
     env = VectorEnv("CartPole", 1)
     env.close()
