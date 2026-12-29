@@ -1,55 +1,199 @@
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use crate::core::{
-    batch::{Autoreset, Batch, BatchCreateError, BatchEnv},
+    batch::{Autoreset, Batch, BatchCreateError, BatchEnv, EnvDescription, validate_env_spaces},
     environment::Environment,
     spaces::{ActionSpace, ObservationSpace},
 };
 use crate::envs::{
-    cartpole::{CartPole, CartPoleConfig},
-    gridworld::{GridWorld, GridWorldConfig},
-    pong::{Pong, PongConfig},
-    setting::SettingError,
+    registry::Registry,
+    setting::{SettingError, Settings, Value},
 };
 
-/// Plain-data description of a built-in environment and its settings.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum EnvSpec {
-    GridWorld(GridWorldConfig),
-    CartPole(CartPoleConfig),
-    Pong(PongConfig),
-}
+/// Ties settings to the environment that they build.
+pub trait EnvConfig: Settings {
+    const NAME: &'static str;
+    /// Raised when the spaces, defaults or behaviour change.
+    const VERSION: u32;
+    type Env: Environment + 'static;
 
-impl From<GridWorldConfig> for EnvSpec {
-    fn from(config: GridWorldConfig) -> Self {
-        EnvSpec::GridWorld(config)
+    /// Checks the settings and builds one environment, reset and ready to step.
+    fn build(&self) -> Result<Self::Env, SettingError>;
+
+    /// Replaces settings that follow others by the values in use, such as GridWorld's `goal_pos`.
+    fn resolved(&self) -> Self {
+        self.clone()
     }
 }
 
-impl From<CartPoleConfig> for EnvSpec {
-    fn from(config: CartPoleConfig) -> Self {
-        EnvSpec::CartPole(config)
+/// First stage of opening a batch: settings are validated and one environment has been built,
+/// so spaces and resolved settings are known before allocating the full batch.
+pub(crate) trait PreparedBatch {
+    fn env_description(&self) -> &EnvDescription;
+    fn raw_settings(&self) -> Vec<(String, Value)>;
+    fn observation_space(&self) -> &ObservationSpace;
+    fn action_space(&self) -> &ActionSpace;
+    fn build(
+        self: Box<Self>,
+        count: usize,
+        autoreset: Autoreset,
+    ) -> Result<Box<dyn Batch>, BatchSpecError>;
+}
+
+struct PreparedConfig<C: EnvConfig> {
+    config: C,
+    first: C::Env,
+    observation_space: ObservationSpace,
+    action_space: ActionSpace,
+    description: EnvDescription,
+}
+
+impl<C: EnvConfig> PreparedBatch for PreparedConfig<C> {
+    fn env_description(&self) -> &EnvDescription {
+        &self.description
+    }
+
+    fn raw_settings(&self) -> Vec<(String, Value)> {
+        self.config
+            .list()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect()
+    }
+
+    fn observation_space(&self) -> &ObservationSpace {
+        &self.observation_space
+    }
+
+    fn action_space(&self) -> &ActionSpace {
+        &self.action_space
+    }
+
+    fn build(
+        self: Box<Self>,
+        count: usize,
+        autoreset: Autoreset,
+    ) -> Result<Box<dyn Batch>, BatchSpecError> {
+        let PreparedConfig {
+            config,
+            first,
+            description,
+            ..
+        } = *self;
+        let mut envs = Vec::with_capacity(count);
+        envs.push(first);
+        for _ in 1..count {
+            envs.push(config.build().map_err(BatchSpecError::Environment)?);
+        }
+        let batch = BatchEnv::new(envs, autoreset)
+            .map_err(BatchSpecError::Batch)?
+            .with_env(description);
+        Ok(Box::new(batch))
     }
 }
 
-impl From<PongConfig> for EnvSpec {
-    fn from(config: PongConfig) -> Self {
-        EnvSpec::Pong(config)
+/// Validates `config`, builds one environment and checks its spaces.
+pub(crate) fn prepare_config<C: EnvConfig>(
+    config: C,
+) -> Result<Box<dyn PreparedBatch>, BatchSpecError> {
+    let first = config.build().map_err(BatchSpecError::Environment)?;
+    let (observation_space, action_space) =
+        validate_env_spaces(&first).map_err(BatchSpecError::Batch)?;
+    let description = EnvDescription {
+        name: C::NAME.to_string(),
+        version: C::VERSION,
+        settings: config
+            .resolved()
+            .list()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect(),
+    };
+    Ok(Box::new(PreparedConfig {
+        config,
+        first,
+        observation_space,
+        action_space,
+        description,
+    }))
+}
+
+trait TypedConfig: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn version(&self) -> u32;
+    fn prepare(
+        &self,
+        overrides: &[(String, Value)],
+    ) -> Result<Box<dyn PreparedBatch>, BatchSpecError>;
+}
+
+impl<C: EnvConfig> TypedConfig for C {
+    fn name(&self) -> &'static str {
+        C::NAME
+    }
+
+    fn version(&self) -> u32 {
+        C::VERSION
+    }
+
+    fn prepare(
+        &self,
+        overrides: &[(String, Value)],
+    ) -> Result<Box<dyn PreparedBatch>, BatchSpecError> {
+        let mut config = self.clone();
+        for (setting, value) in overrides {
+            config
+                .set(setting, value)
+                .map_err(BatchSpecError::Environment)?;
+        }
+        prepare_config(config)
     }
 }
 
-/// Plain-data description of a batch of identical environments.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone)]
+enum EnvTarget {
+    Typed {
+        config: Arc<dyn TypedConfig>,
+        overrides: Vec<(String, Value)>,
+    },
+    Named {
+        name: String,
+        settings: Vec<(String, Value)>,
+    },
+}
+
+/// Description of a batch of identical environments, either from a config or by name.
+#[derive(Clone)]
 pub struct BatchSpec {
-    pub env: EnvSpec,
+    env: EnvTarget,
     pub count: usize,
     /// When a finished environment restarts.
     pub autoreset: Autoreset,
 }
 
+impl fmt::Debug for BatchSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("BatchSpec");
+        match &self.env {
+            EnvTarget::Typed { config, overrides } => {
+                s.field("name", &config.name())
+                    .field("version", &config.version())
+                    .field("overrides", overrides);
+            }
+            EnvTarget::Named { name, settings } => {
+                s.field("name", name).field("settings", settings);
+            }
+        }
+        s.field("count", &self.count)
+            .field("autoreset", &self.autoreset)
+            .finish()
+    }
+}
+
 /// Errors returned when validating or building a batch from a [`BatchSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchSpecError {
+    UnknownEnvironment { name: String, known: Vec<String> },
     Environment(SettingError),
     Batch(BatchCreateError),
 }
@@ -57,6 +201,16 @@ pub enum BatchSpecError {
 impl fmt::Display for BatchSpecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            BatchSpecError::UnknownEnvironment { name, known } => {
+                if known.is_empty() {
+                    write!(
+                        f,
+                        "unknown environment {name:?}; no environments are registered"
+                    )
+                } else {
+                    write!(f, "unknown environment {name:?}; use {}", known.join(", "))
+                }
+            }
             BatchSpecError::Environment(err) => err.fmt(f),
             BatchSpecError::Batch(err) => err.fmt(f),
         }
@@ -66,94 +220,74 @@ impl fmt::Display for BatchSpecError {
 impl std::error::Error for BatchSpecError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            BatchSpecError::UnknownEnvironment { .. } => None,
             BatchSpecError::Environment(err) => err.source(),
             BatchSpecError::Batch(err) => err.source(),
         }
     }
 }
 
-/// One built environment produced while validating a [`BatchSpec`].
-pub(crate) enum BuiltEnv {
-    GridWorld(GridWorld),
-    CartPole(CartPole),
-    Pong(Pong),
+/// Information prepared from a [`BatchSpec`] before connecting to a remote server.
+pub(crate) enum RemoteSpec {
+    Typed {
+        name: &'static str,
+        version: u32,
+        settings: Vec<(String, Value)>,
+        observation_space: ObservationSpace,
+        action_space: ActionSpace,
+    },
+    Named {
+        name: String,
+        settings: Vec<(String, Value)>,
+    },
 }
 
-impl BuiltEnv {
-    pub(crate) fn observation_space(&self) -> ObservationSpace {
-        match self {
-            BuiltEnv::GridWorld(env) => env.observation_space(),
-            BuiltEnv::CartPole(env) => env.observation_space(),
-            BuiltEnv::Pong(env) => env.observation_space(),
-        }
+fn upsert_setting(list: &mut Vec<(String, Value)>, setting: String, value: Value) {
+    if let Some((_, existing)) = list.iter_mut().find(|(key, _)| *key == setting) {
+        *existing = value;
+    } else {
+        list.push((setting, value));
     }
-
-    pub(crate) fn action_space(&self) -> ActionSpace {
-        match self {
-            BuiltEnv::GridWorld(env) => env.action_space(),
-            BuiltEnv::CartPole(env) => env.action_space(),
-            BuiltEnv::Pong(env) => env.action_space(),
-        }
-    }
-}
-
-impl EnvSpec {
-    /// Returns the name of the environment this specification builds.
-    pub fn name(&self) -> &'static str {
-        match self {
-            EnvSpec::GridWorld(_) => "GridWorld",
-            EnvSpec::CartPole(_) => "CartPole",
-            EnvSpec::Pong(_) => "Pong",
-        }
-    }
-
-    /// Builds one environment from this specification, ready to step.
-    /// Fails with a [`SettingError`] if the environment settings are invalid.
-    pub(crate) fn build_one(&self) -> Result<BuiltEnv, SettingError> {
-        match *self {
-            EnvSpec::GridWorld(config) => Ok(BuiltEnv::GridWorld(GridWorld::new(config)?)),
-            EnvSpec::CartPole(config) => Ok(BuiltEnv::CartPole(CartPole::new(config)?)),
-            EnvSpec::Pong(config) => Ok(BuiltEnv::Pong(Pong::new(config)?)),
-        }
-    }
-}
-
-fn build_typed<E: Environment + 'static>(
-    first: E,
-    count: usize,
-    autoreset: Autoreset,
-    mut make: impl FnMut() -> Result<E, SettingError>,
-) -> Result<Box<dyn Batch>, BatchSpecError> {
-    let mut envs = Vec::with_capacity(count);
-    envs.push(first);
-    for _ in 1..count {
-        envs.push(make().map_err(BatchSpecError::Environment)?);
-    }
-    let batch = BatchEnv::new(envs, autoreset).map_err(BatchSpecError::Batch)?;
-    Ok(Box::new(batch))
 }
 
 impl BatchSpec {
-    /// `count` environments that restart within the same step.
-    pub fn new(env: impl Into<EnvSpec>, count: usize) -> Self {
+    /// Describes `count` environments built from `config` that restart within the same step.
+    pub fn new<C: EnvConfig>(config: C, count: usize) -> Self {
         BatchSpec {
-            env: env.into(),
+            env: EnvTarget::Typed {
+                config: Arc::new(config),
+                overrides: Vec::new(),
+            },
             count,
             autoreset: Autoreset::SameStep,
         }
     }
 
-    /// Checks the batch count and environment settings by building one environment.
-    /// Fails if `count` is zero, if `count` does not fit in a `u32`, or if building the
-    /// environment fails.
-    pub fn validate(&self) -> Result<(), BatchSpecError> {
-        self.validate_one().map(|_| ())
+    /// Describes an environment by name, for a server or a registry that has it.
+    pub fn named(name: impl Into<String>, count: usize) -> Self {
+        BatchSpec {
+            env: EnvTarget::Named {
+                name: name.into(),
+                settings: Vec::new(),
+            },
+            count,
+            autoreset: Autoreset::SameStep,
+        }
     }
 
-    /// Checks the batch count, then builds one environment to check its settings and returns it.
-    /// Fails if `count` is zero, if `count` does not fit in a `u32`, or if building the
-    /// environment fails.
-    pub(crate) fn validate_one(&self) -> Result<BuiltEnv, BatchSpecError> {
+    /// Changes one setting. The name and type are checked when the batch opens.
+    pub fn set(mut self, setting: impl Into<String>, value: impl Into<Value>) -> Self {
+        let setting = setting.into();
+        let value = value.into();
+        match &mut self.env {
+            EnvTarget::Typed { overrides, .. } => upsert_setting(overrides, setting, value),
+            EnvTarget::Named { settings, .. } => upsert_setting(settings, setting, value),
+        }
+        self
+    }
+
+    /// Checks that `count` is non-zero and fits in a `u32`.
+    pub(crate) fn check_count(&self) -> Result<(), BatchSpecError> {
         if self.count == 0 {
             return Err(BatchSpecError::Batch(BatchCreateError::Empty));
         }
@@ -162,32 +296,60 @@ impl BatchSpec {
                 BatchCreateError::TooManyEnvironments { count: self.count },
             ));
         }
-        self.env.build_one().map_err(BatchSpecError::Environment)
+        Ok(())
     }
 
-    /// Builds a [`Batch`] of `count` environments whose first is `first`.
-    /// Expects `first` to come from [`Self::validate_one`], which has checked the count.
-    /// Fails if building another environment fails or if [`BatchEnv::new`] rejects them.
-    pub(crate) fn build_from(&self, first: BuiltEnv) -> Result<Box<dyn Batch>, BatchSpecError> {
-        match (self.env, first) {
-            (EnvSpec::GridWorld(config), BuiltEnv::GridWorld(first)) => {
-                build_typed(first, self.count, self.autoreset, || GridWorld::new(config))
-            }
-            (EnvSpec::CartPole(config), BuiltEnv::CartPole(first)) => {
-                build_typed(first, self.count, self.autoreset, || CartPole::new(config))
-            }
-            (EnvSpec::Pong(config), BuiltEnv::Pong(first)) => {
-                build_typed(first, self.count, self.autoreset, || Pong::new(config))
-            }
-            _ => unreachable!("first environment must match the BatchSpec"),
+    /// Prepares this specification in-process. A typed spec never touches `registry`; a named spec
+    /// looks up the environment in `registry` (or built-ins if `None`).
+    pub(crate) fn prepare_in_process(
+        &self,
+        registry: Option<&Registry>,
+    ) -> Result<Box<dyn PreparedBatch>, BatchSpecError> {
+        self.check_count()?;
+        match &self.env {
+            EnvTarget::Typed { config, overrides } => config.prepare(overrides),
+            EnvTarget::Named { name, settings } => match registry {
+                Some(reg) => reg.prepare_named(name, settings),
+                None => Registry::with_builtins().prepare_named(name, settings),
+            },
         }
     }
 
+    /// Validates `count` and, for a typed spec, builds one environment before connecting to a
+    /// server so bad settings fail the same way as in-process.
+    pub(crate) fn prepare_remote(&self) -> Result<RemoteSpec, BatchSpecError> {
+        self.check_count()?;
+        match &self.env {
+            EnvTarget::Typed { config, overrides } => {
+                let prepared = config.prepare(overrides)?;
+                Ok(RemoteSpec::Typed {
+                    name: config.name(),
+                    version: config.version(),
+                    settings: prepared.raw_settings(),
+                    observation_space: prepared.observation_space().clone(),
+                    action_space: prepared.action_space().clone(),
+                })
+            }
+            EnvTarget::Named { name, settings } => Ok(RemoteSpec::Named {
+                name: name.clone(),
+                settings: settings.clone(),
+            }),
+        }
+    }
+
+    /// Checks the batch count and environment settings by building one environment.
+    /// Fails if `count` is zero, if `count` does not fit in a `u32`, if a named environment is not
+    /// built in, or if building the environment fails.
+    pub fn validate(&self) -> Result<(), BatchSpecError> {
+        self.prepare_in_process(None).map(|_| ())
+    }
+
     /// Validates this specification and builds a [`Batch`] containing `count` environments.
+    /// Uses built-in environments for a named spec.
     /// Fails if validation fails or if [`BatchEnv::new`] rejects the built environments.
     pub fn build(&self) -> Result<Box<dyn Batch>, BatchSpecError> {
-        let first = self.validate_one()?;
-        self.build_from(first)
+        let prepared = self.prepare_in_process(None)?;
+        prepared.build(self.count, self.autoreset)
     }
 }
 
@@ -197,7 +359,11 @@ mod tests {
 
     use super::*;
     use crate::core::{layout::Actions, spaces::ActionSpace};
-    use crate::envs::gridworld::GridWorldAction;
+    use crate::envs::{
+        cartpole::{CartPole, CartPoleConfig},
+        gridworld::{GridWorld, GridWorldAction, GridWorldConfig},
+        pong::{Pong, PongConfig},
+    };
 
     #[test]
     fn test_grid_world_settings_are_used() {
@@ -250,28 +416,26 @@ mod tests {
         assert_eq!(last.truncated, &[true]);
     }
 
-    fn check_spec_matches_hand<E, F>(env_spec: EnvSpec, autoreset: Autoreset, make_env: F)
+    fn check_spec_matches_hand<C, F>(config: C, autoreset: Autoreset, make_env: F)
     where
-        E: Environment,
-        F: Fn() -> E,
+        C: EnvConfig,
+        F: Fn() -> C::Env,
     {
         const COUNT: usize = 5;
         const SEED: u64 = 11;
         const STEPS: usize = 1500;
 
-        let mut from_spec = BatchSpec {
-            env: env_spec,
-            count: COUNT,
-            autoreset,
-        }
-        .build()
-        .unwrap();
+        let mut spec = BatchSpec::new(config, COUNT);
+        spec.autoreset = autoreset;
+        let mut from_spec = spec.build().unwrap();
         let mut by_hand =
             BatchEnv::new((0..COUNT).map(|_| make_env()).collect(), autoreset).unwrap();
 
         assert_eq!(from_spec.env_count(), by_hand.env_count());
         assert_eq!(from_spec.observation_space(), by_hand.observation_space());
         assert_eq!(from_spec.action_space(), by_hand.action_space());
+        assert!(from_spec.env().is_some());
+        assert!(by_hand.env().is_none());
 
         let &ActionSpace::Discrete(num_actions) = from_spec.action_space() else {
             panic!("expected discrete action space");
@@ -316,14 +480,38 @@ mod tests {
             ..Default::default()
         };
         for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
-            check_spec_matches_hand(grid_cfg.into(), autoreset, || {
-                GridWorld::new(grid_cfg).unwrap()
-            });
-            check_spec_matches_hand(cart_cfg.into(), autoreset, || {
-                CartPole::new(cart_cfg).unwrap()
-            });
-            check_spec_matches_hand(pong_cfg.into(), autoreset, || Pong::new(pong_cfg).unwrap());
+            check_spec_matches_hand(grid_cfg, autoreset, || GridWorld::new(grid_cfg).unwrap());
+            check_spec_matches_hand(cart_cfg, autoreset, || CartPole::new(cart_cfg).unwrap());
+            check_spec_matches_hand(pong_cfg, autoreset, || Pong::new(pong_cfg).unwrap());
         }
+    }
+
+    #[test]
+    fn test_set_overrides_both_typed_and_named_specs() {
+        let typed = BatchSpec::new(CartPoleConfig::default(), 2)
+            .set("gravity", 15.0f32)
+            .set("max_steps", 25);
+        let typed_batch = typed.build().unwrap();
+        let typed_env = typed_batch.env().unwrap();
+        assert_eq!(typed_env.name, "CartPole");
+        assert_eq!(typed_env.version, 1);
+        assert!(
+            typed_env
+                .settings
+                .contains(&("gravity".to_string(), Value::Real(15.0)))
+        );
+        assert!(
+            typed_env
+                .settings
+                .contains(&("max_steps".to_string(), Value::Whole(25)))
+        );
+
+        let named = BatchSpec::named("CartPole", 2)
+            .set("gravity", 10)
+            .set("gravity", 15.0f32)
+            .set("max_steps", 25);
+        let named_batch = named.build().unwrap();
+        assert_eq!(named_batch.env(), Some(typed_env));
     }
 
     #[test]
@@ -373,33 +561,52 @@ mod tests {
             zero_and_bad.build().err(),
             Some(BatchSpecError::Batch(BatchCreateError::Empty))
         );
+
+        let unknown = BatchSpec::named("Chess", 2);
+        assert_eq!(
+            unknown.build().err(),
+            Some(BatchSpecError::UnknownEnvironment {
+                name: "Chess".to_string(),
+                known: vec![
+                    "CartPole".to_string(),
+                    "GridWorld".to_string(),
+                    "Pong".to_string(),
+                ],
+            })
+        );
     }
 
     #[test]
     fn test_spec_errors_show_the_cause() {
-        let inner = SettingError {
-            setting: "goal_pos",
-            rule: "different from start_pos",
+        let inner = SettingError::Invalid {
+            setting: "goal_pos".to_string(),
+            rule: "different from start_pos".to_string(),
         };
-        let wrapped = BatchSpecError::Environment(inner);
+        let wrapped = BatchSpecError::Environment(inner.clone());
         assert_eq!(wrapped.to_string(), inner.to_string());
         assert!(wrapped.source().is_none());
-    }
 
-    #[test]
-    fn test_spec_names() {
+        let unknown = BatchSpecError::UnknownEnvironment {
+            name: "Chess".to_string(),
+            known: vec!["CartPole".to_string(), "Pong".to_string()],
+        };
         assert_eq!(
-            EnvSpec::from(GridWorldConfig::default()).name(),
-            "GridWorld"
+            unknown.to_string(),
+            "unknown environment \"Chess\"; use CartPole, Pong"
         );
-        assert_eq!(EnvSpec::from(CartPoleConfig::default()).name(), "CartPole");
-        assert_eq!(EnvSpec::from(PongConfig::default()).name(), "Pong");
     }
 
-    // Changing a default changes the episodes of everyone who leaves it out, so `VERSION` in
-    // `src/remote/protocol.rs` must rise with it.
+    // Changing a default changes the episodes of everyone who leaves it out, so the environment's
+    // `VERSION` must rise with it.
     #[test]
     fn test_defaults_are_fixed() {
+        assert_eq!(GridWorldConfig::NAME, "GridWorld");
+        assert_eq!(GridWorldConfig::VERSION, 1);
+        assert_eq!(CartPoleConfig::NAME, "CartPole");
+        assert_eq!(CartPoleConfig::VERSION, 1);
+        assert_eq!(PongConfig::NAME, "Pong");
+        assert_eq!(PongConfig::VERSION, 1);
+
         assert_eq!(
             GridWorldConfig::default(),
             GridWorldConfig {

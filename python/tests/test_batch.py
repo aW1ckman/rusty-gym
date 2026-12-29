@@ -340,7 +340,7 @@ def test_bad_actions_change_nothing(actions, error, message, address):
             ("GridWorld", 1),
             {"grid_size": (-4, 5)},
             ValueError,
-            "grid_size is",
+            "grid_size",
         ),
         (("GridWorld", 1), {"grid_size": 5}, TypeError, "grid_size"),
         (
@@ -361,7 +361,7 @@ def test_bad_actions_change_nothing(actions, error, message, address):
             TypeError,
             "goal_pos",
         ),
-        (("GridWorld", 1), {"goal_pos": (1,)}, ValueError, "goal_pos is"),
+        (("GridWorld", 1), {"goal_pos": (1,)}, ValueError, "goal_pos"),
         (("GridWorld", 1), {"goal_pos": (0, 0)}, ValueError, "goal_pos"),
         (("GridWorld", 1), {"step_reward": 1e40}, ValueError, "step_reward"),
     ],
@@ -433,7 +433,25 @@ class StallingServer:
         connection, _ = self.listener.accept()
         with self.listener, connection:
             self.receive(connection)
-            connection.sendall(struct.pack("<IBII", 8, 129, 4, 2))
+            opened = struct.pack(
+                "<III5sBIIIfIfIBII",
+                1,
+                1,
+                5,
+                b"state",
+                0,
+                1,
+                4,
+                1,
+                -1.0,
+                1,
+                1.0,
+                0,
+                0,
+                2,
+                0,
+            )
+            connection.sendall(struct.pack("<IB", len(opened), 129) + opened)
             self.receive(connection)
             self.got_request.set()
             self.release.wait(timeout=30)

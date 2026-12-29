@@ -10,10 +10,7 @@ use std::{
 use rusty_gym::{
     core::{batch::Autoreset, layout::Actions, spaces::ActionSpace},
     envs::{
-        cartpole::CartPoleConfig,
-        gridworld::GridWorldConfig,
-        pong::PongConfig,
-        spec::{BatchSpec, EnvSpec},
+        cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig, spec::BatchSpec,
     },
 };
 
@@ -28,41 +25,48 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("changed") => true,
         Some(other) => return Err(format!("unknown variant {other}").into()),
     };
-    let env = match (args[0].as_str(), changed) {
-        ("GridWorld", false) => EnvSpec::from(GridWorldConfig {
-            grid_size: (4, 5),
-            start_pos: (0, 1),
-            goal_pos: Some((3, 4)),
-            max_steps: 20,
-            ..Default::default()
-        }),
-        ("GridWorld", true) => EnvSpec::from(GridWorldConfig {
-            grid_size: (4, 6),
-            ..Default::default()
-        }),
-        ("CartPole", false) => EnvSpec::from(CartPoleConfig::default()),
-        ("CartPole", true) => EnvSpec::from(CartPoleConfig {
-            gravity: 12.0,
-            ..Default::default()
-        }),
-        ("Pong", false) => EnvSpec::from(PongConfig::default()),
-        ("Pong", true) => EnvSpec::from(PongConfig {
-            ball_speed: 0.04,
-            ..Default::default()
-        }),
+    let mut spec = match (args[0].as_str(), changed) {
+        ("GridWorld", false) => BatchSpec::new(
+            GridWorldConfig {
+                grid_size: (4, 5),
+                start_pos: (0, 1),
+                goal_pos: Some((3, 4)),
+                max_steps: 20,
+                ..Default::default()
+            },
+            COUNT,
+        ),
+        ("GridWorld", true) => BatchSpec::new(
+            GridWorldConfig {
+                grid_size: (4, 6),
+                ..Default::default()
+            },
+            COUNT,
+        ),
+        ("CartPole", false) => BatchSpec::new(CartPoleConfig::default(), COUNT),
+        ("CartPole", true) => BatchSpec::new(
+            CartPoleConfig {
+                gravity: 12.0,
+                ..Default::default()
+            },
+            COUNT,
+        ),
+        ("Pong", false) => BatchSpec::new(PongConfig::default(), COUNT),
+        ("Pong", true) => BatchSpec::new(
+            PongConfig {
+                ball_speed: 0.04,
+                ..Default::default()
+            },
+            COUNT,
+        ),
         (other, _) => return Err(format!("unknown environment {other}").into()),
     };
-    let autoreset = match args[1].as_str() {
+    spec.autoreset = match args[1].as_str() {
         "same_step" => Autoreset::SameStep,
         "next_step" => Autoreset::NextStep,
         other => return Err(format!("unknown restart mode {other}").into()),
     };
-    let mut batch = BatchSpec {
-        env,
-        count: COUNT,
-        autoreset,
-    }
-    .build()?;
+    let mut batch = spec.build()?;
     let &ActionSpace::Discrete(action_count) = batch.action_space() else {
         return Err("expected a discrete action space".into());
     };

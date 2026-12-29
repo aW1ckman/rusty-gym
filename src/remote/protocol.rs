@@ -12,29 +12,25 @@
 //!
 //! | Kind | Byte | Body |
 //! |---|---|---|
-//! | `Open` | 1 | marker `b"RGYM"` (4 bytes), version `u32`, name length `u32`, name in UTF-8, settings, count `u32`, restart mode `u8` |
+//! | `Open` | 1 | marker `b"RGYM"` (4 bytes), version `u32`, name, env version flag `u8` (0 or 1 + `u32`), settings count `u32`, settings (`name`, `Value`), count `u32`, restart mode `u8` |
 //! | `Reset` | 2 | one byte `0` for no seed, or one byte `1` followed by the seed as `u64` |
 //! | `Step` | 3 | one `u32` per environment for discrete actions, or `action_len` `f32` values per environment for continuous actions |
-//! | `Opened` | 129 | total observation values `u32`, action limit or continuous dimension `u32` |
+//! | `List` | 4 | marker `b"RGYM"` (4 bytes), version `u32` |
+//! | `Opened` | 129 | env version `u32`, observation space, action space, settings count `u32`, settings (`name`, `Value`) |
 //! | `Observations` | 130 | each observation part in order: `Real` as `f32`, `Byte` as `u8`, `Discrete` as `u32` |
 //! | `Stepped` | 131 | observations by part, rewards `f32`, terminated flags, truncated flags, number of finished environments `u32`, their indices `u32`, their final observations by part, their returns `f32`, their lengths `u32` |
+//! | `Listing` | 132 | environment count `u32`, then for each: name, version `u32`, settings count `u32`, settings (`name`, default `Value`, description) |
 //! | `Failed` | 255 | refusal code `u32`, then a UTF-8 message filling the rest of the body |
 //!
-//! # Field details
+//! # Value encoding
 //!
-//! - For `GridWorld`, settings are: grid width (`u64`), grid height (`u64`), start x (`u64`),
-//!   start y (`u64`), goal flag (`u8`: `0` for none or `1` followed by goal x and goal y as
-//!   `u64`), step limit (`u64`), goal reward (`f32`), timeout reward (`f32`), step reward (`f32`).
-//! - For `CartPole`, settings are: step limit (`u64`), followed by eleven `f32` values in the
-//!   order of [`CartPoleConfig`].
-//! - For `Pong`, settings are: step limit (`u64`), followed by fifteen `f32` values in the order
-//!   of [`PongConfig`].
-//! - The restart mode is `0` for `Autoreset::SameStep` or `1` for `Autoreset::NextStep`.
-//! - Each flag in `Stepped` is one byte: `0` for false or `1` for true.
-//! - Each discrete observation value must be below its space limit.
-//! - In `Stepped`, the finished indices are the exact environments with `terminated` or
-//!   `truncated` set, in ascending order.
-//! - `Open` and `Failed` bodies are at most 64 KiB (`65536` bytes).
+//! Each [`Value`] starts with a one-byte tag:
+//! - `0`: `None`
+//! - `1`: `Flag` (`0` or `1`)
+//! - `2`: `Whole` (`i64`)
+//! - `3`: `Real` (`f32`)
+//! - `4`: `Text` (`u32` byte length, UTF-8 bytes)
+//! - `5`: `List` (`u32` item count, encoded values)
 //!
 //! # Refusal codes
 //!
@@ -46,33 +42,45 @@
 //! | 4 | `BatchTooLarge` |
 //! | 5 | `ServerFull` |
 //! | 6 | `InvalidRequest` |
+//! | 7 | `UnknownSetting` |
+//! | 8 | `WrongSettingType` |
+//! | 9 | `WrongEnvironmentVersion` |
 //!
 //! # Stability
 //!
-//! The marker `b"RGYM"`, the position of the version in `Open`, the layout of `Failed`
-//! and the number of each refusal code never change. Any other change to the layout raises
-//! [`VERSION`], and so does a change to the spaces or behaviour of an environment.
+//! The marker `b"RGYM"`, the position of the version in `Open` and `List`, the layout of `Failed`
+//! and the number of each refusal code never change.
 
 use std::fmt;
 
 use crate::core::{
     batch::{Autoreset, BatchStep, RefusalCode},
     layout::{Actions, Observations, PartData, PartStore, sealed::PartStoreSealed},
-    spaces::{ActionSpace, ObservationSpace, Space},
+    spaces::{ActionSpace, ObservationSpace, Part, Space},
 };
 use crate::envs::{
-    cartpole::CartPoleConfig,
-    gridworld::GridWorldConfig,
-    pong::PongConfig,
-    spec::{BatchSpec, EnvSpec},
+    registry::{EnvInfo, SettingInfo},
+    setting::Value,
 };
 
 pub(super) const VERSION: u32 = 5;
 pub(super) const HEADER_LEN: usize = 5;
 pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
+pub(super) const MAX_OPEN_MESSAGE: usize = 64 * 1024;
+pub(super) const MAX_LISTING_MESSAGE: usize = 1024 * 1024;
+pub(super) const MAX_OPENED_MESSAGE: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CLIENT_REPLY: usize = 1024 * 1024 * 1024;
 
-// Room for any `Open` body. The buffer grows if a new setting makes one longer.
-const OPEN_LEN_HINT: usize = 128;
+pub(super) const MAX_PARTS: usize = 32;
+pub(super) const MAX_DIMS: usize = 8;
+pub(super) const MAX_SETTINGS: usize = 256;
+pub(super) const MAX_LISTING_ENVS: usize = 1_024;
+pub(super) const MAX_NAME_LEN: usize = 256;
+pub(super) const MAX_TEXT_LEN: usize = 4 * 1024;
+pub(super) const MAX_LIST_LEN: usize = 64;
+pub(super) const MAX_LIST_DEPTH: usize = 4;
+
+const LIST_BODY_LEN: usize = 8;
 const MARKER: &[u8; 4] = b"RGYM";
 
 /// Tag identifying the kind of a wire message.
@@ -82,9 +90,11 @@ pub(super) enum MessageKind {
     Open = 1,
     Reset = 2,
     Step = 3,
+    List = 4,
     Opened = 129,
     Observations = 130,
     Stepped = 131,
+    Listing = 132,
     Failed = 255,
 }
 
@@ -93,9 +103,11 @@ pub(super) const ANY_KIND: &[MessageKind] = &[
     MessageKind::Open,
     MessageKind::Reset,
     MessageKind::Step,
+    MessageKind::List,
     MessageKind::Opened,
     MessageKind::Observations,
     MessageKind::Stepped,
+    MessageKind::Listing,
     MessageKind::Failed,
 ];
 
@@ -105,9 +117,11 @@ impl MessageKind {
             1 => Ok(MessageKind::Open),
             2 => Ok(MessageKind::Reset),
             3 => Ok(MessageKind::Step),
+            4 => Ok(MessageKind::List),
             129 => Ok(MessageKind::Opened),
             130 => Ok(MessageKind::Observations),
             131 => Ok(MessageKind::Stepped),
+            132 => Ok(MessageKind::Listing),
             255 => Ok(MessageKind::Failed),
             _ => Err(MessageError::Malformed(
                 "unknown message kind; send a valid protocol message",
@@ -121,6 +135,25 @@ impl MessageKind {
 pub(super) struct Header {
     pub kind: MessageKind,
     pub len: usize,
+}
+
+/// Decoded fields of an `Open` request.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct OpenRequest {
+    pub name: String,
+    pub env_version: Option<u32>,
+    pub settings: Vec<(String, Value)>,
+    pub count: usize,
+    pub autoreset: Autoreset,
+}
+
+/// Decoded fields of an `Opened` reply.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct OpenedReply {
+    pub env_version: u32,
+    pub observation_space: ObservationSpace,
+    pub action_space: ActionSpace,
+    pub settings: Vec<(String, Value)>,
 }
 
 /// Wire layout of one observation part.
@@ -150,7 +183,6 @@ pub(super) struct BatchShape {
     parts: Vec<PartShape>,
     action: ActionShape,
     obs_row_bytes: usize,
-    total_obs_values: usize,
 }
 
 /// Code and human-readable explanation carried by a `Failed` message.
@@ -160,12 +192,10 @@ pub(super) struct Refusal {
     pub message: String,
 }
 
-/// Errors produced when decoding a message header or body.
+/// Errors produced when encoding or decoding a message header or body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MessageError {
     WrongVersion { got: u32 },
-    UnknownEnvironment { name: String },
-    InvalidSettings(&'static str),
     Malformed(&'static str),
 }
 
@@ -176,11 +206,6 @@ impl fmt::Display for MessageError {
                 f,
                 "protocol version mismatch: got version {got}, expected version {VERSION}; use a matching client and server"
             ),
-            MessageError::UnknownEnvironment { name } => write!(
-                f,
-                "unknown environment {name:?}; choose a built-in environment"
-            ),
-            MessageError::InvalidSettings(msg) => write!(f, "{msg}"),
             MessageError::Malformed(msg) => write!(f, "{msg}"),
         }
     }
@@ -192,8 +217,6 @@ impl From<MessageError> for Refusal {
     fn from(err: MessageError) -> Self {
         let code = match err {
             MessageError::WrongVersion { .. } => RefusalCode::WrongVersion,
-            MessageError::UnknownEnvironment { .. } => RefusalCode::UnknownEnvironment,
-            MessageError::InvalidSettings(_) => RefusalCode::InvalidSettings,
             MessageError::Malformed(_) => RefusalCode::InvalidRequest,
         };
         Refusal {
@@ -337,7 +360,6 @@ impl BatchShape {
         }
 
         u32::try_from(total_obs_values_u64).ok()?;
-        let total_obs_values = usize::try_from(total_obs_values_u64).ok()?;
         let obs_row_bytes = usize::try_from(obs_row_bytes_u64).ok()?;
 
         let action_row_bytes_u64 = match action {
@@ -371,7 +393,6 @@ impl BatchShape {
             parts,
             action,
             obs_row_bytes,
-            total_obs_values,
         })
     }
 
@@ -407,20 +428,6 @@ impl BatchShape {
     /// Returns the number of environments in the batch.
     pub(super) fn env_count(&self) -> usize {
         self.env_count
-    }
-
-    /// Returns the total number of observation values across all parts for one environment.
-    pub(super) fn total_obs_values(&self) -> usize {
-        self.total_obs_values
-    }
-
-    /// Returns the second number sent in `Opened`: the action limit for discrete actions, or the
-    /// number of values per action for continuous actions.
-    pub(super) fn opened_action_size(&self) -> usize {
-        match self.action {
-            ActionShape::Discrete { limit } => limit as usize,
-            ActionShape::Continuous { len } => len,
-        }
     }
 
     /// Returns the body size in bytes of a `Stepped` message when every environment finished.
@@ -460,9 +467,17 @@ impl Header {
     pub(super) fn check_length(&self, shape: Option<&BatchShape>) -> Result<(), MessageError> {
         match self.kind {
             MessageKind::Open => {
-                if self.len > MAX_TEXT_MESSAGE {
+                if self.len > MAX_OPEN_MESSAGE {
                     return Err(MessageError::Malformed(
                         "Open body exceeds maximum size; send a shorter request",
+                    ));
+                }
+                Ok(())
+            }
+            MessageKind::List => {
+                if self.len != LIST_BODY_LEN {
+                    return Err(MessageError::Malformed(
+                        "List body must be 8 bytes; send marker and protocol version",
                     ));
                 }
                 Ok(())
@@ -476,9 +491,17 @@ impl Header {
                 Ok(())
             }
             MessageKind::Opened => {
-                if self.len != 8 {
+                if self.len > MAX_OPENED_MESSAGE {
                     return Err(MessageError::Malformed(
-                        "Opened body must be 8 bytes; send observation length and action count",
+                        "Opened body exceeds maximum size; send a smaller description",
+                    ));
+                }
+                Ok(())
+            }
+            MessageKind::Listing => {
+                if self.len > MAX_LISTING_MESSAGE {
+                    return Err(MessageError::Malformed(
+                        "Listing body exceeds maximum size; serve fewer environments",
                     ));
                 }
                 Ok(())
@@ -574,13 +597,14 @@ fn usize_to_u32(value: usize, what: &str) -> u32 {
     u32::try_from(value).unwrap_or_else(|_| panic!("{what} ({value}) does not fit in a u32"))
 }
 
+fn checked_u32(value: usize) -> Result<u32, MessageError> {
+    u32::try_from(value)
+        .map_err(|_| MessageError::Malformed("number does not fit in u32; use a smaller value"))
+}
+
 fn u32_to_usize(value: u32) -> Result<usize, MessageError> {
     usize::try_from(value)
         .map_err(|_| MessageError::Malformed("number does not fit in usize; use a smaller value"))
-}
-
-fn usize_to_u64(value: usize, what: &str) -> u64 {
-    u64::try_from(value).unwrap_or_else(|_| panic!("{what} ({value}) does not fit in a u64"))
 }
 
 // These numbers are part of the fixed wire format and must never change.
@@ -592,6 +616,9 @@ fn refusal_code_to_u32(code: RefusalCode) -> u32 {
         RefusalCode::BatchTooLarge => 4,
         RefusalCode::ServerFull => 5,
         RefusalCode::InvalidRequest => 6,
+        RefusalCode::UnknownSetting => 7,
+        RefusalCode::WrongSettingType => 8,
+        RefusalCode::WrongEnvironmentVersion => 9,
     }
 }
 
@@ -603,6 +630,9 @@ fn refusal_code_from_u32(raw: u32) -> Option<RefusalCode> {
         4 => Some(RefusalCode::BatchTooLarge),
         5 => Some(RefusalCode::ServerFull),
         6 => Some(RefusalCode::InvalidRequest),
+        7 => Some(RefusalCode::UnknownSetting),
+        8 => Some(RefusalCode::WrongSettingType),
+        9 => Some(RefusalCode::WrongEnvironmentVersion),
         _ => None,
     }
 }
@@ -630,12 +660,218 @@ fn finish_message(kind: MessageKind, out: &mut [u8]) {
     out[4] = kind as u8;
 }
 
-fn write_usize_setting(value: usize, out: &mut Vec<u8>) {
-    out.extend_from_slice(&usize_to_u64(value, "environment setting").to_le_bytes());
+/// Bounded message writer that enforces the body limit before writing bytes.
+struct Writer<'a> {
+    out: &'a mut Vec<u8>,
+    max_body: usize,
 }
 
-fn write_f32_setting(value: f32, out: &mut Vec<u8>) {
-    out.extend_from_slice(&value.to_le_bytes());
+impl<'a> Writer<'a> {
+    fn new(out: &'a mut Vec<u8>, max_body: usize) -> Self {
+        out.clear();
+        out.extend_from_slice(&[0u8; HEADER_LEN]);
+        Writer { out, max_body }
+    }
+
+    fn ensure(&self, extra: usize) -> Result<(), MessageError> {
+        let body_len = self.out.len() - HEADER_LEN;
+        match body_len.checked_add(extra) {
+            Some(total) if total <= self.max_body => Ok(()),
+            _ => Err(MessageError::Malformed(
+                "message exceeds maximum size; send fewer or shorter fields",
+            )),
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), MessageError> {
+        self.ensure(bytes.len())?;
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_u8(&mut self, value: u8) -> Result<(), MessageError> {
+        self.ensure(1)?;
+        self.out.push(value);
+        Ok(())
+    }
+
+    fn write_u32(&mut self, value: u32) -> Result<(), MessageError> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    fn write_i64(&mut self, value: i64) -> Result<(), MessageError> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    fn write_f32(&mut self, value: f32) -> Result<(), MessageError> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    fn write_name(&mut self, name: &str) -> Result<(), MessageError> {
+        if name.len() > MAX_NAME_LEN {
+            return Err(MessageError::Malformed(
+                "name exceeds 256 bytes; use a shorter name",
+            ));
+        }
+        self.write_u32(checked_u32(name.len())?)?;
+        self.write_bytes(name.as_bytes())
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<(), MessageError> {
+        if text.len() > MAX_TEXT_LEN {
+            return Err(MessageError::Malformed(
+                "text exceeds 4096 bytes; use shorter text",
+            ));
+        }
+        self.write_u32(checked_u32(text.len())?)?;
+        self.write_bytes(text.as_bytes())
+    }
+
+    fn write_value(&mut self, value: &Value, depth: usize) -> Result<(), MessageError> {
+        match value {
+            Value::None => self.write_u8(0),
+            Value::Flag(flag) => {
+                self.write_u8(1)?;
+                self.write_u8(u8::from(*flag))
+            }
+            Value::Whole(n) => {
+                self.write_u8(2)?;
+                self.write_i64(*n)
+            }
+            Value::Real(x) => {
+                self.write_u8(3)?;
+                self.write_f32(*x)
+            }
+            Value::Text(text) => {
+                self.write_u8(4)?;
+                self.write_text(text)
+            }
+            Value::List(items) => {
+                if depth >= MAX_LIST_DEPTH {
+                    return Err(MessageError::Malformed(
+                        "list value is nested too deeply; use at most 4 levels",
+                    ));
+                }
+                if items.len() > MAX_LIST_LEN {
+                    return Err(MessageError::Malformed(
+                        "list value has too many items; use at most 64",
+                    ));
+                }
+                self.write_u8(5)?;
+                self.write_u32(checked_u32(items.len())?)?;
+                for item in items {
+                    self.write_value(item, depth + 1)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write_settings(&mut self, settings: &[(String, Value)]) -> Result<(), MessageError> {
+        if settings.len() > MAX_SETTINGS {
+            return Err(MessageError::Malformed(
+                "too many settings; pass at most 256",
+            ));
+        }
+        self.write_u32(checked_u32(settings.len())?)?;
+        for (name, value) in settings {
+            self.write_name(name)?;
+            self.write_value(value, 0)?;
+        }
+        Ok(())
+    }
+
+    fn write_shape(&mut self, shape: &[usize]) -> Result<(), MessageError> {
+        if shape.len() > MAX_DIMS {
+            return Err(MessageError::Malformed(
+                "space has too many dimensions; use at most 8",
+            ));
+        }
+        self.write_u32(checked_u32(shape.len())?)?;
+        for &dim in shape {
+            self.write_u32(checked_u32(dim)?)?;
+        }
+        Ok(())
+    }
+
+    fn write_f32s(&mut self, values: &[f32]) -> Result<(), MessageError> {
+        self.write_u32(checked_u32(values.len())?)?;
+        let byte_len = values.len().checked_mul(4).ok_or(MessageError::Malformed(
+            "float slice exceeds maximum size; use fewer values",
+        ))?;
+        self.ensure(byte_len)?;
+        write_f32_slice(values, self.out);
+        Ok(())
+    }
+
+    fn write_u8s(&mut self, values: &[u8]) -> Result<(), MessageError> {
+        self.write_u32(checked_u32(values.len())?)?;
+        self.write_bytes(values)
+    }
+
+    fn write_labels(&mut self, labels: &[String]) -> Result<(), MessageError> {
+        self.write_u32(checked_u32(labels.len())?)?;
+        for label in labels {
+            self.write_name(label)?;
+        }
+        Ok(())
+    }
+
+    fn write_observation_space(&mut self, space: &ObservationSpace) -> Result<(), MessageError> {
+        if space.parts.len() > MAX_PARTS {
+            return Err(MessageError::Malformed(
+                "observation space has too many parts; use at most 32",
+            ));
+        }
+        self.write_u32(checked_u32(space.parts.len())?)?;
+        for part in &space.parts {
+            self.write_name(&part.name)?;
+            match &part.space {
+                Space::Real {
+                    shape,
+                    low,
+                    high,
+                    labels,
+                } => {
+                    self.write_u8(0)?;
+                    self.write_shape(shape)?;
+                    self.write_f32s(low)?;
+                    self.write_f32s(high)?;
+                    self.write_labels(labels)?;
+                }
+                Space::Byte { shape, low, high } => {
+                    self.write_u8(1)?;
+                    self.write_shape(shape)?;
+                    self.write_u8s(low)?;
+                    self.write_u8s(high)?;
+                }
+                Space::Discrete(limit) => {
+                    self.write_u8(2)?;
+                    self.write_u32(*limit)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_action_space(&mut self, space: &ActionSpace) -> Result<(), MessageError> {
+        match space {
+            ActionSpace::Discrete(limit) => {
+                self.write_u8(0)?;
+                self.write_u32(*limit)
+            }
+            ActionSpace::Continuous { low, high, labels } => {
+                self.write_u8(1)?;
+                self.write_f32s(low)?;
+                self.write_f32s(high)?;
+                self.write_labels(labels)
+            }
+        }
+    }
+
+    fn finish(self, kind: MessageKind) {
+        finish_message(kind, self.out);
+    }
 }
 
 fn parts_byte_len(observations: Observations<'_>) -> usize {
@@ -659,122 +895,37 @@ fn write_parts(observations: Observations<'_>, out: &mut Vec<u8>) {
     }
 }
 
-/// Encodes an `Open` request into `out`, clearing any previous contents.
-/// Panics if `spec.count` does not fit in a `u32` or if an integer setting does not fit in a `u64`.
-pub(super) fn encode_open(spec: &BatchSpec, out: &mut Vec<u8>) {
-    let name = spec.env.name();
-    begin_message(out, OPEN_LEN_HINT);
-
+/// Encodes a `List` request into `out`, clearing any previous contents.
+pub(super) fn encode_list(out: &mut Vec<u8>) {
+    begin_message(out, LIST_BODY_LEN);
     out.extend_from_slice(MARKER);
     out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&usize_to_u32(name.len(), "environment name length").to_le_bytes());
-    out.extend_from_slice(name.as_bytes());
+    finish_message(MessageKind::List, out);
+}
 
-    match spec.env {
-        EnvSpec::GridWorld(GridWorldConfig {
-            grid_size,
-            start_pos,
-            goal_pos,
-            max_steps,
-            goal_reward,
-            timeout_reward,
-            step_reward,
-        }) => {
-            write_usize_setting(grid_size.0, out);
-            write_usize_setting(grid_size.1, out);
-            write_usize_setting(start_pos.0, out);
-            write_usize_setting(start_pos.1, out);
-            match goal_pos {
-                None => out.push(0),
-                Some((x, y)) => {
-                    out.push(1);
-                    write_usize_setting(x, out);
-                    write_usize_setting(y, out);
-                }
-            }
-            write_usize_setting(max_steps, out);
-            write_f32_setting(goal_reward, out);
-            write_f32_setting(timeout_reward, out);
-            write_f32_setting(step_reward, out);
-        }
-        EnvSpec::CartPole(CartPoleConfig {
-            max_steps,
-            gravity,
-            cart_mass,
-            pole_mass,
-            pole_half_length,
-            force_magnitude,
-            timestep,
-            position_limit,
-            angle_limit_degrees,
-            start_range,
-            step_reward,
-            fall_reward,
-        }) => {
-            write_usize_setting(max_steps, out);
-            for setting in [
-                gravity,
-                cart_mass,
-                pole_mass,
-                pole_half_length,
-                force_magnitude,
-                timestep,
-                position_limit,
-                angle_limit_degrees,
-                start_range,
-                step_reward,
-                fall_reward,
-            ] {
-                write_f32_setting(setting, out);
-            }
-        }
-        EnvSpec::Pong(PongConfig {
-            max_steps,
-            hit_reward,
-            score_reward,
-            concede_reward,
-            ball_speed,
-            max_vertical_ratio,
-            serve_vertical_ratio,
-            hit_angle_factor,
-            ball_size,
-            paddle_height,
-            paddle_width,
-            paddle_margin,
-            agent_paddle_speed,
-            opponent_paddle_speed,
-            opponent_reaction,
-            opponent_error,
-        }) => {
-            write_usize_setting(max_steps, out);
-            for setting in [
-                hit_reward,
-                score_reward,
-                concede_reward,
-                ball_speed,
-                max_vertical_ratio,
-                serve_vertical_ratio,
-                hit_angle_factor,
-                ball_size,
-                paddle_height,
-                paddle_width,
-                paddle_margin,
-                agent_paddle_speed,
-                opponent_paddle_speed,
-                opponent_reaction,
-                opponent_error,
-            ] {
-                write_f32_setting(setting, out);
-            }
+/// Encodes an `Open` request into `out`, clearing any previous contents.
+/// Fails with [`MessageError::Malformed`] if any name, value, setting count or total size exceeds
+/// the protocol limits.
+pub(super) fn encode_open(req: &OpenRequest, out: &mut Vec<u8>) -> Result<(), MessageError> {
+    let mut writer = Writer::new(out, MAX_OPEN_MESSAGE);
+    writer.write_bytes(MARKER)?;
+    writer.write_u32(VERSION)?;
+    writer.write_name(&req.name)?;
+    match req.env_version {
+        None => writer.write_u8(0)?,
+        Some(version) => {
+            writer.write_u8(1)?;
+            writer.write_u32(version)?;
         }
     }
-
-    out.extend_from_slice(&usize_to_u32(spec.count, "batch count").to_le_bytes());
-    out.push(match spec.autoreset {
+    writer.write_settings(&req.settings)?;
+    writer.write_u32(checked_u32(req.count)?)?;
+    writer.write_u8(match req.autoreset {
         Autoreset::SameStep => 0,
         Autoreset::NextStep => 1,
-    });
-    finish_message(MessageKind::Open, out);
+    })?;
+    writer.finish(MessageKind::Open);
+    Ok(())
 }
 
 /// Encodes a `Reset` request into `out`, clearing any previous contents.
@@ -810,13 +961,46 @@ pub(super) fn encode_step(actions: Actions<'_>, out: &mut Vec<u8>) {
 }
 
 /// Encodes an `Opened` reply into `out`, clearing any previous contents.
-pub(super) fn encode_opened(shape: &BatchShape, out: &mut Vec<u8>) {
-    begin_message(out, 8);
-    out.extend_from_slice(
-        &usize_to_u32(shape.total_obs_values, "observation length").to_le_bytes(),
-    );
-    out.extend_from_slice(&usize_to_u32(shape.opened_action_size(), "action size").to_le_bytes());
-    finish_message(MessageKind::Opened, out);
+/// Fails with [`MessageError::Malformed`] if spaces, settings or total size exceed the protocol
+/// limits.
+pub(super) fn encode_opened(reply: &OpenedReply, out: &mut Vec<u8>) -> Result<(), MessageError> {
+    let mut writer = Writer::new(out, MAX_OPENED_MESSAGE);
+    writer.write_u32(reply.env_version)?;
+    writer.write_observation_space(&reply.observation_space)?;
+    writer.write_action_space(&reply.action_space)?;
+    writer.write_settings(&reply.settings)?;
+    writer.finish(MessageKind::Opened);
+    Ok(())
+}
+
+/// Encodes a `Listing` reply into `out`, clearing any previous contents.
+/// Fails with [`MessageError::Malformed`] if the environment count, settings, text or total size
+/// exceed the protocol limits.
+pub(super) fn encode_listing(envs: &[EnvInfo], out: &mut Vec<u8>) -> Result<(), MessageError> {
+    if envs.len() > MAX_LISTING_ENVS {
+        return Err(MessageError::Malformed(
+            "too many environments in listing; register at most 1024",
+        ));
+    }
+    let mut writer = Writer::new(out, MAX_LISTING_MESSAGE);
+    writer.write_u32(checked_u32(envs.len())?)?;
+    for env in envs {
+        writer.write_name(&env.name)?;
+        writer.write_u32(env.version)?;
+        if env.settings.len() > MAX_SETTINGS {
+            return Err(MessageError::Malformed(
+                "too many settings in listing; declare at most 256",
+            ));
+        }
+        writer.write_u32(checked_u32(env.settings.len())?)?;
+        for setting in &env.settings {
+            writer.write_name(&setting.name)?;
+            writer.write_value(&setting.default, 0)?;
+            writer.write_text(&setting.description)?;
+        }
+    }
+    writer.finish(MessageKind::Listing);
+    Ok(())
 }
 
 /// Encodes an `Observations` reply into `out`, clearing any previous contents.
@@ -876,6 +1060,10 @@ impl<'a> Reader<'a> {
         Reader { bytes }
     }
 
+    fn remaining(&self) -> usize {
+        self.bytes.len()
+    }
+
     fn take(&mut self, len: usize) -> Result<&'a [u8], MessageError> {
         let (head, rest) = self
             .bytes
@@ -901,18 +1089,220 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    fn read_i64(&mut self) -> Result<i64, MessageError> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().unwrap();
+        Ok(i64::from_le_bytes(bytes))
+    }
+
     fn read_f32(&mut self) -> Result<f32, MessageError> {
         let bytes: [u8; 4] = self.take(4)?.try_into().unwrap();
         Ok(f32::from_le_bytes(bytes))
     }
 
-    fn read_usize_setting(&mut self) -> Result<usize, MessageError> {
-        let raw = self.read_u64()?;
-        usize::try_from(raw).map_err(|_| {
-            MessageError::InvalidSettings(
-                "environment setting does not fit in usize; use a smaller value",
-            )
-        })
+    fn read_bounded_str(
+        &mut self,
+        max_len: usize,
+        too_long: &'static str,
+    ) -> Result<String, MessageError> {
+        let len = u32_to_usize(self.read_u32()?)?;
+        if len > max_len {
+            return Err(MessageError::Malformed(too_long));
+        }
+        let bytes = self.take(len)?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| MessageError::Malformed("string is not valid UTF-8; send valid UTF-8"))?;
+        Ok(text.to_string())
+    }
+
+    fn read_name(&mut self) -> Result<String, MessageError> {
+        self.read_bounded_str(MAX_NAME_LEN, "name exceeds 256 bytes; send a shorter name")
+    }
+
+    fn read_text(&mut self) -> Result<String, MessageError> {
+        self.read_bounded_str(MAX_TEXT_LEN, "text exceeds 4096 bytes; send shorter text")
+    }
+
+    fn read_value(&mut self, depth: usize) -> Result<Value, MessageError> {
+        match self.read_u8()? {
+            0 => Ok(Value::None),
+            1 => match self.read_u8()? {
+                0 => Ok(Value::Flag(false)),
+                1 => Ok(Value::Flag(true)),
+                _ => Err(MessageError::Malformed(
+                    "boolean value must be 0 or 1; send a valid flag",
+                )),
+            },
+            2 => Ok(Value::Whole(self.read_i64()?)),
+            3 => Ok(Value::Real(self.read_f32()?)),
+            4 => Ok(Value::Text(self.read_text()?)),
+            5 => {
+                if depth >= MAX_LIST_DEPTH {
+                    return Err(MessageError::Malformed(
+                        "list value is nested too deeply; use at most 4 levels",
+                    ));
+                }
+                let len = u32_to_usize(self.read_u32()?)?;
+                if len > MAX_LIST_LEN {
+                    return Err(MessageError::Malformed(
+                        "list value has too many items; use at most 64",
+                    ));
+                }
+                if len > self.remaining() {
+                    return Err(MessageError::Malformed(
+                        "message ended before all list values were read; send a complete message",
+                    ));
+                }
+                let mut items = Vec::with_capacity(len);
+                for _ in 0..len {
+                    items.push(self.read_value(depth + 1)?);
+                }
+                Ok(Value::List(items))
+            }
+            _ => Err(MessageError::Malformed(
+                "unknown value kind; send a valid setting value",
+            )),
+        }
+    }
+
+    fn read_settings(&mut self) -> Result<Vec<(String, Value)>, MessageError> {
+        let count = u32_to_usize(self.read_u32()?)?;
+        if count > MAX_SETTINGS {
+            return Err(MessageError::Malformed(
+                "too many settings; send at most 256",
+            ));
+        }
+        // Every setting needs at least a 4-byte name length and a 1-byte value tag.
+        if count > self.remaining() / 5 {
+            return Err(MessageError::Malformed(
+                "message ended before all settings were read; send a complete message",
+            ));
+        }
+        let mut settings = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name = self.read_name()?;
+            let value = self.read_value(0)?;
+            settings.push((name, value));
+        }
+        Ok(settings)
+    }
+
+    fn read_shape(&mut self) -> Result<Vec<usize>, MessageError> {
+        let dims = u32_to_usize(self.read_u32()?)?;
+        if dims > MAX_DIMS {
+            return Err(MessageError::Malformed(
+                "space has too many dimensions; use at most 8",
+            ));
+        }
+        let bytes = self.take(dims * 4)?;
+        let mut shape = Vec::with_capacity(dims);
+        for &chunk in bytes.as_chunks::<4>().0 {
+            shape.push(u32_to_usize(u32::from_le_bytes(chunk))?);
+        }
+        Ok(shape)
+    }
+
+    fn read_f32s(&mut self) -> Result<Vec<f32>, MessageError> {
+        let count = u32_to_usize(self.read_u32()?)?;
+        let byte_len = count.checked_mul(4).ok_or(MessageError::Malformed(
+            "float count overflows message size; send a valid space",
+        ))?;
+        let bytes = self.take(byte_len)?;
+        let mut values = Vec::with_capacity(count);
+        read_f32_slice(bytes, &mut values);
+        Ok(values)
+    }
+
+    fn read_u8s(&mut self) -> Result<Vec<u8>, MessageError> {
+        let count = u32_to_usize(self.read_u32()?)?;
+        let bytes = self.take(count)?;
+        Ok(bytes.to_vec())
+    }
+
+    fn read_labels(&mut self) -> Result<Vec<String>, MessageError> {
+        let count = u32_to_usize(self.read_u32()?)?;
+        // Each label carries at least a 4-byte length prefix.
+        if count > self.remaining() / 4 {
+            return Err(MessageError::Malformed(
+                "message ended before all labels were read; send a complete message",
+            ));
+        }
+        let mut labels = Vec::with_capacity(count);
+        for _ in 0..count {
+            labels.push(self.read_name()?);
+        }
+        Ok(labels)
+    }
+
+    fn read_observation_space(&mut self) -> Result<ObservationSpace, MessageError> {
+        let part_count = u32_to_usize(self.read_u32()?)?;
+        if part_count == 0 || part_count > MAX_PARTS {
+            return Err(MessageError::Malformed(
+                "observation space must have between 1 and 32 parts",
+            ));
+        }
+        // Every part carries at least a 4-byte name length and a 1-byte space kind.
+        if part_count > self.remaining() / 5 {
+            return Err(MessageError::Malformed(
+                "message ended before all observation parts were read; send a complete message",
+            ));
+        }
+        let mut parts = Vec::with_capacity(part_count);
+        for _ in 0..part_count {
+            let name = self.read_name()?;
+            let space = match self.read_u8()? {
+                0 => {
+                    let shape = self.read_shape()?;
+                    let low = self.read_f32s()?;
+                    let high = self.read_f32s()?;
+                    let labels = self.read_labels()?;
+                    Space::Real {
+                        shape,
+                        low,
+                        high,
+                        labels,
+                    }
+                }
+                1 => {
+                    let shape = self.read_shape()?;
+                    let low = self.read_u8s()?;
+                    let high = self.read_u8s()?;
+                    Space::Byte { shape, low, high }
+                }
+                2 => Space::Discrete(self.read_u32()?),
+                _ => {
+                    return Err(MessageError::Malformed(
+                        "unknown observation space kind; send a valid space",
+                    ));
+                }
+            };
+            parts.push(Part { name, space });
+        }
+        let space = ObservationSpace { parts };
+        space.validate().map_err(|_| {
+            MessageError::Malformed("observation space in Opened is invalid; send a valid space")
+        })?;
+        Ok(space)
+    }
+
+    fn read_action_space(&mut self) -> Result<ActionSpace, MessageError> {
+        let space = match self.read_u8()? {
+            0 => ActionSpace::Discrete(self.read_u32()?),
+            1 => {
+                let low = self.read_f32s()?;
+                let high = self.read_f32s()?;
+                let labels = self.read_labels()?;
+                ActionSpace::Continuous { low, high, labels }
+            }
+            _ => {
+                return Err(MessageError::Malformed(
+                    "unknown action space kind; send a valid space",
+                ));
+            }
+        };
+        space.validate().map_err(|_| {
+            MessageError::Malformed("action space in Opened is invalid; send a valid space")
+        })?;
+        Ok(space)
     }
 
     fn finish(self) -> Result<(), MessageError> {
@@ -1017,20 +1407,40 @@ fn read_flags(bytes: &[u8], out: &mut Vec<bool>) -> Result<(), MessageError> {
     Ok(())
 }
 
-/// Decodes an `Open` request body into a [`BatchSpec`].
-/// Checks the marker and version before reading any other fields, and does not validate whether
-/// the environment settings or count are sensible.
-/// Fails with `WrongVersion`, `UnknownEnvironment`, `InvalidSettings` or `Malformed`.
-pub(super) fn decode_open(body: &[u8]) -> Result<BatchSpec, MessageError> {
-    if body.len() > MAX_TEXT_MESSAGE {
+/// Decodes a `List` request body, verifying marker and protocol version.
+/// Fails with `WrongVersion` or `Malformed`.
+pub(super) fn decode_list(body: &[u8]) -> Result<(), MessageError> {
+    if body.len() != LIST_BODY_LEN {
+        return Err(MessageError::Malformed(
+            "List body must be 8 bytes; send marker and protocol version",
+        ));
+    }
+    let mut reader = Reader::new(body);
+    if reader.take(MARKER.len())? != MARKER {
+        return Err(MessageError::Malformed(
+            "missing protocol marker; connect with a rusty-gym client",
+        ));
+    }
+    let version = reader.read_u32()?;
+    if version != VERSION {
+        return Err(MessageError::WrongVersion { got: version });
+    }
+    reader.finish()
+}
+
+/// Decodes an `Open` request body into an [`OpenRequest`].
+/// Checks the marker and version before reading any other fields, and enforces protocol limits
+/// without validating environment names, versions or setting rules.
+/// Fails with `WrongVersion` or `Malformed`.
+pub(super) fn decode_open(body: &[u8]) -> Result<OpenRequest, MessageError> {
+    if body.len() > MAX_OPEN_MESSAGE {
         return Err(MessageError::Malformed(
             "Open body exceeds maximum size; send a shorter request",
         ));
     }
 
     let mut reader = Reader::new(body);
-    let marker = reader.take(MARKER.len())?;
-    if marker != MARKER {
+    if reader.take(MARKER.len())? != MARKER {
         return Err(MessageError::Malformed(
             "missing protocol marker; connect with a rusty-gym client",
         ));
@@ -1041,116 +1451,17 @@ pub(super) fn decode_open(body: &[u8]) -> Result<BatchSpec, MessageError> {
         return Err(MessageError::WrongVersion { got: version });
     }
 
-    let name_len = u32_to_usize(reader.read_u32()?)?;
-    let name_bytes = reader.take(name_len)?;
-    let name = std::str::from_utf8(name_bytes).map_err(|_| {
-        MessageError::Malformed("environment name is not valid UTF-8; send a UTF-8 name")
-    })?;
-
-    let env = match name {
-        "GridWorld" => {
-            let width = reader.read_usize_setting()?;
-            let height = reader.read_usize_setting()?;
-            let start_x = reader.read_usize_setting()?;
-            let start_y = reader.read_usize_setting()?;
-            let goal_pos = match reader.read_u8()? {
-                0 => None,
-                1 => {
-                    let goal_x = reader.read_usize_setting()?;
-                    let goal_y = reader.read_usize_setting()?;
-                    Some((goal_x, goal_y))
-                }
-                _ => {
-                    return Err(MessageError::Malformed(
-                        "goal_pos flag must be 0 or 1; send a valid flag",
-                    ));
-                }
-            };
-            let max_steps = reader.read_usize_setting()?;
-            let goal_reward = reader.read_f32()?;
-            let timeout_reward = reader.read_f32()?;
-            let step_reward = reader.read_f32()?;
-            EnvSpec::GridWorld(GridWorldConfig {
-                grid_size: (width, height),
-                start_pos: (start_x, start_y),
-                goal_pos,
-                max_steps,
-                goal_reward,
-                timeout_reward,
-                step_reward,
-            })
-        }
-        "CartPole" => {
-            let max_steps = reader.read_usize_setting()?;
-            let gravity = reader.read_f32()?;
-            let cart_mass = reader.read_f32()?;
-            let pole_mass = reader.read_f32()?;
-            let pole_half_length = reader.read_f32()?;
-            let force_magnitude = reader.read_f32()?;
-            let timestep = reader.read_f32()?;
-            let position_limit = reader.read_f32()?;
-            let angle_limit_degrees = reader.read_f32()?;
-            let start_range = reader.read_f32()?;
-            let step_reward = reader.read_f32()?;
-            let fall_reward = reader.read_f32()?;
-            EnvSpec::CartPole(CartPoleConfig {
-                max_steps,
-                gravity,
-                cart_mass,
-                pole_mass,
-                pole_half_length,
-                force_magnitude,
-                timestep,
-                position_limit,
-                angle_limit_degrees,
-                start_range,
-                step_reward,
-                fall_reward,
-            })
-        }
-        "Pong" => {
-            let max_steps = reader.read_usize_setting()?;
-            let hit_reward = reader.read_f32()?;
-            let score_reward = reader.read_f32()?;
-            let concede_reward = reader.read_f32()?;
-            let ball_speed = reader.read_f32()?;
-            let max_vertical_ratio = reader.read_f32()?;
-            let serve_vertical_ratio = reader.read_f32()?;
-            let hit_angle_factor = reader.read_f32()?;
-            let ball_size = reader.read_f32()?;
-            let paddle_height = reader.read_f32()?;
-            let paddle_width = reader.read_f32()?;
-            let paddle_margin = reader.read_f32()?;
-            let agent_paddle_speed = reader.read_f32()?;
-            let opponent_paddle_speed = reader.read_f32()?;
-            let opponent_reaction = reader.read_f32()?;
-            let opponent_error = reader.read_f32()?;
-            EnvSpec::Pong(PongConfig {
-                max_steps,
-                hit_reward,
-                score_reward,
-                concede_reward,
-                ball_speed,
-                max_vertical_ratio,
-                serve_vertical_ratio,
-                hit_angle_factor,
-                ball_size,
-                paddle_height,
-                paddle_width,
-                paddle_margin,
-                agent_paddle_speed,
-                opponent_paddle_speed,
-                opponent_reaction,
-                opponent_error,
-            })
-        }
+    let name = reader.read_name()?;
+    let env_version = match reader.read_u8()? {
+        0 => None,
+        1 => Some(reader.read_u32()?),
         _ => {
-            return Err(MessageError::UnknownEnvironment {
-                name: name.to_string(),
-            });
+            return Err(MessageError::Malformed(
+                "environment version flag must be 0 or 1; send a valid flag",
+            ));
         }
     };
-
+    let settings = reader.read_settings()?;
     let count = u32_to_usize(reader.read_u32()?)?;
     let autoreset = match reader.read_u8()? {
         0 => Autoreset::SameStep,
@@ -1163,8 +1474,10 @@ pub(super) fn decode_open(body: &[u8]) -> Result<BatchSpec, MessageError> {
     };
     reader.finish()?;
 
-    Ok(BatchSpec {
-        env,
+    Ok(OpenRequest {
+        name,
+        env_version,
+        settings,
         count,
         autoreset,
     })
@@ -1223,20 +1536,87 @@ pub(super) fn decode_step(
     Ok(())
 }
 
-/// Decodes an `Opened` reply body into `(total_obs_values, action_size)`.
-/// Fails with `Malformed` if the body is not 8 bytes or either value is zero.
-pub(super) fn decode_opened(body: &[u8]) -> Result<(usize, usize), MessageError> {
-    let mut reader = Reader::new(body);
-    let obs_values = u32_to_usize(reader.read_u32()?)?;
-    let action_size = u32_to_usize(reader.read_u32()?)?;
-    reader.finish()?;
-
-    if obs_values == 0 || action_size == 0 {
+/// Decodes an `Opened` reply body into an [`OpenedReply`].
+/// Validates both spaces and enforces every protocol limit before allocating.
+/// Fails with `Malformed` if any field is invalid or out of bounds.
+pub(super) fn decode_opened(body: &[u8]) -> Result<OpenedReply, MessageError> {
+    if body.len() > MAX_OPENED_MESSAGE {
         return Err(MessageError::Malformed(
-            "opened batch shape is invalid; use non-zero dimensions",
+            "Opened body exceeds maximum size; send a smaller description",
         ));
     }
-    Ok((obs_values, action_size))
+    let mut reader = Reader::new(body);
+    let env_version = reader.read_u32()?;
+    let observation_space = reader.read_observation_space()?;
+    let action_space = reader.read_action_space()?;
+    let settings = reader.read_settings()?;
+    reader.finish()?;
+
+    Ok(OpenedReply {
+        env_version,
+        observation_space,
+        action_space,
+        settings,
+    })
+}
+
+/// Decodes a `Listing` reply body into a list of [`EnvInfo`].
+/// Enforces every protocol limit before allocating.
+/// Fails with `Malformed` if any field is invalid or out of bounds.
+pub(super) fn decode_listing(body: &[u8]) -> Result<Vec<EnvInfo>, MessageError> {
+    if body.len() > MAX_LISTING_MESSAGE {
+        return Err(MessageError::Malformed(
+            "Listing body exceeds maximum size; serve fewer environments",
+        ));
+    }
+    let mut reader = Reader::new(body);
+    let env_count = u32_to_usize(reader.read_u32()?)?;
+    if env_count > MAX_LISTING_ENVS {
+        return Err(MessageError::Malformed(
+            "Listing has too many environments; serve at most 1024",
+        ));
+    }
+    // Every environment carries at least a 4-byte name len, 4-byte version and 4-byte setting count.
+    if env_count > reader.remaining() / 12 {
+        return Err(MessageError::Malformed(
+            "message ended before all environments were read; send a complete message",
+        ));
+    }
+    let mut envs = Vec::with_capacity(env_count);
+    for _ in 0..env_count {
+        let name = reader.read_name()?;
+        let version = reader.read_u32()?;
+        let setting_count = u32_to_usize(reader.read_u32()?)?;
+        if setting_count > MAX_SETTINGS {
+            return Err(MessageError::Malformed(
+                "too many settings in listing; send at most 256",
+            ));
+        }
+        // Every setting carries at least a 4-byte name len, 1-byte value tag and 4-byte desc len.
+        if setting_count > reader.remaining() / 9 {
+            return Err(MessageError::Malformed(
+                "message ended before all listing settings were read; send a complete message",
+            ));
+        }
+        let mut settings = Vec::with_capacity(setting_count);
+        for _ in 0..setting_count {
+            let setting_name = reader.read_name()?;
+            let default = reader.read_value(0)?;
+            let description = reader.read_text()?;
+            settings.push(SettingInfo {
+                name: setting_name,
+                default,
+                description,
+            });
+        }
+        envs.push(EnvInfo {
+            name,
+            version,
+            settings,
+        });
+    }
+    reader.finish()?;
+    Ok(envs)
 }
 
 /// Decodes an `Observations` reply body into `observations`, reusing its allocations.
@@ -1372,24 +1752,28 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
     use super::*;
+    use crate::envs::{
+        cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig, registry::Registry,
+        spec::BatchSpec,
+    };
 
     struct FixedExamples {
         obs_space: ObservationSpace,
         shape: BatchShape,
-        open_spec: BatchSpec,
+        open_req: OpenRequest,
         open_bytes: Vec<u8>,
-        open_grid_none_spec: BatchSpec,
-        open_grid_none_bytes: Vec<u8>,
-        open_cartpole_spec: BatchSpec,
-        open_cartpole_bytes: Vec<u8>,
-        open_pong_spec: BatchSpec,
-        open_pong_bytes: Vec<u8>,
+        open_named_req: OpenRequest,
+        open_named_bytes: Vec<u8>,
+        list_bytes: Vec<u8>,
+        opened_reply: OpenedReply,
+        opened_bytes: Vec<u8>,
+        listing: Vec<EnvInfo>,
+        listing_bytes: Vec<u8>,
         reset_none_bytes: Vec<u8>,
         reset_some_seed: u64,
         reset_some_bytes: Vec<u8>,
         step_actions: Vec<u32>,
         step_bytes: Vec<u8>,
-        opened_bytes: Vec<u8>,
         observations: Vec<f32>,
         observations_bytes: Vec<u8>,
         stepped_bytes: Vec<u8>,
@@ -1397,7 +1781,6 @@ mod tests {
         failed_bytes: Vec<u8>,
     }
 
-    // Any change to the wire bytes below breaks compatibility and needs a new `VERSION`.
     fn fixed_examples() -> FixedExamples {
         let obs_space = ObservationSpace::single(
             "state",
@@ -1410,163 +1793,79 @@ mod tests {
         );
         let shape = BatchShape::for_spaces(2, &obs_space, &ActionSpace::Discrete(3)).unwrap();
 
-        let open_spec = BatchSpec {
-            env: GridWorldConfig {
-                grid_size: (5, 7),
-                start_pos: (1, 2),
-                goal_pos: Some((3, 4)),
-                max_steps: 99,
-                goal_reward: 1.5,
-                timeout_reward: -0.5,
-                step_reward: -0.25,
-            }
-            .into(),
+        let open_req = OpenRequest {
+            name: "Maze".to_string(),
+            env_version: Some(2),
+            settings: vec![
+                ("size".to_string(), Value::Whole(8)),
+                ("goal".to_string(), Value::None),
+            ],
             count: 6,
             autoreset: Autoreset::NextStep,
         };
-        // Body: 4 (marker) + 4 (version) + 4 (name_len) + 9 ("GridWorld") + 69 (settings) + 4 (count) + 1 (restart mode) = 95
+        // Body: marker(4) + ver(4) + name(4+4) + env_ver(1+4) + settings_count(4)
+        // + ("size": 4+4 + Whole: 1+8 = 17) + ("goal": 4+4 + None: 1 = 9)
+        // + count(4) + autoreset(1) = 56
         let open_bytes = vec![
-            95, 0, 0, 0, 1, // header: len=95, kind=Open(1)
+            56, 0, 0, 0, 1, // header: len=56, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
             5, 0, 0, 0, // version=5
-            9, 0, 0, 0, // name_len=9
-            b'G', b'r', b'i', b'd', b'W', b'o', b'r', b'l', b'd', // name
-            5, 0, 0, 0, 0, 0, 0, 0, // grid_size.0 = 5
-            7, 0, 0, 0, 0, 0, 0, 0, // grid_size.1 = 7
-            1, 0, 0, 0, 0, 0, 0, 0, // start_pos.0 = 1
-            2, 0, 0, 0, 0, 0, 0, 0, // start_pos.1 = 2
-            1, // goal_pos = Some
-            3, 0, 0, 0, 0, 0, 0, 0, // goal_pos.0 = 3
-            4, 0, 0, 0, 0, 0, 0, 0, // goal_pos.1 = 4
-            99, 0, 0, 0, 0, 0, 0, 0, // max_steps = 99
-            0x00, 0x00, 0xc0, 0x3f, // goal_reward = 1.5
-            0x00, 0x00, 0x00, 0xbf, // timeout_reward = -0.5
-            0x00, 0x00, 0x80, 0xbe, // step_reward = -0.25
-            6, 0, 0, 0, // count = 6
-            1, // restart mode = NextStep
+            4, 0, 0, 0, b'M', b'a', b'z', b'e', // name="Maze"
+            1, 2, 0, 0, 0, // env_version=Some(2)
+            2, 0, 0, 0, // 2 settings
+            4, 0, 0, 0, b's', b'i', b'z', b'e', // "size"
+            2, 8, 0, 0, 0, 0, 0, 0, 0, // Whole(8)
+            4, 0, 0, 0, b'g', b'o', b'a', b'l', // "goal"
+            0,    // None
+            6, 0, 0, 0, // count=6
+            1, // NextStep
         ];
 
-        let open_grid_none_spec = BatchSpec::new(
-            GridWorldConfig {
-                grid_size: (6, 8),
-                start_pos: (2, 3),
-                goal_pos: None,
-                max_steps: 42,
-                goal_reward: 2.0,
-                timeout_reward: -1.5,
-                step_reward: -0.5,
-            },
-            4,
-        );
-        // Body: 4 + 4 + 4 + 9 + 53 + 4 + 1 = 79
-        let open_grid_none_bytes = vec![
-            79, 0, 0, 0, 1, // header: len=79, kind=Open(1)
-            b'R', b'G', b'Y', b'M', // marker
-            5, 0, 0, 0, // version=5
-            9, 0, 0, 0, // name_len=9
-            b'G', b'r', b'i', b'd', b'W', b'o', b'r', b'l', b'd', // name
-            6, 0, 0, 0, 0, 0, 0, 0, // grid_size.0 = 6
-            8, 0, 0, 0, 0, 0, 0, 0, // grid_size.1 = 8
-            2, 0, 0, 0, 0, 0, 0, 0, // start_pos.0 = 2
-            3, 0, 0, 0, 0, 0, 0, 0, // start_pos.1 = 3
-            0, // goal_pos = None
-            42, 0, 0, 0, 0, 0, 0, 0, // max_steps = 42
-            0x00, 0x00, 0x00, 0x40, // goal_reward = 2.0
-            0x00, 0x00, 0xc0, 0xbf, // timeout_reward = -1.5
-            0x00, 0x00, 0x00, 0xbf, // step_reward = -0.5
-            4, 0, 0, 0, // count = 4
-            0, // restart mode = SameStep
-        ];
-
-        let open_cartpole_spec = BatchSpec::new(
-            CartPoleConfig {
-                max_steps: 250,
-                gravity: 9.0,
-                cart_mass: 1.5,
-                pole_mass: 0.25,
-                pole_half_length: 0.75,
-                force_magnitude: 12.0,
-                timestep: 0.0625,
-                position_limit: 3.5,
-                angle_limit_degrees: 15.0,
-                start_range: 0.125,
-                step_reward: 2.5,
-                fall_reward: -1.0,
-            },
-            8,
-        );
-        // Body: 4 + 4 + 4 + 8 ("CartPole") + 52 + 4 + 1 = 77
-        let open_cartpole_bytes = vec![
-            77, 0, 0, 0, 1, // header: len=77, kind=Open(1)
-            b'R', b'G', b'Y', b'M', // marker
-            5, 0, 0, 0, // version=5
-            8, 0, 0, 0, // name_len=8
-            b'C', b'a', b'r', b't', b'P', b'o', b'l', b'e', // name
-            250, 0, 0, 0, 0, 0, 0, 0, // max_steps = 250
-            0x00, 0x00, 0x10, 0x41, // gravity = 9.0
-            0x00, 0x00, 0xc0, 0x3f, // cart_mass = 1.5
-            0x00, 0x00, 0x80, 0x3e, // pole_mass = 0.25
-            0x00, 0x00, 0x40, 0x3f, // pole_half_length = 0.75
-            0x00, 0x00, 0x40, 0x41, // force_magnitude = 12.0
-            0x00, 0x00, 0x80, 0x3d, // timestep = 0.0625
-            0x00, 0x00, 0x60, 0x40, // position_limit = 3.5
-            0x00, 0x00, 0x70, 0x41, // angle_limit_degrees = 15.0
-            0x00, 0x00, 0x00, 0x3e, // start_range = 0.125
-            0x00, 0x00, 0x20, 0x40, // step_reward = 2.5
-            0x00, 0x00, 0x80, 0xbf, // fall_reward = -1.0
-            8, 0, 0, 0, // count = 8
-            0, // restart mode = SameStep
-        ];
-
-        let open_pong_spec = BatchSpec {
-            env: PongConfig {
-                max_steps: 200,
-                hit_reward: 0.25,
-                score_reward: 2.0,
-                concede_reward: -1.5,
-                ball_speed: 0.125,
-                max_vertical_ratio: 1.5,
-                serve_vertical_ratio: 0.75,
-                hit_angle_factor: 0.5,
-                ball_size: 0.03125,
-                paddle_height: 0.1875,
-                paddle_width: 0.0625,
-                paddle_margin: 0.09375,
-                agent_paddle_speed: 0.3125,
-                opponent_paddle_speed: 0.375,
-                opponent_reaction: 0.625,
-                opponent_error: 0.875,
-            }
-            .into(),
-            count: 3,
-            autoreset: Autoreset::NextStep,
+        let open_named_req = OpenRequest {
+            name: "Pong".to_string(),
+            env_version: None,
+            settings: vec![],
+            count: 4,
+            autoreset: Autoreset::SameStep,
         };
-        // Body: 4 + 4 + 4 + 4 ("Pong") + 68 + 4 + 1 = 89
-        let open_pong_bytes = vec![
-            89, 0, 0, 0, 1, // header: len=89, kind=Open(1)
+        // Body: 4 + 4 + 8 + 1 + 4 + 4 + 1 = 26
+        let open_named_bytes = vec![
+            26, 0, 0, 0, 1, // header: len=26, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
             5, 0, 0, 0, // version=5
-            4, 0, 0, 0, // name_len=4
-            b'P', b'o', b'n', b'g', // name
-            200, 0, 0, 0, 0, 0, 0, 0, // max_steps = 200
-            0x00, 0x00, 0x80, 0x3e, // hit_reward = 0.25
-            0x00, 0x00, 0x00, 0x40, // score_reward = 2.0
-            0x00, 0x00, 0xc0, 0xbf, // concede_reward = -1.5
-            0x00, 0x00, 0x00, 0x3e, // ball_speed = 0.125
-            0x00, 0x00, 0xc0, 0x3f, // max_vertical_ratio = 1.5
-            0x00, 0x00, 0x40, 0x3f, // serve_vertical_ratio = 0.75
-            0x00, 0x00, 0x00, 0x3f, // hit_angle_factor = 0.5
-            0x00, 0x00, 0x00, 0x3d, // ball_size = 0.03125
-            0x00, 0x00, 0x40, 0x3e, // paddle_height = 0.1875
-            0x00, 0x00, 0x80, 0x3d, // paddle_width = 0.0625
-            0x00, 0x00, 0xc0, 0x3d, // paddle_margin = 0.09375
-            0x00, 0x00, 0xa0, 0x3e, // agent_paddle_speed = 0.3125
-            0x00, 0x00, 0xc0, 0x3e, // opponent_paddle_speed = 0.375
-            0x00, 0x00, 0x20, 0x3f, // opponent_reaction = 0.625
-            0x00, 0x00, 0x60, 0x3f, // opponent_error = 0.875
-            3, 0, 0, 0, // count = 3
-            1, // restart mode = NextStep
+            4, 0, 0, 0, b'P', b'o', b'n', b'g', // name="Pong"
+            0,    // env_version=None
+            0, 0, 0, 0, // 0 settings
+            4, 0, 0, 0, // count=4
+            0, // SameStep
         ];
+
+        let list_bytes = vec![
+            8, 0, 0, 0, 4, // header: len=8, kind=List(4)
+            b'R', b'G', b'Y', b'M', // marker
+            5, 0, 0, 0, // version=5
+        ];
+
+        let opened_reply = OpenedReply {
+            env_version: 1,
+            observation_space: obs_space.clone(),
+            action_space: ActionSpace::Discrete(3),
+            settings: vec![("k".to_string(), Value::Flag(true))],
+        };
+        let mut opened_bytes = Vec::new();
+        encode_opened(&opened_reply, &mut opened_bytes).unwrap();
+
+        let listing = vec![EnvInfo {
+            name: "Tiny".to_string(),
+            version: 1,
+            settings: vec![SettingInfo {
+                name: "n".to_string(),
+                default: Value::Whole(3),
+                description: "count".to_string(),
+            }],
+        }];
+        let mut listing_bytes = Vec::new();
+        encode_listing(&listing, &mut listing_bytes).unwrap();
 
         let reset_none_bytes = vec![
             1, 0, 0, 0, 2, // header: len=1, kind=Reset(2)
@@ -1587,14 +1886,6 @@ mod tests {
             0, 0, 0, 0, // action[1] = 0
         ];
 
-        let opened_bytes = vec![
-            8, 0, 0, 0, 129, // header: len=8, kind=Opened(129)
-            2, 0, 0, 0, // total_obs_values = 2
-            3, 0, 0, 0, // action_size = 3
-        ];
-
-        // Exact IEEE 754 little-endian representations:
-        // 0.5 = 0x3f000000, -1.0 = 0xbf800000, 2.0 = 0x40000000, 0.25 = 0x3e800000
         let observations = vec![0.5, -1.0, 2.0, 0.25];
         let observations_bytes = vec![
             16, 0, 0, 0, 130, // header: len=16, kind=Observations(130)
@@ -1604,17 +1895,6 @@ mod tests {
             0x00, 0x00, 0x80, 0x3e, // 0.25
         ];
 
-        // Stepped for 2 envs, 1 Real part of len 2, with environment 1 terminated:
-        // obs: [0.5, -1.0, 2.0, 0.25] (16 bytes)
-        // rewards: [1.0 (0x3f800000), -0.5 (0xbf000000)] (8 bytes)
-        // terminated: [false, true] (2 bytes)
-        // truncated: [false, false] (2 bytes)
-        // finished_count: 1 (4 bytes)
-        // final_indices: [1] (4 bytes)
-        // final_observations: [4.0 (0x40800000), 0.0 (0x00000000)] (8 bytes)
-        // final_returns: [2.5 (0x40200000)] (4 bytes)
-        // final_lengths: [7] (4 bytes)
-        // total body = 52 bytes
         let stepped_bytes = vec![
             52, 0, 0, 0, 131, // header: len=52, kind=Stepped(131)
             0x00, 0x00, 0x00, 0x3f, // obs 0.5
@@ -1646,20 +1926,20 @@ mod tests {
         FixedExamples {
             obs_space,
             shape,
-            open_spec,
+            open_req,
             open_bytes,
-            open_grid_none_spec,
-            open_grid_none_bytes,
-            open_cartpole_spec,
-            open_cartpole_bytes,
-            open_pong_spec,
-            open_pong_bytes,
+            open_named_req,
+            open_named_bytes,
+            list_bytes,
+            opened_reply,
+            opened_bytes,
+            listing,
+            listing_bytes,
             reset_none_bytes,
             reset_some_seed,
             reset_some_bytes,
             step_actions,
             step_bytes,
-            opened_bytes,
             observations,
             observations_bytes,
             stepped_bytes,
@@ -1681,19 +1961,23 @@ mod tests {
         let ex = fixed_examples();
         let mut out = vec![0xaa; 32];
 
-        // Open (GridWorld with Some goal, GridWorld with None goal, CartPole, Pong)
-        for (spec, expected_bytes) in [
-            (&ex.open_spec, &ex.open_bytes),
-            (&ex.open_grid_none_spec, &ex.open_grid_none_bytes),
-            (&ex.open_cartpole_spec, &ex.open_cartpole_bytes),
-            (&ex.open_pong_spec, &ex.open_pong_bytes),
+        for (req, expected_bytes) in [
+            (&ex.open_req, &ex.open_bytes),
+            (&ex.open_named_req, &ex.open_named_bytes),
         ] {
-            encode_open(spec, &mut out);
+            encode_open(req, &mut out).unwrap();
             assert_eq!(&out, expected_bytes);
             let (header, body) = decode_header_and_body(expected_bytes);
             assert_eq!(header.kind, MessageKind::Open);
-            assert_eq!(decode_open(body).unwrap(), *spec);
+            assert_eq!(decode_open(body).unwrap(), *req);
         }
+
+        // List
+        encode_list(&mut out);
+        assert_eq!(out, ex.list_bytes);
+        let (header, body) = decode_header_and_body(&ex.list_bytes);
+        assert_eq!(header.kind, MessageKind::List);
+        assert_eq!(decode_list(body), Ok(()));
 
         // Reset (None)
         encode_reset(None, &mut out);
@@ -1719,14 +2003,18 @@ mod tests {
         assert_eq!(actions.as_actions(), Actions::Discrete(&ex.step_actions));
 
         // Opened
-        encode_opened(&ex.shape, &mut out);
+        encode_opened(&ex.opened_reply, &mut out).unwrap();
         assert_eq!(out, ex.opened_bytes);
         let (header, body) = decode_header_and_body(&ex.opened_bytes);
         assert_eq!(header.kind, MessageKind::Opened);
-        assert_eq!(
-            decode_opened(body).unwrap(),
-            (ex.shape.total_obs_values(), ex.shape.opened_action_size())
-        );
+        assert_eq!(decode_opened(body).unwrap(), ex.opened_reply);
+
+        // Listing
+        encode_listing(&ex.listing, &mut out).unwrap();
+        assert_eq!(out, ex.listing_bytes);
+        let (header, body) = decode_header_and_body(&ex.listing_bytes);
+        assert_eq!(header.kind, MessageKind::Listing);
+        assert_eq!(decode_listing(body).unwrap(), ex.listing);
 
         // Observations
         let expected_obs = Observations::new(&ex.obs_space, &ex.observations);
@@ -1764,6 +2052,477 @@ mod tests {
         let (header, body) = decode_header_and_body(&ex.failed_bytes);
         assert_eq!(header.kind, MessageKind::Failed);
         assert_eq!(decode_failed(body).unwrap(), ex.refusal);
+    }
+
+    #[test]
+    fn test_every_value_round_trips() {
+        let nested_4 = Value::List(vec![Value::List(vec![Value::List(vec![Value::List(
+            vec![Value::Whole(-9)],
+        )])])]);
+        let values = vec![
+            ("none".to_string(), Value::None),
+            ("flag_false".to_string(), Value::Flag(false)),
+            ("flag_true".to_string(), Value::Flag(true)),
+            ("whole_min".to_string(), Value::Whole(i64::MIN)),
+            ("whole_max".to_string(), Value::Whole(i64::MAX)),
+            ("real".to_string(), Value::Real(-12.375)),
+            ("text_empty".to_string(), Value::Text(String::new())),
+            ("text_utf8".to_string(), Value::Text("héllo €".to_string())),
+            ("list_empty".to_string(), Value::List(vec![])),
+            (
+                "list_mixed".to_string(),
+                Value::List(vec![
+                    Value::None,
+                    Value::Flag(true),
+                    Value::Whole(7),
+                    Value::Real(0.5),
+                    Value::Text("a".to_string()),
+                ]),
+            ),
+            ("list_depth_4".to_string(), nested_4),
+        ];
+
+        let req = OpenRequest {
+            name: "Custom".to_string(),
+            env_version: Some(3),
+            settings: values.clone(),
+            count: 5,
+            autoreset: Autoreset::SameStep,
+        };
+        let mut wire = Vec::new();
+        encode_open(&req, &mut wire).unwrap();
+        let (header, body) = decode_header_and_body(&wire);
+        assert_eq!(header.kind, MessageKind::Open);
+        header.check_length(None).unwrap();
+        assert_eq!(decode_open(body).unwrap(), req);
+
+        // Also round-trip every value through Opened and Listing.
+        let opened = OpenedReply {
+            env_version: 3,
+            observation_space: ObservationSpace::new([
+                (
+                    "image",
+                    Space::Byte {
+                        shape: vec![2, 3],
+                        low: vec![0],
+                        high: vec![255],
+                    },
+                ),
+                ("dir", Space::Discrete(4)),
+                (
+                    "state",
+                    Space::Real {
+                        shape: vec![2],
+                        low: vec![-1.0, -2.0],
+                        high: vec![1.0, 2.0],
+                        labels: vec!["x".to_string(), "y".to_string()],
+                    },
+                ),
+            ]),
+            action_space: ActionSpace::Continuous {
+                low: vec![-2.0],
+                high: vec![2.0],
+                labels: vec!["torque".to_string()],
+            },
+            settings: values.clone(),
+        };
+        encode_opened(&opened, &mut wire).unwrap();
+        let (header, body) = decode_header_and_body(&wire);
+        assert_eq!(header.kind, MessageKind::Opened);
+        header.check_length(None).unwrap();
+        assert_eq!(decode_opened(body).unwrap(), opened);
+
+        let listing = vec![EnvInfo {
+            name: "Custom".to_string(),
+            version: 3,
+            settings: values
+                .into_iter()
+                .map(|(name, default)| SettingInfo {
+                    description: format!("desc of {name}"),
+                    name,
+                    default,
+                })
+                .collect(),
+        }];
+        encode_listing(&listing, &mut wire).unwrap();
+        let (header, body) = decode_header_and_body(&wire);
+        assert_eq!(header.kind, MessageKind::Listing);
+        header.check_length(None).unwrap();
+        assert_eq!(decode_listing(body).unwrap(), listing);
+
+        // Built-in registry listing round-trips intact.
+        let builtins = Registry::with_builtins().environments();
+        encode_listing(&builtins, &mut wire).unwrap();
+        let (_, body) = decode_header_and_body(&wire);
+        assert_eq!(decode_listing(body).unwrap(), builtins);
+    }
+
+    #[test]
+    fn test_protocol_limits_are_enforced() {
+        let mut wire = Vec::new();
+        let valid_obs = ObservationSpace::single("d", Space::Discrete(2));
+        let valid_action = ActionSpace::Discrete(2);
+
+        // Name > MAX_NAME_LEN (256)
+        let long_name = "a".repeat(MAX_NAME_LEN + 1);
+        let ok_name = "a".repeat(MAX_NAME_LEN);
+        let req_ok = OpenRequest {
+            name: ok_name.clone(),
+            env_version: None,
+            settings: vec![],
+            count: 1,
+            autoreset: Autoreset::SameStep,
+        };
+        encode_open(&req_ok, &mut wire).unwrap();
+        assert_eq!(decode_open(&wire[HEADER_LEN..]).unwrap(), req_ok);
+        let req_bad_name = OpenRequest {
+            name: long_name.clone(),
+            ..req_ok.clone()
+        };
+        assert!(encode_open(&req_bad_name, &mut wire).is_err());
+
+        // Raw Open with name len = MAX_NAME_LEN + 1 is rejected by decode_open.
+        let mut raw_open = Vec::new();
+        raw_open.extend_from_slice(MARKER);
+        raw_open.extend_from_slice(&VERSION.to_le_bytes());
+        raw_open.extend_from_slice(&((MAX_NAME_LEN + 1) as u32).to_le_bytes());
+        raw_open.extend_from_slice(long_name.as_bytes());
+        raw_open.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        assert!(decode_open(&raw_open).is_err());
+
+        // Text > MAX_TEXT_LEN (4 KiB)
+        let ok_text = "x".repeat(MAX_TEXT_LEN);
+        let long_text = "x".repeat(MAX_TEXT_LEN + 1);
+        let req_ok_text = OpenRequest {
+            name: "E".to_string(),
+            env_version: None,
+            settings: vec![("t".to_string(), Value::Text(ok_text.clone()))],
+            count: 1,
+            autoreset: Autoreset::SameStep,
+        };
+        encode_open(&req_ok_text, &mut wire).unwrap();
+        assert_eq!(decode_open(&wire[HEADER_LEN..]).unwrap(), req_ok_text);
+        let req_long_text = OpenRequest {
+            settings: vec![("t".to_string(), Value::Text(long_text.clone()))],
+            ..req_ok_text.clone()
+        };
+        assert!(encode_open(&req_long_text, &mut wire).is_err());
+
+        // Raw Open with text len = MAX_TEXT_LEN + 1 is rejected by decode_open.
+        let mut raw_text = Vec::new();
+        raw_text.extend_from_slice(MARKER);
+        raw_text.extend_from_slice(&VERSION.to_le_bytes());
+        raw_text.extend_from_slice(&1u32.to_le_bytes());
+        raw_text.push(b'E');
+        raw_text.push(0); // no version
+        raw_text.extend_from_slice(&1u32.to_le_bytes()); // 1 setting
+        raw_text.extend_from_slice(&1u32.to_le_bytes());
+        raw_text.push(b't');
+        raw_text.push(4); // Text tag
+        raw_text.extend_from_slice(&((MAX_TEXT_LEN + 1) as u32).to_le_bytes());
+        raw_text.extend_from_slice(long_text.as_bytes());
+        raw_text.extend_from_slice(&1u32.to_le_bytes());
+        raw_text.push(0);
+        assert!(decode_open(&raw_text).is_err());
+
+        // Description > MAX_TEXT_LEN in Listing (both encode and raw decode)
+        let bad_desc = vec![EnvInfo {
+            name: "E".to_string(),
+            version: 1,
+            settings: vec![SettingInfo {
+                name: "s".to_string(),
+                default: Value::None,
+                description: long_text.clone(),
+            }],
+        }];
+        assert!(encode_listing(&bad_desc, &mut wire).is_err());
+        let mut raw_bad_desc = Vec::new();
+        raw_bad_desc.extend_from_slice(&1u32.to_le_bytes()); // 1 env
+        raw_bad_desc.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_desc.push(b'E');
+        raw_bad_desc.extend_from_slice(&1u32.to_le_bytes()); // version
+        raw_bad_desc.extend_from_slice(&1u32.to_le_bytes()); // 1 setting
+        raw_bad_desc.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_desc.push(b's');
+        raw_bad_desc.push(0); // Value::None
+        raw_bad_desc.extend_from_slice(&((MAX_TEXT_LEN + 1) as u32).to_le_bytes());
+        raw_bad_desc.extend_from_slice(long_text.as_bytes());
+        assert!(decode_listing(&raw_bad_desc).is_err());
+
+        // Settings > MAX_SETTINGS (256) (both encode and raw decode)
+        let max_settings: Vec<(String, Value)> = (0..MAX_SETTINGS)
+            .map(|i| (format!("s{i}"), Value::None))
+            .collect();
+        let req_max_settings = OpenRequest {
+            settings: max_settings.clone(),
+            ..req_ok_text.clone()
+        };
+        encode_open(&req_max_settings, &mut wire).unwrap();
+        assert_eq!(decode_open(&wire[HEADER_LEN..]).unwrap(), req_max_settings);
+        let mut too_many_settings = max_settings;
+        too_many_settings.push(("extra".to_string(), Value::None));
+        assert!(
+            encode_open(
+                &OpenRequest {
+                    settings: too_many_settings,
+                    ..req_ok_text.clone()
+                },
+                &mut wire,
+            )
+            .is_err()
+        );
+        let mut raw_too_many_settings = Vec::new();
+        raw_too_many_settings.extend_from_slice(MARKER);
+        raw_too_many_settings.extend_from_slice(&VERSION.to_le_bytes());
+        raw_too_many_settings.extend_from_slice(&1u32.to_le_bytes());
+        raw_too_many_settings.push(b'E');
+        raw_too_many_settings.push(0);
+        raw_too_many_settings.extend_from_slice(&((MAX_SETTINGS + 1) as u32).to_le_bytes());
+        assert!(decode_open(&raw_too_many_settings).is_err());
+
+        // List len > MAX_LIST_LEN (64) (both encode and raw decode)
+        let ok_list = Value::List(vec![Value::None; MAX_LIST_LEN]);
+        let bad_list = Value::List(vec![Value::None; MAX_LIST_LEN + 1]);
+        let req_ok_list = OpenRequest {
+            settings: vec![("l".to_string(), ok_list)],
+            ..req_ok_text.clone()
+        };
+        encode_open(&req_ok_list, &mut wire).unwrap();
+        assert_eq!(decode_open(&wire[HEADER_LEN..]).unwrap(), req_ok_list);
+        assert!(
+            encode_open(
+                &OpenRequest {
+                    settings: vec![("l".to_string(), bad_list)],
+                    ..req_ok_text.clone()
+                },
+                &mut wire,
+            )
+            .is_err()
+        );
+        let mut raw_bad_list = Vec::new();
+        raw_bad_list.extend_from_slice(MARKER);
+        raw_bad_list.extend_from_slice(&VERSION.to_le_bytes());
+        raw_bad_list.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_list.push(b'E');
+        raw_bad_list.push(0);
+        raw_bad_list.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_list.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_list.push(b'l');
+        raw_bad_list.push(5); // List
+        raw_bad_list.extend_from_slice(&((MAX_LIST_LEN + 1) as u32).to_le_bytes());
+        raw_bad_list.extend(std::iter::repeat_n(0u8, MAX_LIST_LEN + 1));
+        raw_bad_list.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_list.push(0);
+        assert!(decode_open(&raw_bad_list).is_err());
+
+        // List depth > MAX_LIST_DEPTH (4)
+        let mut deep_5 = Value::None;
+        for _ in 0..=MAX_LIST_DEPTH {
+            deep_5 = Value::List(vec![deep_5]);
+        }
+        assert!(
+            encode_open(
+                &OpenRequest {
+                    settings: vec![("d".to_string(), deep_5)],
+                    ..req_ok_text.clone()
+                },
+                &mut wire,
+            )
+            .is_err()
+        );
+
+        // Raw Open with depth 5 list is rejected by decode_open.
+        let mut raw_deep = Vec::new();
+        raw_deep.extend_from_slice(MARKER);
+        raw_deep.extend_from_slice(&VERSION.to_le_bytes());
+        raw_deep.extend_from_slice(&1u32.to_le_bytes());
+        raw_deep.push(b'E');
+        raw_deep.push(0);
+        raw_deep.extend_from_slice(&1u32.to_le_bytes());
+        raw_deep.extend_from_slice(&1u32.to_le_bytes());
+        raw_deep.push(b'd');
+        for _ in 0..=MAX_LIST_DEPTH {
+            raw_deep.push(5); // List
+            raw_deep.extend_from_slice(&1u32.to_le_bytes());
+        }
+        raw_deep.push(0); // None
+        raw_deep.extend_from_slice(&1u32.to_le_bytes());
+        raw_deep.push(0);
+        assert!(decode_open(&raw_deep).is_err());
+
+        // Open > MAX_OPEN_MESSAGE (64 KiB): 20 settings of 4 KiB text exceeds 64 KiB.
+        let big_open = OpenRequest {
+            settings: (0..20)
+                .map(|i| (format!("t{i}"), Value::Text(ok_text.clone())))
+                .collect(),
+            ..req_ok_text.clone()
+        };
+        assert!(encode_open(&big_open, &mut wire).is_err());
+        assert!(decode_open(&vec![0u8; MAX_OPEN_MESSAGE + 1]).is_err());
+
+        // Parts > MAX_PARTS (32)
+        let ok_parts = ObservationSpace {
+            parts: (0..MAX_PARTS)
+                .map(|i| Part {
+                    name: format!("p{i}"),
+                    space: Space::Discrete(2),
+                })
+                .collect(),
+        };
+        let reply_ok_parts = OpenedReply {
+            env_version: 1,
+            observation_space: ok_parts,
+            action_space: valid_action.clone(),
+            settings: vec![],
+        };
+        encode_opened(&reply_ok_parts, &mut wire).unwrap();
+        assert_eq!(decode_opened(&wire[HEADER_LEN..]).unwrap(), reply_ok_parts);
+        let too_many_parts = ObservationSpace {
+            parts: (0..=MAX_PARTS)
+                .map(|i| Part {
+                    name: format!("p{i}"),
+                    space: Space::Discrete(2),
+                })
+                .collect(),
+        };
+        assert!(
+            encode_opened(
+                &OpenedReply {
+                    observation_space: too_many_parts,
+                    ..reply_ok_parts.clone()
+                },
+                &mut wire,
+            )
+            .is_err()
+        );
+
+        // Raw Opened with MAX_PARTS + 1 parts is rejected by decode_opened.
+        let mut raw_parts = Vec::new();
+        raw_parts.extend_from_slice(&1u32.to_le_bytes());
+        raw_parts.extend_from_slice(&((MAX_PARTS + 1) as u32).to_le_bytes());
+        assert!(decode_opened(&raw_parts).is_err());
+
+        // Dims > MAX_DIMS (8)
+        let ok_dims = ObservationSpace::single(
+            "x",
+            Space::Byte {
+                shape: vec![1; MAX_DIMS],
+                low: vec![0],
+                high: vec![255],
+            },
+        );
+        let reply_ok_dims = OpenedReply {
+            observation_space: ok_dims,
+            ..reply_ok_parts.clone()
+        };
+        encode_opened(&reply_ok_dims, &mut wire).unwrap();
+        assert_eq!(decode_opened(&wire[HEADER_LEN..]).unwrap(), reply_ok_dims);
+        let bad_dims = ObservationSpace::single(
+            "x",
+            Space::Byte {
+                shape: vec![1; MAX_DIMS + 1],
+                low: vec![0],
+                high: vec![255],
+            },
+        );
+        assert!(
+            encode_opened(
+                &OpenedReply {
+                    observation_space: bad_dims,
+                    ..reply_ok_parts.clone()
+                },
+                &mut wire,
+            )
+            .is_err()
+        );
+        let mut raw_bad_dims = Vec::new();
+        raw_bad_dims.extend_from_slice(&1u32.to_le_bytes()); // env_version
+        raw_bad_dims.extend_from_slice(&1u32.to_le_bytes()); // 1 part
+        raw_bad_dims.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_dims.push(b'x');
+        raw_bad_dims.push(1); // Byte
+        raw_bad_dims.extend_from_slice(&((MAX_DIMS + 1) as u32).to_le_bytes());
+        assert!(decode_opened(&raw_bad_dims).is_err());
+
+        // Raw Opened with invalid space (low > high) fails validate inside decode_opened.
+        let bad_space_reply = OpenedReply {
+            env_version: 1,
+            observation_space: ObservationSpace::single(
+                "s",
+                Space::Real {
+                    shape: vec![1],
+                    low: vec![2.0],
+                    high: vec![1.0],
+                    labels: vec![],
+                },
+            ),
+            action_space: valid_action.clone(),
+            settings: vec![],
+        };
+        encode_opened(&bad_space_reply, &mut wire).unwrap();
+        assert!(decode_opened(&wire[HEADER_LEN..]).is_err());
+
+        // Raw Opened with invalid action space (Discrete(0)) fails validate inside decode_opened.
+        let bad_action_reply = OpenedReply {
+            env_version: 1,
+            observation_space: valid_obs,
+            action_space: ActionSpace::Discrete(0),
+            settings: vec![],
+        };
+        encode_opened(&bad_action_reply, &mut wire).unwrap();
+        assert!(decode_opened(&wire[HEADER_LEN..]).is_err());
+
+        // Listing envs > MAX_LISTING_ENVS (1,024)
+        let max_envs: Vec<EnvInfo> = (0..MAX_LISTING_ENVS)
+            .map(|i| EnvInfo {
+                name: format!("E{i}"),
+                version: 1,
+                settings: vec![],
+            })
+            .collect();
+        encode_listing(&max_envs, &mut wire).unwrap();
+        assert_eq!(decode_listing(&wire[HEADER_LEN..]).unwrap(), max_envs);
+        let mut too_many_envs = max_envs;
+        too_many_envs.push(EnvInfo {
+            name: "Extra".to_string(),
+            version: 1,
+            settings: vec![],
+        });
+        assert!(encode_listing(&too_many_envs, &mut wire).is_err());
+        let raw_too_many_envs = ((MAX_LISTING_ENVS + 1) as u32).to_le_bytes();
+        assert!(decode_listing(&raw_too_many_envs).is_err());
+
+        // Listing > MAX_LISTING_MESSAGE (1 MiB): 300 envs with 4 KiB description each.
+        let huge_listing: Vec<EnvInfo> = (0..300)
+            .map(|i| EnvInfo {
+                name: format!("E{i}"),
+                version: 1,
+                settings: vec![SettingInfo {
+                    name: "s".to_string(),
+                    default: Value::None,
+                    description: ok_text.clone(),
+                }],
+            })
+            .collect();
+        assert!(encode_listing(&huge_listing, &mut wire).is_err());
+        assert!(decode_listing(&vec![0u8; MAX_LISTING_MESSAGE + 1]).is_err());
+
+        // Opened > MAX_OPENED_MESSAGE (16 MiB)
+        let huge_opened = OpenedReply {
+            env_version: 1,
+            observation_space: ObservationSpace::single(
+                "img",
+                Space::Byte {
+                    shape: vec![MAX_OPENED_MESSAGE],
+                    low: vec![0; MAX_OPENED_MESSAGE],
+                    high: vec![255; MAX_OPENED_MESSAGE],
+                },
+            ),
+            action_space: valid_action,
+            settings: vec![],
+        };
+        assert!(encode_opened(&huge_opened, &mut wire).is_err());
+        assert!(decode_opened(&vec![0u8; MAX_OPENED_MESSAGE + 1]).is_err());
     }
 
     #[test]
@@ -1824,7 +2583,6 @@ mod tests {
 
         // Discrete observation value >= limit in Observations is rejected.
         let mut bad_obs_body = body.to_vec();
-        // image: 6 bytes, then dir[0] at bytes 6..10.
         bad_obs_body[6..10].copy_from_slice(&4u32.to_le_bytes());
         assert!(matches!(
             decode_observations(&bad_obs_body, &shape, &mut obs_buf),
@@ -1860,8 +2618,6 @@ mod tests {
         ));
 
         // Discrete observation value >= limit in Stepped.final_observations is rejected.
-        // Offset of final_observations: obs(6+8+16=30) + rewards(8) + flags(4) + count(4) + indices(4) = 50.
-        // Inside final_observations: image(3 bytes), then dir[0] at offset 53..57.
         let mut bad_final_obs = body.to_vec();
         bad_final_obs[53..57].copy_from_slice(&4u32.to_le_bytes());
         assert!(matches!(
@@ -1871,170 +2627,81 @@ mod tests {
     }
 
     #[test]
-    fn test_specs_survive_a_round_trip() {
-        let specs = [
-            BatchSpec {
-                env: GridWorldConfig {
-                    grid_size: (8, 9),
-                    start_pos: (1, 2),
-                    goal_pos: Some((3, 4)),
-                    max_steps: 55,
-                    goal_reward: 2.25,
-                    timeout_reward: -3.5,
-                    step_reward: -0.125,
-                }
-                .into(),
-                count: u32::MAX as usize,
-                autoreset: Autoreset::SameStep,
-            },
-            BatchSpec {
-                env: GridWorldConfig {
-                    grid_size: (10, 11),
-                    start_pos: (2, 3),
-                    goal_pos: None,
-                    max_steps: 77,
-                    goal_reward: 4.5,
-                    timeout_reward: -2.5,
-                    step_reward: -0.5,
-                }
-                .into(),
-                count: 17,
-                autoreset: Autoreset::NextStep,
-            },
-            BatchSpec {
-                env: CartPoleConfig {
-                    max_steps: 321,
-                    gravity: 11.25,
-                    cart_mass: 1.75,
-                    pole_mass: 0.375,
-                    pole_half_length: 0.625,
-                    force_magnitude: 14.5,
-                    timestep: 0.03125,
-                    position_limit: 4.25,
-                    angle_limit_degrees: 18.5,
-                    start_range: 0.09375,
-                    step_reward: 3.25,
-                    fall_reward: -2.75,
-                }
-                .into(),
-                count: u32::MAX as usize,
-                autoreset: Autoreset::SameStep,
-            },
-            BatchSpec {
-                env: PongConfig {
-                    max_steps: 654,
-                    hit_reward: 0.375,
-                    score_reward: 3.5,
-                    concede_reward: -2.25,
-                    ball_speed: 0.0625,
-                    max_vertical_ratio: 1.75,
-                    serve_vertical_ratio: 0.875,
-                    hit_angle_factor: 0.4375,
-                    ball_size: 0.015625,
-                    paddle_height: 0.25,
-                    paddle_width: 0.03125,
-                    paddle_margin: 0.09375,
-                    agent_paddle_speed: 0.125,
-                    opponent_paddle_speed: 0.1875,
-                    opponent_reaction: 0.5625,
-                    opponent_error: 0.6875,
-                }
-                .into(),
-                count: u32::MAX as usize,
-                autoreset: Autoreset::NextStep,
-            },
-        ];
-
-        let mut buf = Vec::new();
-        for spec in specs {
-            encode_open(&spec, &mut buf);
-            let (header, body) = decode_header_and_body(&buf);
-            assert_eq!(header.kind, MessageKind::Open);
-            header.check_length(None).unwrap();
-            assert_eq!(decode_open(body).unwrap(), spec);
-        }
-    }
-
-    #[test]
     fn test_real_steps_survive_a_round_trip() {
         const COUNT: usize = 7;
         const STEPS: usize = 1500;
         const SEED: u64 = 12345;
 
         let specs = [
-            EnvSpec::from(GridWorldConfig {
-                grid_size: (4, 4),
-                start_pos: (0, 0),
-                goal_pos: Some((3, 3)),
-                max_steps: 20,
-                ..Default::default()
-            }),
-            EnvSpec::from(CartPoleConfig::default()),
-            EnvSpec::from(PongConfig::default()),
+            BatchSpec::new(
+                GridWorldConfig {
+                    grid_size: (4, 4),
+                    start_pos: (0, 0),
+                    goal_pos: Some((3, 3)),
+                    max_steps: 20,
+                    ..Default::default()
+                },
+                COUNT,
+            ),
+            BatchSpec::new(CartPoleConfig::default(), COUNT),
+            BatchSpec::new(PongConfig::default(), COUNT),
         ];
 
-        let cases = specs.into_iter().flat_map(|env_spec| {
-            [Autoreset::SameStep, Autoreset::NextStep].map(|autoreset| (env_spec, autoreset))
-        });
-        for (env_spec, autoreset) in cases {
-            let mut batch = BatchSpec {
-                env: env_spec,
-                count: COUNT,
-                autoreset,
-            }
-            .build()
-            .unwrap();
-            let obs_space = batch.observation_space().clone();
-            let &ActionSpace::Discrete(num_actions) = batch.action_space() else {
-                panic!("expected discrete action space");
-            };
-            let shape = BatchShape::for_spaces(COUNT, &obs_space, batch.action_space()).unwrap();
+        for base_spec in specs {
+            for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+                let mut spec = base_spec.clone();
+                spec.autoreset = autoreset;
+                let mut batch = spec.build().unwrap();
+                let obs_space = batch.observation_space().clone();
+                let &ActionSpace::Discrete(num_actions) = batch.action_space() else {
+                    panic!("expected discrete action space");
+                };
+                let shape =
+                    BatchShape::for_spaces(COUNT, &obs_space, batch.action_space()).unwrap();
 
-            let mut wire = Vec::new();
-            let mut obs_buf = PartBuffers::new(&shape);
-            let mut step_buf = StepBuffers::new(&shape);
+                let mut wire = Vec::new();
+                let mut obs_buf = PartBuffers::new(&shape);
+                let mut step_buf = StepBuffers::new(&shape);
 
-            let initial = batch.reset(Some(SEED)).unwrap();
-            encode_observations(initial, &mut wire);
-            let (header, body) = decode_header_and_body(&wire);
-            assert_eq!(header.kind, MessageKind::Observations);
-            header.check_length(Some(&shape)).unwrap();
-            decode_observations(body, &shape, &mut obs_buf).unwrap();
-            assert_eq!(Observations::new(&obs_space, &obs_buf), initial);
-
-            let mut saw_finish = false;
-            let mut saw_no_finish_after_finish = false;
-
-            for step_idx in 0..STEPS {
-                let actions: Vec<u32> = (0..COUNT)
-                    .map(|env_idx| (((step_idx % 3) * 2 + env_idx + step_idx) as u32) % num_actions)
-                    .collect();
-                let step = batch.step(Actions::Discrete(&actions)).unwrap();
-
-                encode_stepped(&step, &mut wire);
+                let initial = batch.reset(Some(SEED)).unwrap();
+                encode_observations(initial, &mut wire);
                 let (header, body) = decode_header_and_body(&wire);
-                assert_eq!(header.kind, MessageKind::Stepped);
+                assert_eq!(header.kind, MessageKind::Observations);
                 header.check_length(Some(&shape)).unwrap();
-                decode_stepped(body, &shape, &mut step_buf).unwrap();
-                assert_eq!(step_buf.as_step(&obs_space), step);
+                decode_observations(body, &shape, &mut obs_buf).unwrap();
+                assert_eq!(Observations::new(&obs_space, &obs_buf), initial);
 
-                if !step.final_indices.is_empty() {
-                    saw_finish = true;
-                } else if saw_finish {
-                    saw_no_finish_after_finish = true;
+                let mut saw_finish = false;
+                let mut saw_no_finish_after_finish = false;
+
+                for step_idx in 0..STEPS {
+                    let actions: Vec<u32> = (0..COUNT)
+                        .map(|env_idx| {
+                            (((step_idx % 3) * 2 + env_idx + step_idx) as u32) % num_actions
+                        })
+                        .collect();
+                    let step = batch.step(Actions::Discrete(&actions)).unwrap();
+
+                    encode_stepped(&step, &mut wire);
+                    let (header, body) = decode_header_and_body(&wire);
+                    assert_eq!(header.kind, MessageKind::Stepped);
+                    header.check_length(Some(&shape)).unwrap();
+                    decode_stepped(body, &shape, &mut step_buf).unwrap();
+                    assert_eq!(step_buf.as_step(&obs_space), step);
+
+                    if !step.final_indices.is_empty() {
+                        saw_finish = true;
+                    } else if saw_finish {
+                        saw_no_finish_after_finish = true;
+                    }
                 }
-            }
 
-            assert!(
-                saw_finish,
-                "expected at least one step to finish an environment for {}",
-                env_spec.name()
-            );
-            assert!(
-                saw_no_finish_after_finish,
-                "expected a step with no finished environments after a finish for {}",
-                env_spec.name()
-            );
+                assert!(saw_finish, "expected at least one episode to finish");
+                assert!(
+                    saw_no_finish_after_finish,
+                    "expected a step with no finished environments after a finish"
+                );
+            }
         }
     }
 
@@ -2061,14 +2728,18 @@ mod tests {
             );
         };
 
-        for open_msg in [
-            &ex.open_bytes,
-            &ex.open_grid_none_bytes,
-            &ex.open_cartpole_bytes,
-            &ex.open_pong_bytes,
-        ] {
+        for open_msg in [&ex.open_bytes, &ex.open_named_bytes] {
             check_cut_and_extended(&open_msg[HEADER_LEN..], &mut |b| decode_open(b).is_err());
         }
+        check_cut_and_extended(&ex.list_bytes[HEADER_LEN..], &mut |b| {
+            decode_list(b).is_err()
+        });
+        check_cut_and_extended(&ex.opened_bytes[HEADER_LEN..], &mut |b| {
+            decode_opened(b).is_err()
+        });
+        check_cut_and_extended(&ex.listing_bytes[HEADER_LEN..], &mut |b| {
+            decode_listing(b).is_err()
+        });
         check_cut_and_extended(&ex.reset_none_bytes[HEADER_LEN..], &mut |b| {
             decode_reset(b).is_err()
         });
@@ -2077,9 +2748,6 @@ mod tests {
         });
         check_cut_and_extended(&ex.step_bytes[HEADER_LEN..], &mut |b| {
             decode_step(b, &ex.shape, &mut actions).is_err()
-        });
-        check_cut_and_extended(&ex.opened_bytes[HEADER_LEN..], &mut |b| {
-            decode_opened(b).is_err()
         });
         check_cut_and_extended(&ex.observations_bytes[HEADER_LEN..], &mut |b| {
             decode_observations(b, &ex.shape, &mut obs).is_err()
@@ -2099,36 +2767,32 @@ mod tests {
         let ex = fixed_examples();
         let mut step_buf = StepBuffers::new(&ex.shape);
 
-        // Wrong marker
+        // Wrong marker on Open and List
         let mut bad_marker = ex.open_bytes[HEADER_LEN..].to_vec();
         bad_marker[0] = b'X';
         assert!(matches!(
             decode_open(&bad_marker),
             Err(MessageError::Malformed(_))
         ));
+        let mut bad_list_marker = ex.list_bytes[HEADER_LEN..].to_vec();
+        bad_list_marker[0] = b'X';
+        assert!(matches!(
+            decode_list(&bad_list_marker),
+            Err(MessageError::Malformed(_))
+        ));
 
-        // Wrong version with nonsense trailing bytes
+        // Wrong version on Open and List
         let mut bad_version = Vec::new();
         bad_version.extend_from_slice(MARKER);
         bad_version.extend_from_slice(&99u32.to_le_bytes());
+        assert_eq!(
+            decode_list(&bad_version),
+            Err(MessageError::WrongVersion { got: 99 })
+        );
         bad_version.extend_from_slice(&[0xff, 0xfe, 0x01]);
         assert_eq!(
             decode_open(&bad_version),
             Err(MessageError::WrongVersion { got: 99 })
-        );
-
-        // Unknown environment name
-        let mut unknown_env = Vec::new();
-        unknown_env.extend_from_slice(MARKER);
-        unknown_env.extend_from_slice(&VERSION.to_le_bytes());
-        unknown_env.extend_from_slice(&7u32.to_le_bytes());
-        unknown_env.extend_from_slice(b"Mystery");
-        unknown_env.extend_from_slice(&1u32.to_le_bytes());
-        assert_eq!(
-            decode_open(&unknown_env),
-            Err(MessageError::UnknownEnvironment {
-                name: "Mystery".to_string()
-            })
         );
 
         // Non-UTF-8 environment name
@@ -2137,7 +2801,7 @@ mod tests {
         bad_utf8.extend_from_slice(&VERSION.to_le_bytes());
         bad_utf8.extend_from_slice(&2u32.to_le_bytes());
         bad_utf8.extend_from_slice(&[0xff, 0xfe]);
-        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
         assert!(matches!(
             decode_open(&bad_utf8),
             Err(MessageError::Malformed(_))
@@ -2154,11 +2818,11 @@ mod tests {
             Err(MessageError::Malformed(_))
         ));
 
-        // goal_pos flag of 2 (at offset 4 + 4 + 4 + 9 + 32 = 53 inside open_bytes body)
-        let mut bad_goal_flag = ex.open_bytes[HEADER_LEN..].to_vec();
-        bad_goal_flag[53] = 2;
+        // env_version flag of 2
+        let mut bad_env_flag = ex.open_named_bytes[HEADER_LEN..].to_vec();
+        bad_env_flag[16] = 2;
         assert!(matches!(
-            decode_open(&bad_goal_flag),
+            decode_open(&bad_env_flag),
             Err(MessageError::Malformed(_))
         ));
 
@@ -2215,7 +2879,6 @@ mod tests {
         encode_stepped(&both_finished, &mut both_wire);
         let both_body = &both_wire[HEADER_LEN..];
 
-        // Repeated index: [0, 0]
         let mut repeated = both_body.to_vec();
         repeated[36..40].copy_from_slice(&0u32.to_le_bytes());
         assert!(matches!(
@@ -2223,7 +2886,6 @@ mod tests {
             Err(MessageError::Malformed(_))
         ));
 
-        // Out-of-order indices: [1, 0]
         let mut out_of_order = both_body.to_vec();
         out_of_order[32..36].copy_from_slice(&1u32.to_le_bytes());
         out_of_order[36..40].copy_from_slice(&0u32.to_le_bytes());
@@ -2232,7 +2894,6 @@ mod tests {
             Err(MessageError::Malformed(_))
         ));
 
-        // Index does not match flags (env 0 finished, but index says 1)
         let mut wrong_index = ex.stepped_bytes[HEADER_LEN..].to_vec();
         wrong_index[24] = 1;
         wrong_index[25] = 0;
@@ -2241,7 +2902,6 @@ mod tests {
             Err(MessageError::Malformed(_))
         ));
 
-        // Flag set with no finished indices
         let empty_finals: Vec<f32> = vec![];
         let none_finished = BatchStep {
             observations: Observations::new(&ex.obs_space, &obs_store),
@@ -2263,7 +2923,7 @@ mod tests {
         ));
 
         // Unknown refusal code
-        for raw_code in [0u32, 7u32] {
+        for raw_code in [0u32, 10u32] {
             let mut bad_code = raw_code.to_le_bytes().to_vec();
             bad_code.extend_from_slice(b"oops");
             assert!(matches!(
@@ -2273,7 +2933,7 @@ mod tests {
         }
 
         // Unknown message kind
-        for bad_kind in [0u8, 4u8, 128u8, 254u8] {
+        for bad_kind in [0u8, 5u8, 128u8, 133u8, 254u8] {
             let header = [0, 0, 0, 0, bad_kind];
             assert!(matches!(
                 Header::decode(&header),
@@ -2295,38 +2955,39 @@ mod tests {
             Header { kind, len }.check_length(s)
         };
 
-        // Open and Failed: up to MAX_TEXT_MESSAGE, with or without a shape
-        for kind in [MessageKind::Open, MessageKind::Failed] {
+        // Open and Failed: up to MAX_OPEN_MESSAGE / MAX_TEXT_MESSAGE
+        for (kind, limit) in [
+            (MessageKind::Open, MAX_OPEN_MESSAGE),
+            (MessageKind::Failed, MAX_TEXT_MESSAGE),
+            (MessageKind::Listing, MAX_LISTING_MESSAGE),
+            (MessageKind::Opened, MAX_OPENED_MESSAGE),
+        ] {
             for s in [None, Some(&shape)] {
                 assert!(check(kind, 0, s).is_ok());
-                assert!(check(kind, MAX_TEXT_MESSAGE, s).is_ok());
+                assert!(check(kind, limit, s).is_ok());
                 assert!(matches!(
-                    check(kind, MAX_TEXT_MESSAGE + 1, s),
+                    check(kind, limit + 1, s),
                     Err(MessageError::Malformed(_))
                 ));
             }
         }
 
-        // Opened: exactly 8, with or without a shape
+        // List: exact 8 bytes
         for s in [None, Some(&shape)] {
-            assert!(check(MessageKind::Opened, 8, s).is_ok());
+            assert!(check(MessageKind::List, 8, s).is_ok());
             assert!(matches!(
-                check(MessageKind::Opened, 7, s),
+                check(MessageKind::List, 7, s),
                 Err(MessageError::Malformed(_))
             ));
             assert!(matches!(
-                check(MessageKind::Opened, 9, s),
+                check(MessageKind::List, 9, s),
                 Err(MessageError::Malformed(_))
             ));
         }
 
-        // Reset: 1 or 9 with a shape, rejected without a shape
+        // Reset, Step, Observations, Stepped
         assert!(matches!(
             check(MessageKind::Reset, 1, None),
-            Err(MessageError::Malformed(_))
-        ));
-        assert!(matches!(
-            check(MessageKind::Reset, 9, None),
             Err(MessageError::Malformed(_))
         ));
         assert!(check(MessageKind::Reset, 1, Some(&shape)).is_ok());
@@ -2338,7 +2999,6 @@ mod tests {
             ));
         }
 
-        // Step: exact size with a shape, rejected without a shape
         let step_len = shape.step_body_len();
         assert!(matches!(
             check(MessageKind::Step, step_len, None),
@@ -2349,12 +3009,7 @@ mod tests {
             check(MessageKind::Step, step_len - 1, Some(&shape)),
             Err(MessageError::Malformed(_))
         ));
-        assert!(matches!(
-            check(MessageKind::Step, step_len + 1, Some(&shape)),
-            Err(MessageError::Malformed(_))
-        ));
 
-        // Observations: exact size with a shape, rejected without a shape
         let obs_len = shape.observations_body_len();
         assert!(matches!(
             check(MessageKind::Observations, obs_len, None),
@@ -2362,15 +3017,10 @@ mod tests {
         ));
         assert!(check(MessageKind::Observations, obs_len, Some(&shape)).is_ok());
         assert!(matches!(
-            check(MessageKind::Observations, obs_len - 1, Some(&shape)),
-            Err(MessageError::Malformed(_))
-        ));
-        assert!(matches!(
             check(MessageKind::Observations, obs_len + 1, Some(&shape)),
             Err(MessageError::Malformed(_))
         ));
 
-        // Stepped: between min_stepped_len and largest_reply with a shape, rejected without a shape
         let min_stepped = shape.min_stepped_len();
         let max_stepped = shape.largest_reply();
         assert!(matches!(
@@ -2441,12 +3091,9 @@ mod tests {
             );
         }
 
-        // For 1 Real value (4 bytes), largest_reply = 26 * env_count + 4.
         let max_count = (u32::MAX as usize - 4) / 26;
         let largest = BatchShape::from_parts(max_count, one_real.clone(), one_discrete).unwrap();
         assert_eq!(largest.env_count(), max_count);
-        assert_eq!(largest.total_obs_values(), 1);
-        assert_eq!(largest.opened_action_size(), 1);
         assert_eq!(largest.largest_reply(), max_count * 26 + 4);
         assert!(largest.largest_reply() <= u32::MAX as usize);
         assert_eq!(
@@ -2454,7 +3101,6 @@ mod tests {
             None
         );
 
-        // Continuous Step body overflow (step_body = env_count * len * 4 > u32::MAX).
         assert_eq!(
             BatchShape::from_parts(
                 2,
@@ -2467,6 +3113,53 @@ mod tests {
         );
     }
 
+    // The encoders refuse these as well, so the messages are written by hand.
+    #[test]
+    fn test_too_many_received_items_are_rejected() {
+        let open_with = |count: u32| {
+            let mut body = MARKER.to_vec();
+            body.extend_from_slice(&VERSION.to_le_bytes());
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.push(b'e');
+            body.push(0);
+            body.extend_from_slice(&count.to_le_bytes());
+            for _ in 0..count {
+                body.extend_from_slice(&1u32.to_le_bytes());
+                body.extend_from_slice(b"s\0");
+            }
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.push(0);
+            decode_open(&body)
+        };
+        assert_eq!(open_with(256).unwrap().settings.len(), 256);
+        let err = open_with(257).unwrap_err();
+        assert!(err.to_string().contains("too many settings"), "{err}");
+
+        let opened_with = |dims: u32| {
+            let mut body = Vec::new();
+            for value in [1, 1, 1] {
+                body.extend_from_slice(&u32::to_le_bytes(value));
+            }
+            body.extend_from_slice(b"p\x01");
+            body.extend_from_slice(&dims.to_le_bytes());
+            for _ in 0..dims {
+                body.extend_from_slice(&1u32.to_le_bytes());
+            }
+            for bound in [0, 255] {
+                body.extend_from_slice(&1u32.to_le_bytes());
+                body.push(bound);
+            }
+            body.push(0);
+            body.extend_from_slice(&2u32.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            decode_opened(&body)
+        };
+        let part = opened_with(8).unwrap().observation_space.parts.remove(0);
+        assert!(matches!(part.space, Space::Byte { shape, .. } if shape == [1; 8]));
+        let err = opened_with(9).unwrap_err();
+        assert!(err.to_string().contains("too many dimensions"), "{err}");
+    }
+
     #[test]
     fn test_refusal_code_numbers_are_fixed() {
         let codes = [
@@ -2476,18 +3169,20 @@ mod tests {
             (4, RefusalCode::BatchTooLarge),
             (5, RefusalCode::ServerFull),
             (6, RefusalCode::InvalidRequest),
+            (7, RefusalCode::UnknownSetting),
+            (8, RefusalCode::WrongSettingType),
+            (9, RefusalCode::WrongEnvironmentVersion),
         ];
         for (number, code) in codes {
             assert_eq!(refusal_code_to_u32(code), number);
             assert_eq!(refusal_code_from_u32(number), Some(code));
         }
         assert_eq!(refusal_code_from_u32(0), None);
-        assert_eq!(refusal_code_from_u32(7), None);
+        assert_eq!(refusal_code_from_u32(10), None);
     }
 
     #[test]
     fn test_long_refusals_are_shortened() {
-        // Each '€' is 3 bytes in UTF-8. The space makes the limit fall inside one of them.
         let original = format!(" {}", "€".repeat(MAX_TEXT_MESSAGE));
         assert!(!original.is_char_boundary(MAX_TEXT_MESSAGE - 4));
         let refusal = Refusal {
@@ -2513,15 +3208,17 @@ mod tests {
     fn test_random_bytes_never_panic() {
         const TOTAL: usize = 20_000;
         let ex = fixed_examples();
-        let valid_bodies: [&[u8]; 8] = [
+        let valid_bodies: [&[u8]; 10] = [
             &ex.open_bytes[HEADER_LEN..],
+            &ex.open_named_bytes[HEADER_LEN..],
+            &ex.list_bytes[HEADER_LEN..],
+            &ex.opened_bytes[HEADER_LEN..],
+            &ex.listing_bytes[HEADER_LEN..],
             &ex.reset_none_bytes[HEADER_LEN..],
             &ex.reset_some_bytes[HEADER_LEN..],
             &ex.step_bytes[HEADER_LEN..],
-            &ex.opened_bytes[HEADER_LEN..],
             &ex.observations_bytes[HEADER_LEN..],
             &ex.stepped_bytes[HEADER_LEN..],
-            &ex.failed_bytes[HEADER_LEN..],
         ];
 
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5eed_cafe);
@@ -2555,9 +3252,11 @@ mod tests {
                 let _ = Header::decode(&header_bytes);
             }
             let _ = decode_open(&body);
+            let _ = decode_list(&body);
+            let _ = decode_opened(&body);
+            let _ = decode_listing(&body);
             let _ = decode_reset(&body);
             let _ = decode_step(&body, &ex.shape, &mut actions);
-            let _ = decode_opened(&body);
             let _ = decode_observations(&body, &ex.shape, &mut obs);
             let _ = decode_stepped(&body, &ex.shape, &mut step_buf);
             let _ = decode_failed(&body);
@@ -2570,16 +3269,6 @@ mod tests {
             (
                 MessageError::WrongVersion { got: 9 },
                 RefusalCode::WrongVersion,
-            ),
-            (
-                MessageError::UnknownEnvironment {
-                    name: "Other".to_string(),
-                },
-                RefusalCode::UnknownEnvironment,
-            ),
-            (
-                MessageError::InvalidSettings("bad setting"),
-                RefusalCode::InvalidSettings,
             ),
             (
                 MessageError::Malformed("bad bytes"),

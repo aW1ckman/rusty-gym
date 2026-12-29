@@ -1,6 +1,7 @@
 pub mod cartpole;
 pub mod gridworld;
 pub mod pong;
+pub mod registry;
 pub mod setting;
 pub mod spec;
 

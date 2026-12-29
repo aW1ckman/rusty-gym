@@ -6,6 +6,8 @@ use crate::core::{
     spaces::{ActionSpace, ObservationSpace, Space},
 };
 use crate::envs::setting::{SettingError, check};
+use crate::envs::spec::EnvConfig;
+use crate::settings;
 
 const OBS_LABELS: [&str; 6] = [
     "ball_x",
@@ -16,75 +18,54 @@ const OBS_LABELS: [&str; 6] = [
     "opp_paddle_y",
 ];
 
-/// Settings for a [`Pong`] environment.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PongConfig {
-    /// Maximum steps per episode before truncation. Must be at least 1.
-    pub max_steps: usize,
-    /// Reward given when the agent hits the ball. Must be finite.
-    pub hit_reward: f32,
-    /// Reward given when the agent scores. Must be finite.
-    pub score_reward: f32,
-    /// Reward given when the opponent scores. Must be finite.
-    pub concede_reward: f32,
-    /// Horizontal distance the ball moves in each step, in court widths. Must be above 0 and at
-    /// most 1.
-    pub ball_speed: f32,
-    /// Largest vertical ball speed, as a multiple of `ball_speed`. Must be between 0 and 10.
-    pub max_vertical_ratio: f32,
-    /// Largest vertical speed of a serve, as a multiple of `ball_speed`. Must be between 0 and 10.
-    /// Has no effect above `max_vertical_ratio`.
-    pub serve_vertical_ratio: f32,
-    /// Factor multiplying the vertical hit offset (in court heights) to produce vertical ball
-    /// speed (in court heights per step). Must be finite and at least 0.
-    pub hit_angle_factor: f32,
-    /// Width and height of the square ball, in court units. Must be above 0, and
-    /// `paddle_margin + paddle_width + ball_size` must be below 0.5.
-    pub ball_size: f32,
-    /// Height of both paddles, in court heights. Must be above 0 and at most 1.
-    pub paddle_height: f32,
-    /// Width of both paddles, in court widths. Must be above 0, and
-    /// `paddle_margin + paddle_width + ball_size` must be below 0.5.
-    pub paddle_width: f32,
-    /// Distance from each end wall to the back of its paddle, in court widths. Must be at least 0,
-    /// and `paddle_margin + paddle_width + ball_size` must be below 0.5.
-    pub paddle_margin: f32,
-    /// Vertical distance the agent paddle moves in each step, in court heights. Must be between 0
-    /// and 1.
-    pub agent_paddle_speed: f32,
-    /// Vertical distance the opponent paddle moves in each step, in court heights. Must be between
-    /// 0 and 1.
-    pub opponent_paddle_speed: f32,
-    /// Probability that the scripted opponent reacts on each step, unitless. Must be between 0 and
-    /// 1.
-    pub opponent_reaction: f32,
-    /// Opponent tracking dead zone as a share of the paddle's reach `(paddle_height + ball_size) / 2`.
-    /// Must be finite and at least 0. From 1 upwards, the opponent stands still while reachable
-    /// balls pass, which is allowed and makes it weaker.
-    pub opponent_error: f32,
-}
-
-impl Default for PongConfig {
-    fn default() -> Self {
-        PongConfig {
-            max_steps: 1000,
-            hit_reward: 0.1,
-            score_reward: 1.0,
-            concede_reward: -1.0,
-            ball_speed: 0.025,
-            max_vertical_ratio: 0.8,
-            serve_vertical_ratio: 0.5,
-            hit_angle_factor: 0.1,
-            ball_size: 0.0125,
-            // Simulating: 20px paddle height (240px screen)
-            paddle_height: 20.0 / 240.0,
-            paddle_width: 0.025,
-            paddle_margin: 0.04,
-            agent_paddle_speed: 0.02,
-            opponent_paddle_speed: 0.02,
-            opponent_reaction: 0.4,
-            opponent_error: 0.83478254,
-        }
+settings! {
+    /// Settings for a [`Pong`] environment.
+    #[derive(Copy)]
+    pub struct PongConfig {
+        /// Maximum steps per episode before truncation. Must be at least 1.
+        pub max_steps: usize = 1000,
+        /// Reward given when the agent hits the ball. Must be finite.
+        pub hit_reward: f32 = 0.1,
+        /// Reward given when the agent scores. Must be finite.
+        pub score_reward: f32 = 1.0,
+        /// Reward given when the opponent scores. Must be finite.
+        pub concede_reward: f32 = -1.0,
+        /// Horizontal distance the ball moves in each step, in court widths. Must be above 0 and at
+        /// most 1.
+        pub ball_speed: f32 = 0.025,
+        /// Largest vertical ball speed, as a multiple of `ball_speed`. Must be between 0 and 10.
+        pub max_vertical_ratio: f32 = 0.8,
+        /// Largest vertical speed of a serve, as a multiple of `ball_speed`. Must be between 0 and 10.
+        /// Has no effect above `max_vertical_ratio`.
+        pub serve_vertical_ratio: f32 = 0.5,
+        /// Factor multiplying the vertical hit offset (in court heights) to produce vertical ball
+        /// speed (in court heights per step). Must be finite and at least 0.
+        pub hit_angle_factor: f32 = 0.1,
+        /// Width and height of the square ball, in court units. Must be above 0, and
+        /// `paddle_margin + paddle_width + ball_size` must be below 0.5.
+        pub ball_size: f32 = 0.0125,
+        /// Height of both paddles, in court heights. Must be above 0 and at most 1.
+        // Simulating: 20px paddle height (240px screen)
+        pub paddle_height: f32 = 20.0 / 240.0,
+        /// Width of both paddles, in court widths. Must be above 0, and
+        /// `paddle_margin + paddle_width + ball_size` must be below 0.5.
+        pub paddle_width: f32 = 0.025,
+        /// Distance from each end wall to the back of its paddle, in court widths. Must be at least 0,
+        /// and `paddle_margin + paddle_width + ball_size` must be below 0.5.
+        pub paddle_margin: f32 = 0.04,
+        /// Vertical distance the agent paddle moves in each step, in court heights. Must be between 0
+        /// and 1.
+        pub agent_paddle_speed: f32 = 0.02,
+        /// Vertical distance the opponent paddle moves in each step, in court heights. Must be between
+        /// 0 and 1.
+        pub opponent_paddle_speed: f32 = 0.02,
+        /// Probability that the scripted opponent reacts on each step, unitless. Must be between 0 and
+        /// 1.
+        pub opponent_reaction: f32 = 0.4,
+        /// Opponent tracking dead zone as a share of the paddle's reach `(paddle_height + ball_size) / 2`.
+        /// Must be finite and at least 0. From 1 upwards, the opponent stands still while reachable
+        /// balls pass, which is allowed and makes it weaker.
+        pub opponent_error: f32 = 0.83478254,
     }
 }
 
@@ -164,6 +145,16 @@ impl PongConfig {
             "finite and at least 0",
         )?;
         Ok(())
+    }
+}
+
+impl EnvConfig for PongConfig {
+    const NAME: &'static str = "Pong";
+    const VERSION: u32 = 1;
+    type Env = Pong;
+
+    fn build(&self) -> Result<Self::Env, SettingError> {
+        Pong::new(*self)
     }
 }
 
@@ -1002,9 +993,12 @@ mod tests {
 
     #[test]
     fn test_bad_settings_are_rejected() {
-        let assert_bad = |config: PongConfig, setting, rule| {
-            let expected = SettingError { setting, rule };
-            assert_eq!(config.validate(), Err(expected), "{config:?}");
+        let assert_bad = |config: PongConfig, setting: &str, rule: &str| {
+            let expected = SettingError::Invalid {
+                setting: setting.to_string(),
+                rule: rule.to_string(),
+            };
+            assert_eq!(config.validate(), Err(expected.clone()), "{config:?}");
             assert_eq!(Pong::new(config).err(), Some(expected), "{config:?}");
         };
 
