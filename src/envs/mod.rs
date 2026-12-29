@@ -1,4 +1,5 @@
 pub mod cartpole;
+pub mod check;
 pub mod gridworld;
 pub mod minigrid;
 pub mod pendulum;
@@ -14,6 +15,7 @@ mod tests {
 
     use super::{
         cartpole::{CartPole, CartPoleConfig},
+        check::{check_environment, check_finite_episodes},
         gridworld::{GridWorld, GridWorldConfig},
         minigrid::{
             door_key::{MiniGridDoorKey, MiniGridDoorKeyConfig},
@@ -21,12 +23,17 @@ mod tests {
         },
         pendulum::{Pendulum, PendulumConfig},
         pong::{Pong, PongConfig},
+        registry::Registry,
+        spec::BatchSpec,
+        spec::EnvConfig,
     };
     use crate::core::{
         environment::{Environment, StepError},
-        layout::{ActionKind, Array, Continuous, Discrete, Layout, Observations, PartData},
-        spaces::{ActionSpace, Space},
+        layout::{ActionKind, Array, Continuous, Discrete, Layout},
+        layout::{Actions, PartData},
+        spaces::ActionSpace,
     };
+    use crate::open::{Location, open};
 
     trait TestAction: ActionKind {
         type Owned;
@@ -565,95 +572,6 @@ mod tests {
         all
     }
 
-    fn assert_within_bounds<E: Environment>(env: &E, store: &<E::Observation as Layout>::Store) {
-        let space = env.observation_space();
-        let obs = Observations::new(&space, store);
-        for (part, data) in obs.parts() {
-            match (&part.space, data) {
-                (Space::Real { low, high, .. }, PartData::Real(values)) => {
-                    assert_eq!(values.len(), part.space.len());
-                    for (i, &val) in values.iter().enumerate() {
-                        let lo = if low.len() == 1 { low[0] } else { low[i] };
-                        let hi = if high.len() == 1 { high[0] } else { high[i] };
-                        assert!(val.is_finite(), "{}[{i}] = {val} is not finite", part.name);
-                        assert!(
-                            val >= lo && val <= hi,
-                            "{}[{i}] = {val} outside [{lo}, {hi}]",
-                            part.name
-                        );
-                    }
-                }
-                (Space::Byte { low, high, .. }, PartData::Byte(values)) => {
-                    assert_eq!(values.len(), part.space.len());
-                    for (i, &val) in values.iter().enumerate() {
-                        let lo = if low.len() == 1 { low[0] } else { low[i] };
-                        let hi = if high.len() == 1 { high[0] } else { high[i] };
-                        assert!(
-                            val >= lo && val <= hi,
-                            "{}[{i}] = {val} outside [{lo}, {hi}]",
-                            part.name
-                        );
-                    }
-                }
-                (&Space::Discrete(limit), PartData::Discrete(values)) => {
-                    assert_eq!(values.len(), 1);
-                    assert!(
-                        values[0] < limit,
-                        "{} = {} >= {limit}",
-                        part.name,
-                        values[0]
-                    );
-                }
-                _ => panic!("observation data does not match space for {}", part.name),
-            }
-        }
-    }
-
-    fn check_same_seed_repeats_episode<E>(make: impl Fn() -> E)
-    where
-        E: Environment,
-        E::Action: TestAction,
-        <E::Observation as Layout>::Store: PartialEq + Debug,
-    {
-        let mut used = make();
-        let mut fresh = make();
-        let action_space = used.action_space();
-        let zero = E::Action::valid(&action_space, 0);
-        for seed in 0..5 {
-            // Part of another episode must leave nothing behind.
-            used.reset(Some(seed + 100));
-            let mut done = false;
-            for step in 0..5u32 {
-                if !done {
-                    let action = E::Action::valid(&action_space, step);
-                    let res = used.step(E::Action::borrow(&action)).unwrap();
-                    done = res.terminated || res.truncated;
-                }
-            }
-
-            assert_eq!(used.reset(Some(seed)), fresh.reset(Some(seed)));
-            let mut step = 0u32;
-            loop {
-                let action = E::Action::valid(&action_space, step);
-                let used_res = used.step(E::Action::borrow(&action)).unwrap();
-                let fresh_res = fresh.step(E::Action::borrow(&action)).unwrap();
-                assert_eq!(used_res, fresh_res);
-                if used_res.terminated || used_res.truncated {
-                    break;
-                }
-                step += 1;
-            }
-            assert_eq!(
-                used.step(E::Action::borrow(&zero)),
-                Err(StepError::EpisodeEnded)
-            );
-            assert_eq!(
-                fresh.step(E::Action::borrow(&zero)),
-                Err(StepError::EpisodeEnded)
-            );
-        }
-    }
-
     fn check_different_seeds_differ<E>(make: impl Fn() -> E)
     where
         E: Environment,
@@ -663,139 +581,48 @@ mod tests {
         assert_ne!(env.reset(Some(1)), env.reset(Some(2)));
     }
 
-    fn check_reset_without_seed_continues<E>(make: impl Fn() -> E)
+    fn check_reset_without_seed_carries_on<E>(make: impl Fn() -> E)
     where
         E: Environment,
         <E::Observation as Layout>::Store: PartialEq + Debug,
-    {
-        let mut env_a = make();
-        let mut env_b = make();
-        let first = env_a.reset(Some(1));
-        let second = env_a.reset(None);
-        assert_ne!(first, second);
-        assert_eq!(env_b.reset(Some(1)), first);
-        assert_eq!(env_b.reset(None), second);
-    }
-
-    fn check_invalid_action_changes_nothing<E>(make: impl Fn() -> E)
-    where
-        E: Environment,
-        E::Action: TestAction,
-        <E::Observation as Layout>::Store: PartialEq + Debug,
-    {
-        let mut env_a = make();
-        let mut env_b = make();
-        let action_space = env_a.action_space();
-        let invalids = E::Action::invalid(&action_space);
-        env_a.reset(Some(1));
-        env_b.reset(Some(1));
-
-        for invalid in &invalids {
-            for _ in 0..20 {
-                assert_eq!(
-                    env_a.step(E::Action::borrow(invalid)),
-                    Err(StepError::InvalidAction)
-                );
-            }
-        }
-
-        let mut step = 0u32;
-        loop {
-            let action = E::Action::valid(&action_space, step);
-            let res_a = env_a.step(E::Action::borrow(&action)).unwrap();
-            let res_b = env_b.step(E::Action::borrow(&action)).unwrap();
-            assert_eq!(res_a, res_b);
-            if res_a.terminated || res_a.truncated {
-                break;
-            }
-            step += 1;
-        }
-        assert_eq!(env_a.reset(None), env_b.reset(None));
-    }
-
-    fn check_step_after_end_changes_nothing<E>(make: impl Fn() -> E)
-    where
-        E: Environment,
-        E::Action: TestAction,
-        <E::Observation as Layout>::Store: PartialEq + Debug,
-    {
-        let mut env_a = make();
-        let mut env_b = make();
-        let action_space = env_a.action_space();
-        let zero = E::Action::valid(&action_space, 0);
-        let invalids = E::Action::invalid(&action_space);
-        env_a.reset(Some(1));
-        env_b.reset(Some(1));
-
-        let mut step = 0u32;
-        loop {
-            let action = E::Action::valid(&action_space, step);
-            let res_a = env_a.step(E::Action::borrow(&action)).unwrap();
-            let res_b = env_b.step(E::Action::borrow(&action)).unwrap();
-            assert_eq!(
-                res_a.terminated || res_a.truncated,
-                res_b.terminated || res_b.truncated
-            );
-            if res_a.terminated || res_a.truncated {
-                break;
-            }
-            step += 1;
-        }
-
-        for _ in 0..10 {
-            assert_eq!(
-                env_a.step(E::Action::borrow(&zero)),
-                Err(StepError::EpisodeEnded)
-            );
-        }
-        for invalid in &invalids {
-            assert_eq!(
-                env_a.step(E::Action::borrow(invalid)),
-                Err(StepError::EpisodeEnded)
-            );
-        }
-
-        assert_eq!(env_a.reset(None), env_b.reset(None));
-        assert!(env_a.step(E::Action::borrow(&zero)).is_ok());
-    }
-
-    fn check_observations_stay_within_bounds<E>(make: impl Fn() -> E, seeds: u64)
-    where
-        E: Environment,
-        E::Action: TestAction,
     {
         let mut env = make();
-        let action_space = env.action_space();
-        for seed in 0..seeds {
-            let obs = env.reset(Some(seed));
-            assert_within_bounds(&env, &obs);
-
-            let mut step = 0u32;
-            loop {
-                let action = E::Action::valid(&action_space, step);
-                let res = env.step(E::Action::borrow(&action)).unwrap();
-                assert!(
-                    res.reward.is_finite(),
-                    "reward {} is not finite",
-                    res.reward
-                );
-                assert_within_bounds(&env, &res.observation);
-                if res.terminated || res.truncated {
-                    break;
-                }
-                step += 1;
-            }
-        }
+        let first = env.reset(Some(1));
+        assert_ne!(env.reset(None), first);
     }
 
-    fn check_spaces_match_types<E: Environment>(env: &E) {
-        let obs_space = env.observation_space();
-        let action_space = env.action_space();
-        assert_eq!(obs_space.validate(), Ok(()));
-        assert_eq!(action_space.validate(), Ok(()));
-        let part_spaces: Vec<Space> = obs_space.parts.iter().map(|p| p.space.clone()).collect();
-        assert!(E::Observation::matches(&part_spaces));
-        assert!(E::Action::matches(&action_space));
+    /// The shared rules give actions of the right length, so wrong lengths are tried here.
+    fn check_wrong_action_length_changes_nothing<E>(make: impl Fn() -> E)
+    where
+        E: Environment<Action = Continuous>,
+        <E::Observation as Layout>::Store: PartialEq + Debug,
+    {
+        let mut tried = make();
+        let mut twin = make();
+        let space = tried.action_space();
+        let wrong = [vec![], vec![0.0; space.len() + 1]];
+        tried.reset(Some(1));
+        twin.reset(Some(1));
+        for action in &wrong {
+            for _ in 0..20 {
+                assert_eq!(tried.step(action), Err(StepError::InvalidAction));
+            }
+        }
+
+        let mut step = 0u32;
+        loop {
+            let action = Continuous::valid(&space, step);
+            let result = tried.step(&action).unwrap();
+            assert_eq!(result, twin.step(&action).unwrap());
+            if result.terminated || result.truncated {
+                break;
+            }
+            step += 1;
+        }
+        for action in &wrong {
+            assert_eq!(tried.step(action), Err(StepError::EpisodeEnded));
+        }
+        assert_eq!(tried.reset(None), twin.reset(None));
     }
 
     fn check_failed_step_leaves_buffer_alone<E>(make: impl Fn() -> E)
@@ -860,26 +687,65 @@ mod tests {
         E::Observation::assert_wrong_lengths_panic(&make);
     }
 
+    #[track_caller]
+    fn check_shared_rules<C: EnvConfig + Debug>(configs: Vec<C>) {
+        for config in configs {
+            if let Err(err) = check_environment(&config) {
+                panic!("{config:?}: {err}");
+            }
+        }
+    }
+
     #[test]
-    fn test_same_seed_repeats_episode() {
-        for cfg in gridworld_all() {
-            check_same_seed_repeats_episode(|| GridWorld::new(cfg).unwrap());
+    fn test_gridworld_keeps_the_shared_rules() {
+        check_shared_rules(gridworld_all());
+    }
+
+    #[test]
+    fn test_cartpole_keeps_the_shared_rules() {
+        check_shared_rules(cartpole_all());
+    }
+
+    #[test]
+    fn test_pong_keeps_the_shared_rules() {
+        check_shared_rules(pong_all());
+    }
+
+    #[test]
+    fn test_pendulum_keeps_the_shared_rules() {
+        check_shared_rules(pendulum_all());
+    }
+
+    #[test]
+    fn test_minigrid_keeps_the_shared_rules() {
+        check_shared_rules(minigrid_empty_all());
+        check_shared_rules(minigrid_doorkey_all());
+    }
+
+    #[track_caller]
+    fn check_finite<C: EnvConfig + Debug>(configs: Vec<C>, seeds: u64) {
+        for config in configs {
+            if let Err(err) = check_finite_episodes(&config, seeds) {
+                panic!("{config:?}: {err}");
+            }
         }
-        for cfg in cartpole_all() {
-            check_same_seed_repeats_episode(|| CartPole::new(cfg).unwrap());
-        }
-        for cfg in pong_all() {
-            check_same_seed_repeats_episode(|| Pong::new(cfg).unwrap());
-        }
-        for cfg in pendulum_all() {
-            check_same_seed_repeats_episode(|| Pendulum::new(cfg).unwrap());
-        }
-        for cfg in minigrid_empty_all() {
-            check_same_seed_repeats_episode(|| MiniGridEmpty::new(cfg).unwrap());
-        }
-        for cfg in minigrid_doorkey_all() {
-            check_same_seed_repeats_episode(|| MiniGridDoorKey::new(cfg).unwrap());
-        }
+    }
+
+    #[test]
+    fn test_observations_stay_finite_over_many_seeds() {
+        check_finite(vec![GridWorldConfig::default()], 50);
+        check_finite(vec![CartPoleConfig::default()], 50);
+        check_finite(vec![PongConfig::default()], 50);
+        check_finite(vec![PendulumConfig::default()], 50);
+        check_finite(vec![MiniGridEmptyConfig::default()], 20);
+        check_finite(vec![MiniGridDoorKeyConfig::default()], 20);
+
+        check_finite(gridworld_unusual(), 5);
+        check_finite(cartpole_unusual(), 5);
+        check_finite(pong_unusual(), 5);
+        check_finite(pendulum_unusual(), 5);
+        check_finite(minigrid_empty_unusual(), 5);
+        check_finite(minigrid_doorkey_unusual(), 5);
     }
 
     #[test]
@@ -898,112 +764,24 @@ mod tests {
     }
 
     #[test]
-    fn test_reset_without_seed_continues() {
-        check_reset_without_seed_continues(CartPole::default);
-        check_reset_without_seed_continues(Pong::default);
-        check_reset_without_seed_continues(Pendulum::default);
-        check_reset_without_seed_continues(|| {
+    fn test_reset_without_seed_carries_on() {
+        check_reset_without_seed_carries_on(CartPole::default);
+        check_reset_without_seed_carries_on(Pong::default);
+        check_reset_without_seed_carries_on(Pendulum::default);
+        check_reset_without_seed_carries_on(|| {
             MiniGridEmpty::new(MiniGridEmptyConfig {
                 random_start: true,
                 ..Default::default()
             })
             .unwrap()
         });
-        check_reset_without_seed_continues(MiniGridDoorKey::default);
+        check_reset_without_seed_carries_on(MiniGridDoorKey::default);
     }
 
     #[test]
-    fn test_invalid_action_changes_nothing() {
-        for cfg in gridworld_all() {
-            check_invalid_action_changes_nothing(|| GridWorld::new(cfg).unwrap());
-        }
-        for cfg in cartpole_all() {
-            check_invalid_action_changes_nothing(|| CartPole::new(cfg).unwrap());
-        }
-        for cfg in pong_all() {
-            check_invalid_action_changes_nothing(|| Pong::new(cfg).unwrap());
-        }
+    fn test_wrong_action_length_changes_nothing() {
         for cfg in pendulum_all() {
-            check_invalid_action_changes_nothing(|| Pendulum::new(cfg).unwrap());
-        }
-        for cfg in minigrid_empty_all() {
-            check_invalid_action_changes_nothing(|| MiniGridEmpty::new(cfg).unwrap());
-        }
-        for cfg in minigrid_doorkey_all() {
-            check_invalid_action_changes_nothing(|| MiniGridDoorKey::new(cfg).unwrap());
-        }
-    }
-
-    #[test]
-    fn test_step_after_end_changes_nothing() {
-        for cfg in gridworld_all() {
-            check_step_after_end_changes_nothing(|| GridWorld::new(cfg).unwrap());
-        }
-        for cfg in cartpole_all() {
-            check_step_after_end_changes_nothing(|| CartPole::new(cfg).unwrap());
-        }
-        for cfg in pong_all() {
-            check_step_after_end_changes_nothing(|| Pong::new(cfg).unwrap());
-        }
-        for cfg in pendulum_all() {
-            check_step_after_end_changes_nothing(|| Pendulum::new(cfg).unwrap());
-        }
-        for cfg in minigrid_empty_all() {
-            check_step_after_end_changes_nothing(|| MiniGridEmpty::new(cfg).unwrap());
-        }
-        for cfg in minigrid_doorkey_all() {
-            check_step_after_end_changes_nothing(|| MiniGridDoorKey::new(cfg).unwrap());
-        }
-    }
-
-    #[test]
-    fn test_observations_stay_within_bounds() {
-        check_observations_stay_within_bounds(GridWorld::default, 50);
-        check_observations_stay_within_bounds(CartPole::default, 50);
-        check_observations_stay_within_bounds(Pong::default, 50);
-        check_observations_stay_within_bounds(Pendulum::default, 50);
-        check_observations_stay_within_bounds(MiniGridEmpty::default, 20);
-        check_observations_stay_within_bounds(MiniGridDoorKey::default, 20);
-
-        for cfg in gridworld_unusual() {
-            check_observations_stay_within_bounds(|| GridWorld::new(cfg).unwrap(), 5);
-        }
-        for cfg in cartpole_unusual() {
-            check_observations_stay_within_bounds(|| CartPole::new(cfg).unwrap(), 5);
-        }
-        for cfg in pong_unusual() {
-            check_observations_stay_within_bounds(|| Pong::new(cfg).unwrap(), 5);
-        }
-        for cfg in pendulum_unusual() {
-            check_observations_stay_within_bounds(|| Pendulum::new(cfg).unwrap(), 5);
-        }
-        for cfg in minigrid_empty_unusual() {
-            check_observations_stay_within_bounds(|| MiniGridEmpty::new(cfg).unwrap(), 5);
-        }
-        for cfg in minigrid_doorkey_unusual() {
-            check_observations_stay_within_bounds(|| MiniGridDoorKey::new(cfg).unwrap(), 5);
-        }
-    }
-
-    #[test]
-    fn test_spaces_are_valid_and_match_types() {
-        for cfg in gridworld_all() {
-            check_spaces_match_types(&GridWorld::new(cfg).unwrap());
-        }
-        for cfg in cartpole_all() {
-            check_spaces_match_types(&CartPole::new(cfg).unwrap());
-        }
-        for cfg in pong_all() {
-            check_spaces_match_types(&Pong::new(cfg).unwrap());
-        }
-        for cfg in pendulum_all() {
-            check_spaces_match_types(&Pendulum::new(cfg).unwrap());
-        }
-        for cfg in minigrid_empty_all() {
-            check_spaces_match_types(&MiniGridEmpty::new(cfg).unwrap());
-        }
-        for cfg in minigrid_doorkey_all() {
-            check_spaces_match_types(&MiniGridDoorKey::new(cfg).unwrap());
+            check_wrong_action_length_changes_nothing(|| Pendulum::new(cfg).unwrap());
         }
     }
 
@@ -1037,5 +815,65 @@ mod tests {
         check_wrong_buffer_length_panics(Pendulum::default);
         check_wrong_buffer_length_panics(MiniGridEmpty::default);
         check_wrong_buffer_length_panics(MiniGridDoorKey::default);
+    }
+
+    // A client that names no version trusts the server's episodes, so a change to them has to show
+    // in the version. The sums are compared loosely, because `sin` and `cos` differ slightly
+    // between platforms.
+    #[test]
+    fn test_changed_episodes_need_a_new_version() {
+        let expected = [
+            ("CartPole", 1, 5017.017),
+            ("GridWorld", 1, 2802.988),
+            ("MiniGridDoorKey", 1, 503905.750),
+            ("MiniGridEmpty", 1, 1612903.750),
+            ("Pendulum", 1, -43677.379),
+            ("Pong", 1, 12875.829),
+        ];
+        let environments = Registry::with_builtins().environments();
+        assert_eq!(environments.len(), expected.len());
+        let mut changed = Vec::new();
+        for (env, (name, version, sum)) in environments.iter().zip(expected) {
+            assert_eq!((env.name.as_str(), env.version), (name, version));
+            let mut batch = open(&BatchSpec::named(name, 8), &Location::InProcess).unwrap();
+            batch.reset(Some(7)).unwrap();
+            let action_space = batch.action_space().clone();
+            let mut actual = 0.0;
+            for t in 0..60 {
+                let choices: Vec<u32> = (0..8).map(|i| (t * 5 + t / 3 + i * 3) % 7).collect();
+                let discrete: Vec<u32>;
+                let continuous: Vec<f32>;
+                let actions = match action_space {
+                    ActionSpace::Discrete(limit) => {
+                        discrete = choices.iter().map(|c| c % limit).collect();
+                        Actions::Discrete(&discrete)
+                    }
+                    ActionSpace::Continuous { .. } => {
+                        continuous = choices.iter().map(|&c| c as f32 * 0.5 - 1.5).collect();
+                        Actions::Continuous(&continuous)
+                    }
+                };
+                let step = batch.step(actions).unwrap();
+                let mut add = |value: f64, place: usize| {
+                    actual += value * ((place % 13) as f64 + f64::from(t) * 0.25);
+                };
+                for (_, data) in step.observations.parts() {
+                    match data {
+                        PartData::Real(v) => (0..).zip(v).for_each(|(i, &x)| add(x.into(), i)),
+                        PartData::Byte(v) => (0..).zip(v).for_each(|(i, &x)| add(x.into(), i)),
+                        PartData::Discrete(v) => (0..).zip(v).for_each(|(i, &x)| add(x.into(), i)),
+                    }
+                }
+                (0..).zip(step.rewards).for_each(|(i, &x)| add(x.into(), i));
+            }
+            if (actual - sum).abs() > 1e-3 * sum.abs().max(1.0) {
+                changed.push(format!("{name} gives {actual:.3} instead of {sum}"));
+            }
+        }
+        assert!(
+            changed.is_empty(),
+            "episodes changed: {changed:?}; if you meant this, raise the VERSION of each \
+             environment and update this test"
+        );
     }
 }

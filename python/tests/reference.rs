@@ -8,9 +8,18 @@ use std::{
 };
 
 use rusty_gym::{
-    core::{batch::Autoreset, layout::Actions, spaces::ActionSpace},
+    core::{
+        batch::Autoreset,
+        layout::{Actions, Observations, PartData},
+        spaces::ActionSpace,
+    },
     envs::{
-        cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig, spec::BatchSpec,
+        cartpole::CartPoleConfig,
+        gridworld::GridWorldConfig,
+        minigrid::{door_key::MiniGridDoorKeyConfig, empty::MiniGridEmptyConfig},
+        pendulum::PendulumConfig,
+        pong::PongConfig,
+        spec::BatchSpec,
     },
 };
 
@@ -59,6 +68,50 @@ fn main() -> Result<(), Box<dyn Error>> {
             },
             COUNT,
         ),
+        ("Pendulum", false) => BatchSpec::new(
+            PendulumConfig {
+                max_steps: 50,
+                ..Default::default()
+            },
+            COUNT,
+        ),
+        ("Pendulum", true) => BatchSpec::new(
+            PendulumConfig {
+                gravity: 12.0,
+                ..Default::default()
+            },
+            COUNT,
+        ),
+        ("MiniGridEmpty", false) => BatchSpec::new(
+            MiniGridEmptyConfig {
+                size: 5,
+                max_steps: Some(30),
+                ..Default::default()
+            },
+            COUNT,
+        ),
+        ("MiniGridEmpty", true) => BatchSpec::new(
+            MiniGridEmptyConfig {
+                max_steps: Some(25),
+                ..Default::default()
+            },
+            COUNT,
+        ),
+        ("MiniGridDoorKey", false) => BatchSpec::new(
+            MiniGridDoorKeyConfig {
+                size: 5,
+                max_steps: Some(40),
+                ..Default::default()
+            },
+            COUNT,
+        ),
+        ("MiniGridDoorKey", true) => BatchSpec::new(
+            MiniGridDoorKeyConfig {
+                max_steps: Some(35),
+                ..Default::default()
+            },
+            COUNT,
+        ),
         (other, _) => return Err(format!("unknown environment {other}").into()),
     };
     spec.autoreset = match args[1].as_str() {
@@ -67,33 +120,66 @@ fn main() -> Result<(), Box<dyn Error>> {
         other => return Err(format!("unknown restart mode {other}").into()),
     };
     let mut batch = spec.build()?;
-    let &ActionSpace::Discrete(action_count) = batch.action_space() else {
-        return Err("expected a discrete action space".into());
-    };
+    let action_space = batch.action_space().clone();
 
     let mut out = Vec::new();
-    write_floats(&mut out, batch.reset(Some(SEED))?.f32("state"));
+    write_observations(&mut out, batch.reset(Some(SEED))?);
     for step_idx in 0..STEPS {
-        let actions: Vec<u32> = (0..COUNT)
-            .map(|env_idx| ((step_idx * 2 + step_idx / 7 + env_idx) as u32) % action_count)
-            .collect();
-        let step = batch.step(Actions::Discrete(&actions))?;
-        write_floats(&mut out, step.observations.f32("state"));
+        let numbers = (0..COUNT).map(|env_idx| step_idx * 2 + step_idx / 7 + env_idx);
+        let (mut discrete, mut continuous) = (Vec::new(), Vec::new());
+        let actions = match &action_space {
+            &ActionSpace::Discrete(limit) => {
+                discrete.extend(numbers.map(|number| number as u32 % limit));
+                Actions::Discrete(&discrete)
+            }
+            ActionSpace::Continuous { low, .. } => {
+                // The same halves as `fixed_actions` in conftest.py.
+                for number in numbers {
+                    continuous.extend(
+                        (0..low.len()).map(|value| (((number + value) % 9) as f32 - 4.0) * 0.5),
+                    );
+                }
+                Actions::Continuous(&continuous)
+            }
+            _ => return Err("unknown kind of action space".into()),
+        };
+        let step = batch.step(actions)?;
+        write_observations(&mut out, step.observations);
         write_floats(&mut out, step.rewards);
         out.extend(step.terminated.iter().map(|&flag| u8::from(flag)));
         out.extend(step.truncated.iter().map(|&flag| u8::from(flag)));
         for &index in step.final_indices {
             out.extend_from_slice(&(index as i64).to_ne_bytes());
         }
-        write_floats(&mut out, step.final_observations.f32("state"));
+        write_observations(&mut out, step.final_observations);
         write_floats(&mut out, step.final_returns);
         for &length in step.final_lengths {
             out.extend_from_slice(&i64::from(length).to_ne_bytes());
         }
     }
-    write_floats(&mut out, batch.reset(None)?.f32("state"));
+    write_observations(&mut out, batch.reset(None)?);
     io::stdout().write_all(&out)?;
     Ok(())
+}
+
+/// Writes every part in order, in the bytes of the NumPy type that Python gives it.
+fn write_observations(out: &mut Vec<u8>, observations: Observations<'_>) {
+    for (part, data) in observations.parts() {
+        match data {
+            PartData::Real(values) => write_floats(out, values),
+            PartData::Byte(values) => out.extend_from_slice(values),
+            // NumPy holds discrete values as int64.
+            PartData::Discrete(values) => {
+                for &value in values {
+                    out.extend_from_slice(&i64::from(value).to_ne_bytes());
+                }
+            }
+            _ => panic!(
+                "part {:?} has a type that this program cannot write",
+                part.name
+            ),
+        }
+    }
 }
 
 fn write_floats(out: &mut Vec<u8>, values: &[f32]) {

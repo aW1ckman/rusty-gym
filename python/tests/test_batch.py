@@ -4,7 +4,13 @@ import threading
 
 import numpy as np
 import pytest
-from conftest import CHANGED_SETTINGS, SETTINGS, run_reference_program
+from conftest import (
+    CHANGED_SETTINGS,
+    SETTINGS,
+    fixed_actions,
+    parts,
+    run_reference_program,
+)
 from rusty_gym import Batch, EnvInfo, Space, environments
 
 ENVS = list(SETTINGS)
@@ -51,28 +57,57 @@ NON_DEFAULT_SETTINGS = {
         "opponent_reaction": 0.6,
         "opponent_error": 0.5,
     },
+    "Pendulum": {
+        "max_steps": 150,
+        "gravity": 9.5,
+        "mass": 1.5,
+        "length": 0.75,
+        "timestep": 0.02,
+        "max_torque": 1.5,
+        "max_speed": 6.0,
+        "start_angle": 1.5,
+        "start_speed": 0.5,
+        "angle_cost": 2.0,
+        "speed_cost": 0.25,
+        "torque_cost": 0.002,
+    },
+    "MiniGridEmpty": {
+        "size": 6,
+        "max_steps": 40,
+        "view_size": 5,
+        "random_start": True,
+        "goal_reward": 2.5,
+        "step_penalty": 0.5,
+    },
+    "MiniGridDoorKey": {
+        "size": 6,
+        "max_steps": 50,
+        "view_size": 5,
+        "goal_reward": 2.5,
+        "step_penalty": 0.5,
+    },
 }
 
 
 def run_reference(batch, count):
     # The count, seed and actions repeat those in reference.rs.
-    results = [batch.reset(seed=42)]
+    results = parts(batch.reset(seed=42))
     finished = 0
     for step_idx in range(600):
-        actions = (step_idx * 2 + step_idx // 7 + np.arange(count)) % batch.action_space.n
-        step = batch.step(actions)
+        numbers = step_idx * 2 + step_idx // 7 + np.arange(count)
+        step = batch.step(fixed_actions(batch.action_space, numbers))
         results += [
-            step.observations,
+            *parts(step.observations),
             step.rewards,
             step.terminated,
             step.truncated,
             step.final_indices,
-            step.final_observations,
+            *parts(step.final_observations),
             step.final_returns,
             step.final_lengths,
         ]
         finished += len(step.final_indices)
-    results.append(batch.reset())
+    results += parts(batch.reset())
     return b"".join(array.tobytes() for array in results), finished
 
 
@@ -105,7 +140,9 @@ def test_changed_setting_matches_rust(env, address):
 def test_every_environment_opens_with_no_settings(env, address):
     with Batch(env, 2, address=address) as batch:
         observations = batch.reset(seed=1)
-        assert observations.shape == (2, *batch.observation_space.shape)
+        spaces = parts(batch.observation_space)
+        for array, space in zip(parts(observations), spaces, strict=True):
+            assert (array.shape, array.dtype) == ((2, *space.shape), space.dtype)
         assert batch.settings
 
 
@@ -907,8 +944,8 @@ def test_episode_totals_match_running_sums(env, autoreset, address):
     finished_total = 0
 
     for step_idx in range(500):
-        actions = (step_idx * 3 + np.arange(count)) % batch.action_space.n
-        step = batch.step(actions)
+        numbers = step_idx * 3 + np.arange(count)
+        step = batch.step(fixed_actions(batch.action_space, numbers))
         active = np.ones(count, dtype=bool)
         active[skip] = False
 
@@ -937,8 +974,8 @@ def test_episode_totals_match_running_sums(env, autoreset, address):
     skip = np.empty(0, dtype=np.int64)
     saw_finish = False
     for step_idx in range(500):
-        actions = (step_idx + np.arange(count)) % batch.action_space.n
-        step = batch.step(actions)
+        numbers = step_idx + np.arange(count)
+        step = batch.step(fixed_actions(batch.action_space, numbers))
         active = np.ones(count, dtype=bool)
         active[skip] = False
         running_returns[active] += step.rewards[active].astype(np.float64)
