@@ -330,7 +330,7 @@ mod tests {
         environment::{StepError, StepOutcome},
         spaces::Space,
     };
-    use crate::envs::spec::EnvSpec;
+    use crate::envs::{cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig};
     use crate::remote::{
         client::{RemoteBatch, RemoteConfig},
         protocol::{
@@ -355,11 +355,7 @@ mod tests {
 
     fn open_raw_cartpole(addr: SocketAddr, count: usize) -> (Connection, BatchShape) {
         let mut conn = raw_connect(addr);
-        let spec = BatchSpec {
-            env: EnvSpec::CartPole,
-            count,
-            autoreset: Autoreset::SameStep,
-        };
+        let spec = BatchSpec::new(CartPoleConfig::default(), count);
         let mut out = Vec::new();
         let mut body = Vec::new();
         encode_open(&spec, &mut out);
@@ -415,11 +411,7 @@ mod tests {
         addr: SocketAddr,
         count: usize,
     ) -> Result<RemoteBatch, ConnectionError> {
-        let spec = BatchSpec {
-            env: EnvSpec::CartPole,
-            count,
-            autoreset: Autoreset::SameStep,
-        };
+        let spec = BatchSpec::new(CartPoleConfig::default(), count);
         let first = spec.validate().unwrap();
         let config = RemoteConfig {
             address: addr.to_string(),
@@ -443,14 +435,7 @@ mod tests {
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_open(
-                &BatchSpec {
-                    env: EnvSpec::CartPole,
-                    count: 2,
-                    autoreset: Autoreset::SameStep,
-                },
-                &mut out,
-            );
+            encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut out);
             let bad_version = VERSION + 1;
             out[9..13].copy_from_slice(&bad_version.to_le_bytes());
             conn.send(&out).unwrap();
@@ -474,25 +459,49 @@ mod tests {
             expect_refusal_and_close(&mut conn, None, RefusalCode::UnknownEnvironment);
         }
 
-        // Bad settings.
-        {
-            let mut conn = raw_connect(addr);
-            let mut out = Vec::new();
-            encode_open(
-                &BatchSpec {
-                    env: EnvSpec::GridWorld {
+        // Bad settings (each environment returns InvalidSettings with the SettingError text).
+        let bad_specs = [
+            (
+                BatchSpec::new(
+                    GridWorldConfig {
                         grid_size: (4, 4),
                         start_pos: (1, 1),
-                        goal_pos: (1, 1),
+                        goal_pos: Some((1, 1)),
                         max_steps: 10,
+                        ..Default::default()
                     },
-                    count: 2,
-                    autoreset: Autoreset::SameStep,
-                },
-                &mut out,
-            );
+                    2,
+                ),
+                "goal_pos must be different from start_pos",
+            ),
+            (
+                BatchSpec::new(
+                    CartPoleConfig {
+                        gravity: f32::NAN,
+                        ..Default::default()
+                    },
+                    2,
+                ),
+                "gravity must be between 0 and 100",
+            ),
+            (
+                BatchSpec::new(
+                    PongConfig {
+                        ball_size: 0.0,
+                        ..Default::default()
+                    },
+                    2,
+                ),
+                "ball_size must be above 0 and below 0.5",
+            ),
+        ];
+        for (spec, expected_message) in bad_specs {
+            let mut conn = raw_connect(addr);
+            let mut out = Vec::new();
+            encode_open(&spec, &mut out);
             conn.send(&out).unwrap();
-            expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidSettings);
+            let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidSettings);
+            assert_eq!(refusal.message, expected_message);
         }
 
         // Step before Open.
@@ -508,14 +517,7 @@ mod tests {
         {
             let (mut conn, shape) = open_raw_cartpole(addr, 2);
             let mut out = Vec::new();
-            encode_open(
-                &BatchSpec {
-                    env: EnvSpec::CartPole,
-                    count: 2,
-                    autoreset: Autoreset::SameStep,
-                },
-                &mut out,
-            );
+            encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut out);
             conn.send(&out).unwrap();
             expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::InvalidRequest);
         }
@@ -579,14 +581,7 @@ mod tests {
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_open(
-                &BatchSpec {
-                    env: EnvSpec::CartPole,
-                    count: 5,
-                    autoreset: Autoreset::SameStep,
-                },
-                &mut out,
-            );
+            encode_open(&BatchSpec::new(CartPoleConfig::default(), 5), &mut out);
             conn.send(&out).unwrap();
             let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::BatchTooLarge);
             assert!(refusal.message.contains('4'));
@@ -596,14 +591,7 @@ mod tests {
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_open(
-                &BatchSpec {
-                    env: EnvSpec::CartPole,
-                    count: 3,
-                    autoreset: Autoreset::SameStep,
-                },
-                &mut out,
-            );
+            encode_open(&BatchSpec::new(CartPoleConfig::default(), 3), &mut out);
             conn.send(&out).unwrap();
             let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::BatchTooLarge);
             assert!(refusal.message.contains("100"));
@@ -614,14 +602,7 @@ mod tests {
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_open(
-                &BatchSpec {
-                    env: EnvSpec::CartPole,
-                    count: 2,
-                    autoreset: Autoreset::SameStep,
-                },
-                &mut out,
-            );
+            encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut out);
             conn.send(&out).unwrap();
             let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::ServerFull);
             assert!(refusal.message.contains('1'));
@@ -677,14 +658,7 @@ mod tests {
         {
             let mut stream = TcpStream::connect(addr).unwrap();
             let mut open_msg = Vec::new();
-            encode_open(
-                &BatchSpec {
-                    env: EnvSpec::CartPole,
-                    count: 2,
-                    autoreset: Autoreset::SameStep,
-                },
-                &mut open_msg,
-            );
+            encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut open_msg);
             stream.write_all(&open_msg[..open_msg.len() / 2]).unwrap();
             let mut conn = Connection::new(stream, TEST_TIMEOUT).unwrap();
             let mut body = Vec::new();
@@ -700,14 +674,7 @@ mod tests {
                 let stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
                 let mut conn = Connection::new(stream, TEST_TIMEOUT).map_err(|e| e.to_string())?;
                 let mut open_msg = Vec::new();
-                encode_open(
-                    &BatchSpec {
-                        env: EnvSpec::CartPole,
-                        count: 2,
-                        autoreset: Autoreset::SameStep,
-                    },
-                    &mut open_msg,
-                );
+                encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut open_msg);
                 conn.send(&open_msg).map_err(|e| format!("{e:?}"))?;
                 let mut body = Vec::new();
                 match conn.receive(ANY_KIND, None, &mut body) {
@@ -738,11 +705,7 @@ mod tests {
                 let mut conn = Connection::new(stream, TEST_TIMEOUT).map_err(|e| e.to_string())?;
                 let mut open_msg = Vec::new();
                 encode_open(
-                    &BatchSpec {
-                        env: EnvSpec::CartPole,
-                        count: TRICKLE_COUNT,
-                        autoreset: Autoreset::SameStep,
-                    },
+                    &BatchSpec::new(CartPoleConfig::default(), TRICKLE_COUNT),
                     &mut open_msg,
                 );
                 conn.send(&open_msg).map_err(|e| format!("{e:?}"))?;
@@ -889,13 +852,9 @@ mod tests {
             ..ServerConfig::default()
         });
 
-        let mut reference = BatchSpec {
-            env: EnvSpec::CartPole,
-            count: COUNT,
-            autoreset: Autoreset::SameStep,
-        }
-        .build()
-        .unwrap();
+        let mut reference = BatchSpec::new(CartPoleConfig::default(), COUNT)
+            .build()
+            .unwrap();
 
         let (mut conn, shape) = open_raw_cartpole(addr, COUNT);
 

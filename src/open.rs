@@ -73,8 +73,8 @@ mod tests {
         spaces::Space,
     };
     use crate::envs::{
-        gridworld::GridWorldError,
-        spec::{EnvSpec, EnvSpecError},
+        cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig,
+        setting::SettingError, spec::EnvSpec,
     };
     use crate::remote::server::{Server, ServerConfig};
 
@@ -112,14 +112,35 @@ mod tests {
         });
 
         let env_specs = [
-            EnvSpec::GridWorld {
+            EnvSpec::from(GridWorldConfig {
                 grid_size: (4, 5),
                 start_pos: (0, 0),
-                goal_pos: (3, 4),
+                goal_pos: Some((3, 4)),
                 max_steps: 20,
-            },
-            EnvSpec::CartPole,
-            EnvSpec::Pong,
+                goal_reward: 2.5,
+                timeout_reward: -0.5,
+                step_reward: -0.05,
+            }),
+            EnvSpec::from(CartPoleConfig {
+                max_steps: 120,
+                gravity: 12.0,
+                force_magnitude: 15.0,
+                angle_limit_degrees: 15.0,
+                step_reward: 2.0,
+                fall_reward: -1.0,
+                ..Default::default()
+            }),
+            EnvSpec::from(PongConfig {
+                max_steps: 200,
+                hit_reward: 0.25,
+                score_reward: 2.0,
+                concede_reward: -2.0,
+                ball_speed: 0.04,
+                paddle_height: 0.15,
+                opponent_reaction: 0.8,
+                opponent_error: 0.3,
+                ..Default::default()
+            }),
         ];
 
         let specs = env_specs.into_iter().flat_map(|env| {
@@ -205,11 +226,7 @@ mod tests {
             timeout: Duration::from_secs(5),
         });
 
-        let zero = BatchSpec {
-            env: EnvSpec::CartPole,
-            count: 0,
-            autoreset: Autoreset::SameStep,
-        };
+        let zero = BatchSpec::new(CartPoleConfig::default(), 0);
         let local_zero = open(&zero, &Location::InProcess).err().unwrap();
         let remote_zero = open(&zero, &remote_loc).err().unwrap();
         assert_eq!(
@@ -218,23 +235,24 @@ mod tests {
         );
         assert_eq!(local_zero, remote_zero);
 
-        let bad_grid = BatchSpec {
-            env: EnvSpec::GridWorld {
+        let bad_grid = BatchSpec::new(
+            GridWorldConfig {
                 grid_size: (4, 4),
                 start_pos: (1, 1),
-                goal_pos: (1, 1),
+                goal_pos: Some((1, 1)),
                 max_steps: 10,
+                ..Default::default()
             },
-            count: 2,
-            autoreset: Autoreset::SameStep,
-        };
+            2,
+        );
         let local_grid = open(&bad_grid, &Location::InProcess).err().unwrap();
         let remote_grid = open(&bad_grid, &remote_loc).err().unwrap();
         assert_eq!(
             local_grid,
-            OpenError::Spec(BatchSpecError::Environment(EnvSpecError::GridWorld(
-                GridWorldError::StartIsGoal,
-            )))
+            OpenError::Spec(BatchSpecError::Environment(SettingError {
+                setting: "goal_pos",
+                rule: "different from start_pos",
+            }))
         );
         assert_eq!(local_grid, remote_grid);
     }
@@ -242,11 +260,7 @@ mod tests {
     #[test]
     fn test_connection_failures_are_reported() {
         let (_guard, refused_addr) = refused_socket();
-        let spec = BatchSpec {
-            env: EnvSpec::CartPole,
-            count: 2,
-            autoreset: Autoreset::SameStep,
-        };
+        let spec = BatchSpec::new(CartPoleConfig::default(), 2);
 
         let refused_loc = Location::Remote(RemoteConfig {
             address: refused_addr.to_string(),
@@ -273,8 +287,10 @@ mod tests {
 
     #[test]
     fn test_open_error_displays_inner_error() {
-        let spec_err =
-            BatchSpecError::Environment(EnvSpecError::GridWorld(GridWorldError::StartIsGoal));
+        let spec_err = BatchSpecError::Environment(SettingError {
+            setting: "goal_pos",
+            rule: "different from start_pos",
+        });
         let open_spec = OpenError::Spec(spec_err);
         assert_eq!(open_spec.to_string(), spec_err.to_string());
         assert!(open_spec.source().is_none());

@@ -10,6 +10,11 @@ CARGO = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
 
 GRID_WORLD = {"grid_size": (4, 5), "start_pos": (0, 1), "goal_pos": (3, 4), "max_steps": 20}
 SETTINGS = {"GridWorld": GRID_WORLD, "CartPole": {}, "Pong": {}}
+CHANGED_SETTINGS = {
+    "GridWorld": {"grid_size": (4, 6)},
+    "CartPole": {"gravity": 12.0},
+    "Pong": {"ball_speed": 0.04},
+}
 
 
 def cargo_run(*args: str) -> list[str]:

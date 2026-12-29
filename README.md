@@ -20,16 +20,12 @@ rusty-gym = { git = "https://github.com/aW1ckman/rusty-gym" }
 This example steps 1,024 CartPoles for 500 steps, and pushes every cart to the right.
 
 ```rust
-use rusty_gym::core::batch::Autoreset;
-use rusty_gym::envs::spec::{BatchSpec, EnvSpec};
+use rusty_gym::envs::cartpole::CartPoleConfig;
+use rusty_gym::envs::spec::BatchSpec;
 use rusty_gym::open::{Location, open};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let spec = BatchSpec {
-        env: EnvSpec::CartPole,
-        count: 1024,
-        autoreset: Autoreset::SameStep,
-    };
+    let spec = BatchSpec::new(CartPoleConfig::default(), 1024);
     let mut batch = open(&spec, &Location::InProcess)?;
 
     let _first_observations = batch.reset(Some(42))?;
@@ -46,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Observations are one flat slice with a row for each environment. A finished environment restarts within the same step, so `observations` already holds the start of its next episode. The last observation of the old episode is in `final_observations`, and `final_indices` says which environments finished. Use `final_observations` to estimate the value of an episode that was cut off by its step limit.
 
-With `Autoreset::NextStep`, a finished environment waits and restarts on the next step instead. [Restart modes](#restart-modes) explains what that means for training.
+If you set `spec.autoreset` to `Autoreset::NextStep`, a finished environment waits and restarts on the next step instead. [Restart modes](#restart-modes) explains what that means for training.
 
 The same seed and actions repeat a run exactly on the same build and platform.
 
@@ -87,7 +83,37 @@ actions = envs.action_space.sample()
 observations, rewards, terminated, truncated, infos = envs.step(actions)
 ```
 
-GridWorld needs settings, such as `Batch("GridWorld", 64, grid_size=(5, 5), start_pos=(0, 0), goal_pos=(4, 4), max_steps=100)`.
+## Change an environment
+
+Rewards, physics, sizes, speeds and step limits are all settings. Each one has a default, so name only what you want to change.
+
+In Python, pass settings as keywords.
+
+```python
+from rusty_gym import Batch
+
+batch = Batch("Pong", 1024, hit_reward=0.0, opponent_reaction=0.6)
+print(batch.settings)  # every setting in use, with its value
+copy = Batch("Pong", 1024, **batch.settings)
+```
+
+In Rust, fill in the rest with `..Default::default()`.
+
+```rust
+use rusty_gym::envs::pong::PongConfig;
+use rusty_gym::envs::spec::BatchSpec;
+
+let spec = BatchSpec::new(
+    PongConfig {
+        hit_reward: 0.0,
+        opponent_reaction: 0.6,
+        ..Default::default()
+    },
+    1024,
+);
+```
+
+The settings apply to every environment in the batch and stay the same while it is open. They work the same way on a server. A value that cannot work is refused with a message that says what is allowed. [The settings design](docs/architecture/settings.md) lists every setting with its default and range.
 
 ## Restart modes
 
@@ -157,17 +183,13 @@ cargo run --release
 It listens on `127.0.0.1:7450`, which only the same machine can reach. To use the server from the example above, change only the location.
 
 ```rust,no_run
-use rusty_gym::core::batch::Autoreset;
-use rusty_gym::envs::spec::{BatchSpec, EnvSpec};
+use rusty_gym::envs::cartpole::CartPoleConfig;
+use rusty_gym::envs::spec::BatchSpec;
 use rusty_gym::open::{Location, open};
 use rusty_gym::remote::client::RemoteConfig;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let spec = BatchSpec {
-        env: EnvSpec::CartPole,
-        count: 1024,
-        autoreset: Autoreset::SameStep,
-    };
+    let spec = BatchSpec::new(CartPoleConfig::default(), 1024);
     let location = Location::Remote(RemoteConfig::new("127.0.0.1:7450"));
     let mut batch = open(&spec, &location)?;
 
