@@ -155,10 +155,12 @@ def test_bad_arguments_are_rejected():
 
 
 def test_connection_settings_reach_the_batch():
-    # The port is taken but nobody listens, so connecting fails at once.
-    with socket.socket() as taken:
+    # Nobody listens on the near end of a connection, so connecting to it fails at once. macOS
+    # would ignore attempts to reach a port that is only bound.
+    with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as taken:
         taken.bind(("127.0.0.1", 0))
-        with pytest.raises(ConnectionError):
+        taken.connect(listener.getsockname())
+        with pytest.raises(ConnectionError, match="refused"):
             VectorEnv("CartPole", 1, address=f"127.0.0.1:{taken.getsockname()[1]}")
     with pytest.raises(ValueError, match="timeout is -1"):
         VectorEnv("CartPole", 1, timeout=-1.0)
