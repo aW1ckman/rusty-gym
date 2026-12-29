@@ -11,6 +11,9 @@ use crate::envs::{
     spec::{BatchSpec, BatchSpecError, EnvConfig, PreparedBatch, prepare_config},
 };
 use crate::open::OpenError;
+use crate::remote::protocol::{
+    MAX_LIST_DEPTH, MAX_LIST_LEN, MAX_LISTING_MESSAGE, MAX_NAME_LEN, MAX_SETTINGS, MAX_TEXT_LEN,
+};
 
 /// Description of one setting of a registered environment.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,7 +36,14 @@ pub struct EnvInfo {
 #[non_exhaustive]
 pub enum RegistryError {
     EmptyName,
-    DuplicateName { name: String },
+    DuplicateName {
+        name: String,
+    },
+    /// A listing could not carry the environment, so no client could list any.
+    TooLarge {
+        name: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for RegistryError {
@@ -50,6 +60,9 @@ impl fmt::Display for RegistryError {
                     f,
                     "environment {name:?} is already registered; choose a unique name"
                 )
+            }
+            RegistryError::TooLarge { name, reason } => {
+                write!(f, "environment {name:?} is too large to list: {reason}")
             }
         }
     }
@@ -68,30 +81,108 @@ trait Entry: Send + Sync {
 
 struct ConfigEntry<C: EnvConfig>(PhantomData<fn() -> C>);
 
+/// Describes `C` as a listing sends it, with the resolved settings of `config` as the defaults.
+pub(crate) fn describe_env<C: EnvConfig>(config: &C) -> EnvInfo {
+    let descriptions = C::describe();
+    let settings = config
+        .resolved()
+        .list()
+        .into_iter()
+        .map(|(name, default)| {
+            let description = descriptions
+                .iter()
+                .find(|(desc_name, _)| *desc_name == name)
+                .map(|(_, desc)| desc.clone())
+                .unwrap_or_default();
+            SettingInfo {
+                name: name.to_string(),
+                default,
+                description,
+            }
+        })
+        .collect();
+    EnvInfo {
+        name: C::NAME.to_string(),
+        version: C::VERSION,
+        settings,
+    }
+}
+
+/// Says why a listing could not carry `env`, and what to shorten, or returns `None` if it could.
+pub(crate) fn listing_problem(env: &EnvInfo) -> Option<String> {
+    fn length(what: &str, len: usize, limit: usize) -> Result<usize, String> {
+        if len > limit {
+            return Err(format!("{what} has {len} bytes; use at most {limit}"));
+        }
+        // Text is sent after its length.
+        Ok(4 + len)
+    }
+
+    fn value_size(setting: &str, value: &Value, depth: usize) -> Result<usize, String> {
+        Ok(match value {
+            Value::None => 1,
+            Value::Flag(_) => 2,
+            Value::Whole(_) => 9,
+            Value::Real(_) => 5,
+            Value::Text(text) => {
+                let what = format!("the value of setting {setting}");
+                1 + length(&what, text.len(), MAX_TEXT_LEN)?
+            }
+            Value::List(items) => {
+                if depth >= MAX_LIST_DEPTH {
+                    return Err(format!(
+                        "the value of setting {setting} nests lists too deeply; use at most {} levels",
+                        MAX_LIST_DEPTH
+                    ));
+                }
+                if items.len() > MAX_LIST_LEN {
+                    return Err(format!(
+                        "the value of setting {setting} has a list of {} items; use at most {}",
+                        items.len(),
+                        MAX_LIST_LEN
+                    ));
+                }
+                let mut size = 5;
+                for item in items {
+                    size += value_size(setting, item, depth + 1)?;
+                }
+                size
+            }
+        })
+    }
+
+    let size = || -> Result<usize, String> {
+        if env.settings.len() > MAX_SETTINGS {
+            return Err(format!(
+                "there are {} settings; declare at most {}",
+                env.settings.len(),
+                MAX_SETTINGS
+            ));
+        }
+        // The count of environments, then the version and the count of settings.
+        let mut size = 12 + length("the name", env.name.len(), MAX_NAME_LEN)?;
+        for setting in &env.settings {
+            let name = &setting.name;
+            size += length("a setting name", name.len(), MAX_NAME_LEN)?;
+            size += value_size(name, &setting.default, 0)?;
+            let what = format!("the description of setting {name}");
+            size += length(&what, setting.description.len(), MAX_TEXT_LEN)?;
+        }
+        Ok(size)
+    };
+    match size() {
+        Err(problem) => Some(problem),
+        Ok(size) if size > MAX_LISTING_MESSAGE => Some(format!(
+            "its listing takes {size} bytes; shorten the descriptions or defaults to fit {}",
+            MAX_LISTING_MESSAGE
+        )),
+        Ok(_) => None,
+    }
+}
+
 impl<C: EnvConfig> Entry for ConfigEntry<C> {
     fn info(&self) -> EnvInfo {
-        let defaults = C::default().resolved().list();
-        let descriptions = C::describe();
-        let settings = defaults
-            .into_iter()
-            .map(|(name, default)| {
-                let description = descriptions
-                    .iter()
-                    .find(|(desc_name, _)| *desc_name == name)
-                    .map(|(_, desc)| desc.clone())
-                    .unwrap_or_default();
-                SettingInfo {
-                    name: name.to_string(),
-                    default,
-                    description,
-                }
-            })
-            .collect();
-        EnvInfo {
-            name: C::NAME.to_string(),
-            version: C::VERSION,
-            settings,
-        }
+        describe_env(&C::default())
     }
 
     fn version(&self) -> u32 {
@@ -156,13 +247,17 @@ impl Registry {
     }
 
     /// Registers `C` under `C::NAME`.
-    /// Fails with [`RegistryError::EmptyName`] if `C::NAME` is empty or
-    /// [`RegistryError::DuplicateName`] if that name is already registered.
+    /// Fails with [`RegistryError::EmptyName`] if `C::NAME` is empty,
+    /// [`RegistryError::TooLarge`] if a listing could not carry its name, settings, descriptions
+    /// or defaults, or [`RegistryError::DuplicateName`] if that name is already registered.
     pub fn add<C: EnvConfig>(&mut self) -> Result<(), RegistryError> {
         if C::NAME.is_empty() {
             return Err(RegistryError::EmptyName);
         }
         let name = C::NAME.to_string();
+        if let Some(reason) = listing_problem(&describe_env(&C::default())) {
+            return Err(RegistryError::TooLarge { name, reason });
+        }
         if self.entries.contains_key(&name) {
             return Err(RegistryError::DuplicateName { name });
         }
@@ -222,13 +317,20 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::core::{
         environment::{Environment, StepError, StepOutcome},
         layout::{Array, Discrete},
         spaces::{ActionSpace, ObservationSpace, Space},
     };
-    use crate::envs::setting::SettingError;
+    use crate::envs::setting::{SettingError, Settings};
+    use crate::open::{Location, environments};
+    use crate::remote::{
+        client::RemoteConfig,
+        server::{Server, ServerConfig},
+    };
     use crate::settings;
 
     settings! {
@@ -368,5 +470,151 @@ mod tests {
                 known,
             })) if name == "CartPole" && known.is_empty()
         ));
+    }
+
+    const LONG_NAME: &str = match std::str::from_utf8(&[b'n'; MAX_NAME_LEN + 1]) {
+        Ok(name) => name,
+        Err(_) => panic!("the name is ASCII"),
+    };
+
+    settings! {
+        #[derive(Copy)]
+        struct LongNameConfig {
+            pub size: usize = 2,
+        }
+    }
+
+    impl EnvConfig for LongNameConfig {
+        const NAME: &'static str = LONG_NAME;
+        const VERSION: u32 = 1;
+        type Env = DummyEnv;
+
+        fn build(&self) -> Result<Self::Env, SettingError> {
+            Ok(DummyEnv)
+        }
+    }
+
+    /// `COUNT` settings, each with a description of `LEN` bytes.
+    #[derive(Debug, Clone, Default)]
+    struct WordyConfig<const COUNT: usize, const LEN: usize>;
+
+    impl<const COUNT: usize, const LEN: usize> Settings for WordyConfig<COUNT, LEN> {
+        fn list(&self) -> Vec<(&'static str, Value)> {
+            vec![("size", Value::Whole(2)); COUNT]
+        }
+
+        fn describe() -> Vec<(&'static str, String)> {
+            vec![("size", "d".repeat(LEN))]
+        }
+
+        fn set(&mut self, _setting: &str, _value: &Value) -> Result<(), SettingError> {
+            Ok(())
+        }
+    }
+
+    impl<const COUNT: usize, const LEN: usize> EnvConfig for WordyConfig<COUNT, LEN> {
+        const NAME: &'static str = "Wordy";
+        const VERSION: u32 = 1;
+        type Env = DummyEnv;
+
+        fn build(&self) -> Result<Self::Env, SettingError> {
+            Ok(DummyEnv)
+        }
+    }
+
+    fn info(name: &str, default: Value, description: &str) -> EnvInfo {
+        EnvInfo {
+            name: "Env".to_string(),
+            version: 1,
+            settings: vec![SettingInfo {
+                name: name.to_string(),
+                default,
+                description: description.to_string(),
+            }],
+        }
+    }
+
+    #[track_caller]
+    fn assert_too_large<C: EnvConfig>(said: &str) {
+        let mut registry = Registry::new();
+        match registry.add::<C>() {
+            Err(RegistryError::TooLarge { name, reason }) => {
+                assert_eq!(name, C::NAME);
+                assert!(reason.contains(said), "{reason}");
+            }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        assert!(registry.environments().is_empty());
+    }
+
+    #[test]
+    fn test_listing_limits_are_exact() {
+        let name = "n".repeat(MAX_NAME_LEN);
+        let text = "t".repeat(MAX_TEXT_LEN);
+        let list = Value::List(vec![Value::None; MAX_LIST_LEN]);
+        let mut nested = Value::None;
+        for _ in 0..MAX_LIST_DEPTH {
+            nested = Value::List(vec![nested]);
+        }
+        for fits in [
+            info(&name, Value::Text(text.clone()), &text),
+            info("list", list, ""),
+            info("nested", nested.clone(), ""),
+        ] {
+            assert_eq!(listing_problem(&fits), None);
+        }
+
+        let long_name = "n".repeat(MAX_NAME_LEN + 1);
+        let long_text = "t".repeat(MAX_TEXT_LEN + 1);
+        let long_list = Value::List(vec![Value::None; MAX_LIST_LEN + 1]);
+        let mut long_env_name = info("size", Value::None, "");
+        long_env_name.name = long_name.clone();
+        for too_large in [
+            long_env_name,
+            info(&long_name, Value::None, ""),
+            info("text", Value::Text(long_text.clone()), ""),
+            info("description", Value::None, &long_text),
+            info("list", long_list, ""),
+            info("nested", Value::List(vec![nested]), ""),
+        ] {
+            assert!(listing_problem(&too_large).is_some(), "{too_large:?}");
+        }
+    }
+
+    #[test]
+    fn test_add_rejects_what_a_listing_cannot_carry() {
+        assert_too_large::<LongNameConfig>("the name");
+        assert_too_large::<WordyConfig<1, { MAX_TEXT_LEN + 1 }>>("description");
+        assert_too_large::<WordyConfig<{ MAX_SETTINGS + 1 }, 1>>("settings");
+        // Each part fits, but together they do not.
+        assert_too_large::<WordyConfig<{ MAX_SETTINGS }, { MAX_TEXT_LEN }>>("listing");
+    }
+
+    #[test]
+    fn test_largest_accepted_environment_is_listed_by_a_server() {
+        // 255 settings of 4,101 bytes each come within a few thousand bytes of the largest listing.
+        type Largest = WordyConfig<255, { MAX_TEXT_LEN - 16 }>;
+        let size = 12 + 4 + "Wordy".len() + 255 * (8 + 9 + 4 + MAX_TEXT_LEN - 16);
+        assert!(MAX_LISTING_MESSAGE - size < 4096);
+
+        let mut registry = Registry::new();
+        registry.add::<Largest>().unwrap();
+        let server = Server::bind(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                ..Default::default()
+            },
+            registry,
+        )
+        .unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        std::thread::spawn(move || server.run());
+
+        let listed = environments(&Location::Remote(RemoteConfig {
+            address,
+            timeout: Duration::from_secs(10),
+        }))
+        .unwrap();
+        assert_eq!(listed[0].settings.len(), 255);
     }
 }

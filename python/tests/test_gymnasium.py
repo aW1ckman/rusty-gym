@@ -5,7 +5,7 @@ import sys
 import gymnasium
 import numpy as np
 import pytest
-from conftest import SETTINGS
+from conftest import SETTINGS, assert_same_observations, fixed_actions
 from gymnasium.vector import AutoresetMode
 from gymnasium.wrappers import vector as wrappers
 from rusty_gym import Batch
@@ -23,17 +23,18 @@ def test_results_match_the_batch(env, autoreset, address):
     batch = Batch(env, count, **settings)
 
     observations, infos = vector_env.reset(seed=8)
-    np.testing.assert_array_equal(observations, batch.reset(seed=8))
+    assert_same_observations(observations, batch.reset(seed=8))
     assert infos == {}
     assert observations in vector_env.observation_space
 
     finished = 0
     for step_idx in range(500):
-        actions = (step_idx * 2 + step_idx // 5 + np.arange(count)) % batch.action_space.n
+        numbers = step_idx * 2 + step_idx // 5 + np.arange(count)
+        actions = fixed_actions(batch.action_space, numbers)
         assert actions in vector_env.action_space
         observations, rewards, terminated, truncated, infos = vector_env.step(actions)
         expected = batch.step(actions)
-        np.testing.assert_array_equal(observations, expected.observations)
+        assert_same_observations(observations, expected.observations)
         np.testing.assert_array_equal(rewards, expected.rewards)
         np.testing.assert_array_equal(terminated, expected.terminated)
         np.testing.assert_array_equal(truncated, expected.truncated)
@@ -57,7 +58,11 @@ def test_results_match_the_batch(env, autoreset, address):
 
             if autoreset == "same_step":
                 rows = infos["final_obs"][infos["_final_obs"]]
-                np.testing.assert_array_equal(np.stack(rows), expected.final_observations)
+                if isinstance(expected.final_observations, dict):
+                    stacked = {key: np.stack([row[key] for row in rows]) for key in rows[0]}
+                else:
+                    stacked = np.stack(rows)
+                assert_same_observations(stacked, expected.final_observations)
                 np.testing.assert_array_equal(
                     np.flatnonzero(infos["_final_obs"]), expected.final_indices
                 )

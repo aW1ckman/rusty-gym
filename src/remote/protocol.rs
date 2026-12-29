@@ -67,18 +67,18 @@ pub(super) const VERSION: u32 = 5;
 pub(super) const HEADER_LEN: usize = 5;
 pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
 pub(super) const MAX_OPEN_MESSAGE: usize = 64 * 1024;
-pub(super) const MAX_LISTING_MESSAGE: usize = 1024 * 1024;
+pub(crate) const MAX_LISTING_MESSAGE: usize = 1024 * 1024;
 pub(super) const MAX_OPENED_MESSAGE: usize = 16 * 1024 * 1024;
 pub(super) const MAX_CLIENT_REPLY: usize = 1024 * 1024 * 1024;
 
 pub(super) const MAX_PARTS: usize = 32;
 pub(super) const MAX_DIMS: usize = 8;
-pub(super) const MAX_SETTINGS: usize = 256;
+pub(crate) const MAX_SETTINGS: usize = 256;
 pub(super) const MAX_LISTING_ENVS: usize = 1_024;
-pub(super) const MAX_NAME_LEN: usize = 256;
-pub(super) const MAX_TEXT_LEN: usize = 4 * 1024;
-pub(super) const MAX_LIST_LEN: usize = 64;
-pub(super) const MAX_LIST_DEPTH: usize = 4;
+pub(crate) const MAX_NAME_LEN: usize = 256;
+pub(crate) const MAX_TEXT_LEN: usize = 4 * 1024;
+pub(crate) const MAX_LIST_LEN: usize = 64;
+pub(crate) const MAX_LIST_DEPTH: usize = 4;
 
 const LIST_BODY_LEN: usize = 8;
 const MARKER: &[u8; 4] = b"RGYM";

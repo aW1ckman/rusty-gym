@@ -4,6 +4,7 @@ import subprocess
 from functools import cache
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).parents[2]
@@ -11,12 +12,50 @@ ROOT = Path(__file__).parents[2]
 CARGO = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
 
 GRID_WORLD = {"grid_size": (4, 5), "start_pos": (0, 1), "goal_pos": (3, 4), "max_steps": 20}
-SETTINGS = {"GridWorld": GRID_WORLD, "CartPole": {}, "Pong": {}}
+# The settings of the fixed runs, which reference.rs repeats. The step limits are short, so that
+# every environment finishes episodes.
+SETTINGS = {
+    "GridWorld": GRID_WORLD,
+    "CartPole": {},
+    "Pong": {},
+    "Pendulum": {"max_steps": 50},
+    "MiniGridEmpty": {"size": 5, "max_steps": 30},
+    "MiniGridDoorKey": {"size": 5, "max_steps": 40},
+}
 CHANGED_SETTINGS = {
     "GridWorld": {"grid_size": (4, 6)},
     "CartPole": {"gravity": 12.0},
     "Pong": {"ball_speed": 0.04},
+    "Pendulum": {"gravity": 12.0},
+    "MiniGridEmpty": {"max_steps": 25},
+    "MiniGridDoorKey": {"max_steps": 35},
 }
+
+
+def fixed_actions(space, numbers):
+    """Turns a whole number for each environment into an action of `space`.
+
+    Continuous values are halves from -2 to 2, which Rust and Python both hold exactly.
+    reference.rs does the same.
+    """
+    if space.kind == "discrete":
+        return numbers % space.n
+    columns = numbers[:, None] + np.arange(space.shape[0])
+    return ((columns % 9 - 4) * 0.5).astype(np.float32)
+
+
+def parts(observations):
+    """Returns the arrays of an observation in order, whether it has one part or several."""
+    return list(observations.values()) if isinstance(observations, dict) else [observations]
+
+
+def assert_same_observations(actual, expected):
+    """Fails unless two observations have the same parts with the same values."""
+    assert type(actual) is type(expected)
+    if isinstance(expected, dict):
+        assert list(actual) == list(expected)
+    for one, other in zip(parts(actual), parts(expected), strict=True):
+        np.testing.assert_array_equal(one, other)
 
 
 @cache
