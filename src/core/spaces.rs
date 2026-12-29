@@ -52,7 +52,9 @@ impl Space {
         self.len() == 0
     }
 
-    fn validate(&self, part: &str) -> Result<(), SpaceError> {
+    /// Checks that this space has a valid shape, valid bounds and valid labels.
+    /// Fails with a [`SpaceError`] naming `part` and the rule that is broken.
+    pub fn validate(&self, part: &str) -> Result<(), SpaceError> {
         match self {
             Space::Real {
                 shape,

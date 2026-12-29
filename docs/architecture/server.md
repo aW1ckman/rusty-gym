@@ -106,6 +106,7 @@ pub enum BatchError {
     InvalidAction { index: usize, action: u32 },
     NonFiniteAction { index: usize },
     Connection(ConnectionError),
+    EnvironmentFailed { message: String },
 }
 
 pub enum ConnectionError {
@@ -128,7 +129,7 @@ pub enum OpenError {
 }
 ```
 
-`BatchError` covers `reset` and `step` only. `BatchEnv::new` has its own `BatchCreateError`, so that creating a batch in-process can never report a connection error. `SettingError` names the setting that is wrong and the rule it breaks. All of these can be cloned and compared, but `BatchError` cannot be copied, because a refusal carries text.
+`BatchError` covers `reset` and `step` only. `BatchEnv::new` has its own `BatchCreateError`, so that creating a batch in-process can never report a connection error. `EnvironmentFailed` comes only from [environments written in Python](python-environments.md), which a server cannot hold. `SettingError` names the setting that is wrong and the rule it breaks. All of these can be cloned and compared, but `BatchError` cannot be copied, because a refusal carries text.
 
 A mistake by the caller leaves the batch unchanged, in-process or remote. `RemoteBatch` checks the number and range of the actions before it sends them, using the same function as `BatchEnv`, so both give the same error. The server checks again, because it cannot trust its clients.
 

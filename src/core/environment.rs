@@ -75,13 +75,9 @@ pub trait Environment: Send {
     /// `Some(seed)` restarts the random generator so that the episode can be repeated.
     /// `None` carries on with the current generator. Environments without randomness ignore the seed.
     fn reset(&mut self, seed: Option<u64>) -> <Self::Observation as Layout>::Store {
-        let lens: Vec<usize> = self
-            .observation_space()
-            .parts
-            .iter()
-            .map(|part| part.space.len())
-            .collect();
-        let mut observation = Self::Observation::store(1, &lens);
+        let space = self.observation_space();
+        let lens: Vec<usize> = space.parts.iter().map(|part| part.space.len()).collect();
+        let mut observation = Self::Observation::store(1, &space.parts);
         self.reset_into(seed, Self::Observation::row(&mut observation, &lens, 0));
         observation
     }
@@ -93,13 +89,9 @@ pub trait Environment: Send {
         &mut self,
         action: <Self::Action as ActionKind>::Value<'_>,
     ) -> Result<StepResult<<Self::Observation as Layout>::Store>, StepError> {
-        let lens: Vec<usize> = self
-            .observation_space()
-            .parts
-            .iter()
-            .map(|part| part.space.len())
-            .collect();
-        let mut observation = Self::Observation::store(1, &lens);
+        let space = self.observation_space();
+        let lens: Vec<usize> = space.parts.iter().map(|part| part.space.len()).collect();
+        let mut observation = Self::Observation::store(1, &space.parts);
         let outcome = self.step_into(action, Self::Observation::row(&mut observation, &lens, 0))?;
         Ok(StepResult {
             observation,

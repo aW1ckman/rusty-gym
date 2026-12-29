@@ -6,9 +6,8 @@ Python training code can open a batch in its own process or on a server, and use
 
 ## Scope
 
-The bindings wrap the interface in [the server design](server.md) and use its Rust client, so Python has no second copy of the messages. They leave out the following.
+The bindings wrap the interface in [the server design](server.md) and use its Rust client, so Python has no second copy of the messages. [A design of their own](python-environments.md) covers environments written in Python. The bindings leave out the following.
 
-- Environments written in Python
 - `gymnasium.make_vec` and single Gymnasium environments
 - Resetting only some of the environments in a batch
 - Starting a server from Python
@@ -47,6 +46,8 @@ flowchart LR
 |---|---|---|
 | `Batch`, `BatchStep` | `python/src/lib.rs` | Turn NumPy arrays and Python errors into Rust ones and back |
 | `VectorEnv` | `python/py/rusty_gym/gymnasium.py` | Presents a `Batch` as a Gymnasium vector environment |
+| `Space` | `python/src/spaces.rs` | Describes observations and actions, and converts both to NumPy |
+| `Environment` | `python/py/rusty_gym/numba.py`, `python/src/compiled.rs` | Compiles and runs an environment written in Python |
 | Argument checks | `python/src/arguments.rs` | Turn names, settings and time limits into Rust types |
 | Type hints | `python/py/rusty_gym/_native.pyi` | Describe the compiled classes to editors and type checkers |
 | `Autoreset` | `src/core/batch.rs` | Chooses when a finished environment restarts |
@@ -58,7 +59,7 @@ flowchart LR
 class Batch:
     def __init__(
         self,
-        env: str,                       # a name from environments()
+        env: str | Environment,         # a name from environments(), or one written in Python
         count: int,
         *,
         address: str | None = None,     # None runs in-process
@@ -101,6 +102,11 @@ class Space:                            # one part of an observation, or an acti
     high: np.ndarray | None
     labels: list[str]
 
+    # Static methods that create one
+    def real(shape, low, high, *, labels=()) -> Space: ...
+    def byte(shape, low=0, high=255) -> Space: ...
+    def discrete(n) -> Space: ...
+
 
 def environments(*, address: str | None = None, timeout: float = 30.0) -> dict[str, EnvInfo]: ...
 # EnvInfo holds the name, version, default settings and their descriptions
@@ -110,7 +116,7 @@ def environments(*, address: str | None = None, timeout: float = 30.0) -> dict[s
 class VectorEnv(gymnasium.vector.VectorEnv):
     def __init__(
         self,
-        env: str,
+        env: str | Environment,
         num_envs: int,
         *,
         address: str | None = None,
@@ -193,6 +199,7 @@ Two threads cannot use one batch at the same time. The second call raises `Runti
 | Wrong type, or an unknown setting | `TypeError` |
 | Any `ConnectionError` in Rust | `ConnectionError`, with the same message |
 | A closed batch, or one in use by another thread | `RuntimeError` |
+| An exception in an environment written in Python | `RuntimeError`, and the same on later calls |
 | A panic in Rust | `pyo3_runtime.PanicException`, and `RuntimeError` on later calls |
 
 A failed connection ends the batch, and later calls raise the same error, as in Rust. Python's built-in `ConnectionError` is enough while callers only need to open a new batch. If they need to tell a full server from a lost one, a subclass can be added without breaking existing code.
@@ -207,7 +214,7 @@ The bindings are a second crate in a Cargo workspace. The root package stays the
 pip install "rusty-gym[gymnasium] @ git+https://github.com/aW1ckman/rusty-gym"
 ```
 
-Without `[gymnasium]`, only NumPy is installed with it. The package needs Python 3.11 or later, and Gymnasium 1.1 or later for `VectorEnv`. Before version 1.4, Gymnasium's `RecordEpisodeStatistics` miscounts episodes in same-step mode. The same layout can build ready-made packages later. At that point people will upgrade clients and servers at different times, so the exact version match in the messages should be reconsidered.
+Without `[gymnasium]`, only NumPy is installed with it. `[numba]` adds what environments written in Python need. The package needs Python 3.11 or later, and Gymnasium 1.1 or later for `VectorEnv`. Before version 1.4, Gymnasium's `RecordEpisodeStatistics` miscounts episodes in same-step mode. The same layout can build ready-made packages later. At that point people will upgrade clients and servers at different times, so the exact version match in the messages should be reconsidered.
 
 ## Measured cost
 

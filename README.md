@@ -2,7 +2,7 @@
 
 rusty-gym steps large batches of reinforcement learning environments, for people training agents. Training code in Rust or Python uses the same interface whether the environments run inside its own process or on a server. The project is at an early stage, and its interface may still change.
 
-It includes these environments, and you can add your own.
+It includes these environments, and you can add your own in Rust or Python.
 
 - GridWorld, where the agent walks a grid to a goal
 - CartPole, where it balances a pole on a cart
@@ -132,7 +132,7 @@ let spec = BatchSpec::new(
 
 The settings apply to every environment in the batch and stay the same while it is open. They work the same way on a server. A value that cannot work is refused with a message that says what is allowed. [The settings design](docs/architecture/settings.md) lists every setting with its default and range.
 
-## Add your own environment
+## Add your own environment in Rust
 
 An environment is a Rust struct with its settings. This one asks the agent to repeat the number that it sees.
 
@@ -232,9 +232,64 @@ registry.add::<RepeatConfig>()?;
 Server::bind(ServerConfig::default(), registry)?.run()
 ```
 
-Clients open it by name and need none of its code, as in `Batch("Repeat", 1024, address="127.0.0.1:7450", numbers=6)`. From Python, a custom environment always runs on a server, which can be on the same machine.
+Clients open it by name and need none of its code, as in `Batch("Repeat", 1024, address="127.0.0.1:7450", numbers=6)`. From Python, an environment written in Rust always runs on a server, which can be on the same machine.
 
 [examples/maze.rs](examples/maze.rs) is a larger example that also serves itself. Try it with `cargo run --example maze -- serve 127.0.0.1:7450`. [The environments design](docs/architecture/environments.md) explains the choices behind this, and covers images, continuous actions and mixed observations.
+
+## Add your own environment in Python
+
+[Numba](https://numba.pydata.org) compiles an environment written in Python, so it runs at about 60% of the speed of a built-in one. Install it with the package.
+
+```bash
+pip install "rusty-gym[numba] @ git+https://github.com/aW1ckman/rusty-gym"
+```
+
+This is the same environment as above. `state` lists what one environment remembers, and starts at zero in every episode.
+
+```python
+from dataclasses import dataclass
+
+import numpy as np
+from rusty_gym import Batch, Space
+from rusty_gym.numba import Environment, check_environment, integers
+
+
+@dataclass
+class Settings:
+    numbers: int = 4
+    max_steps: int = 10
+
+
+def reset(state, rng, settings, observation):
+    state.shown = integers(rng, 0, settings.numbers)
+    observation[0] = state.shown
+
+
+def step(state, rng, settings, action, observation):
+    reward = 1.0 if action == state.shown else 0.0
+    state.steps += 1
+    state.shown = integers(rng, 0, settings.numbers)
+    observation[0] = state.shown
+    return reward, False, state.steps >= settings.max_steps  # reward, terminated, truncated
+
+
+repeat = Environment(
+    "Repeat",
+    settings=Settings,
+    state=[("shown", np.int64), ("steps", np.int64)],
+    observation_space=lambda settings: Space.discrete(settings.numbers),
+    action_space=lambda settings: Space.discrete(settings.numbers),
+    reset=reset,
+    step=step,
+)
+check_environment(repeat)  # better placed in a test
+batch = Batch(repeat, 1024, numbers=6)
+observations = batch.reset(seed=42)
+```
+
+`VectorEnv` takes it too. `reset` and `step` can use what Numba supports, which is numbers, arrays, loops and most of NumPy's functions. Draw random numbers with `uniform`, `integers` and `normal`, because NumPy's own would not repeat from a seed. The first batch waits while Numba compiles, usually for under a second.
+
+An environment written in Python runs only in the process that defines it, and not on a server. [The Python environments design](docs/architecture/python-environments.md) has an example with a grid, and explains settings, mistakes and speed.
 
 ## Restart modes
 

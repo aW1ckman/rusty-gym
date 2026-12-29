@@ -1,13 +1,35 @@
+from collections.abc import Sequence
 from types import TracebackType
-from typing import Any, Literal, Self, final
+from typing import TYPE_CHECKING, Any, Literal, Self, final
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
+
+if TYPE_CHECKING:
+    from .numba import Environment as NumbaEnvironment
+
+MAX_OBSERVATION_PARTS: int
 
 Observation = NDArray[Any] | dict[str, NDArray[Any]]
 
 @final
 class Space:
+    @staticmethod
+    def real(
+        shape: tuple[int, ...],
+        low: float | ArrayLike,
+        high: float | ArrayLike,
+        *,
+        labels: Sequence[str] = (),
+    ) -> Space: ...
+    @staticmethod
+    def byte(
+        shape: tuple[int, ...],
+        low: int | ArrayLike = 0,
+        high: int | ArrayLike = 255,
+    ) -> Space: ...
+    @staticmethod
+    def discrete(n: int) -> Space: ...
     @property
     def kind(self) -> Literal["real", "byte", "discrete"]: ...
     @property
@@ -22,6 +44,24 @@ class Space:
     def high(self) -> NDArray[Any] | None: ...
     @property
     def labels(self) -> list[str]: ...
+
+@final
+class CompiledEnvironment:
+    def __new__(
+        cls,
+        *,
+        name: str,
+        version: int,
+        reset_address: int,
+        step_address: int,
+        state_size: int,
+        settings_record: bytes,
+        settings: dict[str, Any],
+        observation_parts: list[tuple[str, Space]],
+        action_space: Space,
+        code: object,
+    ) -> Self: ...
+    def broken_rule(self) -> tuple[str, str] | None: ...
 
 @final
 class EnvInfo:
@@ -40,7 +80,7 @@ def environments(*, address: str | None = None, timeout: float = 30.0) -> dict[s
 class Batch:
     def __new__(
         cls,
-        env: str,
+        env: str | NumbaEnvironment,
         count: int,
         *,
         address: str | None = None,

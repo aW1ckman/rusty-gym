@@ -15,7 +15,7 @@ This design adds the following environments, which also test the new parts.
 
 It leaves out the following, and [Room for later changes](#room-for-later-changes) says where each would fit.
 
-- Environments written in Python
+- Environments written in Python, which have [a design of their own](python-environments.md)
 - Whole batches that plug in, such as Atari or a physics engine
 - Settings that differ within a batch, action masks and rendering
 
@@ -134,7 +134,7 @@ rusty_gym.environments(address="127.0.0.1:7450")  # names, versions, settings an
 batch = Batch("Maze", 1024, address="127.0.0.1:7450", size=12)
 ```
 
-`check_environment(&MazeConfig::default())` runs the rules that the built-in environments are tested against. It checks that a seed repeats an episode, that observations stay within their bounds and match the described spaces, and that a failed step changes nothing. It also checks that a server could describe the environment, because names, labels and settings have limits. The built-in environments are tested with the same function.
+`check_environment(&MazeConfig::default())` runs the rules that the built-in environments are tested against. It checks that a seed repeats an episode, that observations stay within their bounds and match the described spaces, and that a failed step changes nothing. It also checks that a server could describe the environment, because names, labels and settings have limits. The built-in environments are tested with the same function. `check_built_environment` runs the rules that need no config.
 
 Some points that an author meets:
 
@@ -146,7 +146,7 @@ Some points that an author meets:
 
 ## Actions and observations
 
-`type Action` is `Discrete`, which gives `step_into` a `u32`, or `Continuous`, which gives it a slice of `f32`. `type Observation` is `Array<f32>`, `Array<u8>`, `Discrete`, or a tuple of them. The environment receives a place to write each part, already split and typed. Using the wrong type is a compile error for the author and never a failure during training. If the described spaces do not match these types, creating the batch fails.
+`type Action` is `Discrete`, which gives `step_into` a `u32`, or `Continuous`, which gives it a slice of `f32`. `type Observation` is `Array<f32>`, `Array<u8>`, `Discrete`, or a tuple of them. Either can also be `Dynamic`, for an environment whose types are known only when it opens, such as one written in Python. The environment receives a place to write each part, already split and typed. Using the wrong type is a compile error for the author and never a failure during training. If the described spaces do not match these types, creating the batch fails.
 
 Each part of an observation has a name, and a space that says what it holds.
 
@@ -267,7 +267,6 @@ An earlier prototype compared a layout as a type with types known only at run ti
 
 | Later change | Where it fits |
 |---|---|
-| Environments written in Python | An entry in a registry inside the Python program, so they need no server. In a test, Numba compiled a CartPole written in Python, and Rust called it through its address at about the speed of a Rust environment |
 | Whole batches, such as Atari | A registry entry produces a `Batch` and not an `Environment`, so an engine that steps many worlds at once can have its own entry. It would report its own totals and restarts. The library must first let other crates create `Observations` and add such an entry, which are both additions |
 | Settings that differ within a batch | Settings have names, so `Open` can say that one of them differs. It needs its own kind of value, because a list already stands for a pair, and `batch.settings` needs a form for it |
 | Action masks | Another named part of the observation, as `Array<u8>`. If masked actions are to be refused, the space must say which part is the mask, and the check that `BatchEnv` and `RemoteBatch` share must know it |

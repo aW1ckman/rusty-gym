@@ -37,7 +37,8 @@ pub trait Batch: Send {
     /// Resets every environment in the batch and returns their first observations.
     /// `Some(seed)` reseeds the batch so that episodes can be repeated. `None` resets each
     /// environment without reseeding it.
-    /// Fails with [`BatchError::Connection`] if the connection fails. A connection error ends the
+    /// Fails with [`BatchError::Connection`] if the connection fails, or
+    /// [`BatchError::EnvironmentFailed`] if an environment's own code fails. Either error ends the
     /// batch, and every later call to `reset` or `step` returns the same error.
     fn reset(&mut self, seed: Option<u64>) -> Result<Observations<'_>, BatchError>;
 
@@ -46,7 +47,8 @@ pub trait Batch: Send {
     /// `action_space()`, or a continuous value that is not finite, leaving every environment
     /// unchanged. Finite continuous values outside their bounds are clamped before reaching any
     /// environment.
-    /// Fails with [`BatchError::Connection`] if the connection fails. A connection error ends the
+    /// Fails with [`BatchError::Connection`] if the connection fails, or
+    /// [`BatchError::EnvironmentFailed`] if an environment's own code fails. Either error ends the
     /// batch, and every later call to `reset` or `step` returns the same error, before checking
     /// `actions`.
     /// Finished environments are recorded in `final_indices`, `final_observations`, `final_returns`
@@ -226,10 +228,23 @@ impl std::error::Error for ConnectionError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchError {
     WrongActionKind,
-    WrongActionCount { expected: usize, got: usize },
-    InvalidAction { index: usize, action: u32 },
-    NonFiniteAction { index: usize },
+    WrongActionCount {
+        expected: usize,
+        got: usize,
+    },
+    InvalidAction {
+        index: usize,
+        action: u32,
+    },
+    NonFiniteAction {
+        index: usize,
+    },
     Connection(ConnectionError),
+    /// The environment's own code failed. Ends the batch, and every later call returns the same
+    /// error.
+    EnvironmentFailed {
+        message: String,
+    },
 }
 
 impl fmt::Display for BatchError {
@@ -260,6 +275,7 @@ impl fmt::Display for BatchError {
                 )
             }
             BatchError::Connection(err) => err.fmt(f),
+            BatchError::EnvironmentFailed { message } => write!(f, "{message}"),
         }
     }
 }
@@ -271,7 +287,8 @@ impl std::error::Error for BatchError {
             BatchError::WrongActionKind
             | BatchError::WrongActionCount { .. }
             | BatchError::InvalidAction { .. }
-            | BatchError::NonFiniteAction { .. } => None,
+            | BatchError::NonFiniteAction { .. }
+            | BatchError::EnvironmentFailed { .. } => None,
         }
     }
 }
@@ -382,8 +399,8 @@ impl<E: Environment> BatchEnv<E> {
             .iter()
             .map(|part| part.space.len())
             .collect();
-        let observations = E::Observation::store(count, &obs_lens);
-        let mut final_observations = E::Observation::store(count, &obs_lens);
+        let observations = E::Observation::store(count, &observation_space.parts);
+        let mut final_observations = E::Observation::store(count, &observation_space.parts);
         E::Observation::clear(&mut final_observations);
         let action_buffer = E::Action::buffer(count, &action_space);
 
@@ -529,7 +546,7 @@ mod tests {
     use super::*;
     use crate::core::{
         environment::{StepError, StepOutcome},
-        layout::{Array, Continuous, Discrete},
+        layout::{Array, Continuous, Discrete, Dynamic, DynamicAction, DynamicRow, PartMut},
     };
     use crate::envs::{
         cartpole::CartPole,
@@ -1440,6 +1457,452 @@ mod tests {
             let wrapped = BatchError::Connection(inner.clone());
             assert_eq!(wrapped.to_string(), inner.to_string());
             assert!(wrapped.source().is_none());
+        }
+
+        let failed = BatchError::EnvironmentFailed {
+            message: "environment failed during step".to_string(),
+        };
+        assert_eq!(failed.to_string(), "environment failed during step");
+        assert!(failed.source().is_none());
+    }
+
+    struct RandomTwoPartCore {
+        rng: Xoshiro256PlusPlus,
+        cells: [u8; 3],
+        phase: u32,
+        steps: u32,
+        limit: u32,
+        done: bool,
+    }
+
+    impl RandomTwoPartCore {
+        fn new() -> Self {
+            let mut core = RandomTwoPartCore {
+                rng: Xoshiro256PlusPlus::seed_from_u64(0),
+                cells: [0; 3],
+                phase: 0,
+                steps: 0,
+                limit: 3,
+                done: false,
+            };
+            core.reset(Some(0));
+            core
+        }
+
+        fn action_space() -> ActionSpace {
+            ActionSpace::Discrete(3)
+        }
+
+        fn observation_space() -> ObservationSpace {
+            ObservationSpace::new([
+                (
+                    "cells",
+                    Space::Byte {
+                        shape: vec![1, 3],
+                        low: vec![0],
+                        high: vec![200],
+                    },
+                ),
+                ("phase", Space::Discrete(4)),
+            ])
+        }
+
+        fn reset(&mut self, seed: Option<u64>) {
+            if let Some(seed) = seed {
+                self.rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+            }
+            self.steps = 0;
+            self.done = false;
+            self.limit = self.rng.random_range(2..=5);
+            for cell in &mut self.cells {
+                *cell = self.rng.random_range(0..=200);
+            }
+            self.phase = self.rng.random_range(0..4);
+        }
+
+        fn step(&mut self, action: u32) -> Result<StepOutcome, StepError> {
+            if self.done {
+                return Err(StepError::EpisodeEnded);
+            }
+            if action >= 3 {
+                return Err(StepError::InvalidAction);
+            }
+            self.steps += 1;
+            let noise: u8 = self.rng.random_range(0..=30);
+            self.cells[0] = (self.cells[0].wrapping_add(noise).wrapping_add(action as u8)) % 201;
+            self.cells[1] = self.rng.random_range(0..=200);
+            self.cells[2] = (self.steps as u8) % 201;
+            self.phase = (self.phase + action + self.rng.random_range(0..4)) % 4;
+            let terminated = self.steps >= self.limit;
+            self.done = terminated;
+            let reward = action as f32 + self.rng.random_range(0..10) as f32 * 0.25;
+            Ok(StepOutcome {
+                reward,
+                terminated,
+                truncated: false,
+            })
+        }
+    }
+
+    struct StaticTwoPart(RandomTwoPartCore);
+    struct DynamicTwoPart(RandomTwoPartCore);
+
+    impl Environment for StaticTwoPart {
+        type Action = Discrete;
+        type Observation = (Array<u8>, Discrete);
+
+        fn action_space(&self) -> ActionSpace {
+            RandomTwoPartCore::action_space()
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            RandomTwoPartCore::observation_space()
+        }
+
+        fn reset_into(&mut self, seed: Option<u64>, (cells, phase): (&mut [u8], &mut u32)) {
+            self.0.reset(seed);
+            cells.copy_from_slice(&self.0.cells);
+            *phase = self.0.phase;
+        }
+
+        fn step_into(
+            &mut self,
+            action: u32,
+            (cells, phase): (&mut [u8], &mut u32),
+        ) -> Result<StepOutcome, StepError> {
+            let outcome = self.0.step(action)?;
+            cells.copy_from_slice(&self.0.cells);
+            *phase = self.0.phase;
+            Ok(outcome)
+        }
+    }
+
+    impl DynamicTwoPart {
+        fn write(&self, mut obs: DynamicRow<'_>) {
+            let PartMut::Byte(cells) = obs.part(0) else {
+                panic!("expected byte part");
+            };
+            cells.copy_from_slice(&self.0.cells);
+            let PartMut::Discrete(phase) = obs.part(1) else {
+                panic!("expected discrete part");
+            };
+            *phase = self.0.phase;
+        }
+    }
+
+    impl Environment for DynamicTwoPart {
+        type Action = Dynamic;
+        type Observation = Dynamic;
+
+        fn action_space(&self) -> ActionSpace {
+            RandomTwoPartCore::action_space()
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            RandomTwoPartCore::observation_space()
+        }
+
+        fn reset_into(&mut self, seed: Option<u64>, obs: DynamicRow<'_>) {
+            self.0.reset(seed);
+            self.write(obs);
+        }
+
+        fn step_into(
+            &mut self,
+            action: DynamicAction<'_>,
+            obs: DynamicRow<'_>,
+        ) -> Result<StepOutcome, StepError> {
+            let DynamicAction::Discrete(action) = action else {
+                return Err(StepError::InvalidAction);
+            };
+            let outcome = self.0.step(action)?;
+            self.write(obs);
+            Ok(outcome)
+        }
+    }
+
+    #[test]
+    fn test_dynamic_discrete_batch_matches_static() {
+        const COUNT: usize = 4;
+        for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+            let mut static_batch = BatchEnv::new(
+                (0..COUNT)
+                    .map(|_| StaticTwoPart(RandomTwoPartCore::new()))
+                    .collect(),
+                autoreset,
+            )
+            .unwrap();
+            let mut dynamic_batch = BatchEnv::new(
+                (0..COUNT)
+                    .map(|_| DynamicTwoPart(RandomTwoPartCore::new()))
+                    .collect(),
+                autoreset,
+            )
+            .unwrap();
+
+            assert_eq!(
+                static_batch.reset(Some(42)).unwrap(),
+                dynamic_batch.reset(Some(42)).unwrap()
+            );
+
+            let mut total_finished = 0usize;
+            let mut saw_partial_finish = false;
+
+            for step_idx in 0..80 {
+                let actions: Vec<u32> = (0..COUNT)
+                    .map(|i| ((step_idx * 2 + i) % 3) as u32)
+                    .collect();
+                let static_step = static_batch.step(Actions::Discrete(&actions)).unwrap();
+                let dynamic_step = dynamic_batch.step(Actions::Discrete(&actions)).unwrap();
+                assert_eq!(static_step, dynamic_step);
+
+                total_finished += static_step.final_indices.len();
+                if !static_step.final_indices.is_empty() && static_step.final_indices.len() < COUNT
+                {
+                    saw_partial_finish = true;
+                }
+            }
+
+            assert!(saw_partial_finish);
+            assert!(total_finished >= 20);
+            assert_eq!(
+                static_batch.reset(None).unwrap(),
+                dynamic_batch.reset(None).unwrap()
+            );
+        }
+    }
+
+    struct RandomContinuousCore {
+        rng: Xoshiro256PlusPlus,
+        pos: [f32; 2],
+        mode: u32,
+        last_action: [f32; 2],
+        steps: u32,
+        limit: u32,
+        done: bool,
+    }
+
+    impl RandomContinuousCore {
+        fn new() -> Self {
+            let mut core = RandomContinuousCore {
+                rng: Xoshiro256PlusPlus::seed_from_u64(0),
+                pos: [0.0; 2],
+                mode: 0,
+                last_action: [0.0; 2],
+                steps: 0,
+                limit: 3,
+                done: false,
+            };
+            core.reset(Some(0));
+            core
+        }
+
+        fn action_space() -> ActionSpace {
+            ActionSpace::Continuous {
+                low: vec![-1.0, -2.0],
+                high: vec![1.0, 3.0],
+                labels: vec!["dx".to_string(), "dy".to_string()],
+            }
+        }
+
+        fn observation_space() -> ObservationSpace {
+            ObservationSpace::new([
+                (
+                    "pos",
+                    Space::Real {
+                        shape: vec![2],
+                        low: vec![-100.0, -100.0],
+                        high: vec![100.0, 100.0],
+                        labels: vec!["x".to_string(), "y".to_string()],
+                    },
+                ),
+                ("mode", Space::Discrete(4)),
+            ])
+        }
+
+        fn reset(&mut self, seed: Option<u64>) {
+            if let Some(seed) = seed {
+                self.rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+            }
+            self.steps = 0;
+            self.done = false;
+            self.limit = self.rng.random_range(2..=5);
+            self.pos = [
+                self.rng.random_range(-5.0..=5.0),
+                self.rng.random_range(-5.0..=5.0),
+            ];
+            self.mode = self.rng.random_range(0..4);
+            self.last_action = [0.0; 2];
+        }
+
+        fn step(&mut self, action: &[f32]) -> Result<StepOutcome, StepError> {
+            if self.done {
+                return Err(StepError::EpisodeEnded);
+            }
+            if action.len() != 2 || action.iter().any(|v| !v.is_finite()) {
+                return Err(StepError::InvalidAction);
+            }
+            self.last_action = [action[0], action[1]];
+            self.steps += 1;
+            let jitter_x: f32 = self.rng.random_range(-0.5..=0.5);
+            let jitter_y: f32 = self.rng.random_range(-0.5..=0.5);
+            self.pos[0] = (self.pos[0] + action[0] + jitter_x).clamp(-100.0, 100.0);
+            self.pos[1] = (self.pos[1] + action[1] + jitter_y).clamp(-100.0, 100.0);
+            self.mode = (self.mode + self.rng.random_range(0..4)) % 4;
+            let truncated = self.steps >= self.limit;
+            self.done = truncated;
+            Ok(StepOutcome {
+                reward: action[0] * 2.0 + action[1],
+                terminated: false,
+                truncated,
+            })
+        }
+    }
+
+    struct StaticContinuous(RandomContinuousCore);
+    struct DynamicContinuous(RandomContinuousCore);
+
+    impl Environment for StaticContinuous {
+        type Action = Continuous;
+        type Observation = (Array<f32>, Discrete);
+
+        fn action_space(&self) -> ActionSpace {
+            RandomContinuousCore::action_space()
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            RandomContinuousCore::observation_space()
+        }
+
+        fn reset_into(&mut self, seed: Option<u64>, (pos, mode): (&mut [f32], &mut u32)) {
+            self.0.reset(seed);
+            pos.copy_from_slice(&self.0.pos);
+            *mode = self.0.mode;
+        }
+
+        fn step_into(
+            &mut self,
+            action: &[f32],
+            (pos, mode): (&mut [f32], &mut u32),
+        ) -> Result<StepOutcome, StepError> {
+            let outcome = self.0.step(action)?;
+            pos.copy_from_slice(&self.0.pos);
+            *mode = self.0.mode;
+            Ok(outcome)
+        }
+    }
+
+    impl DynamicContinuous {
+        fn write(&self, mut obs: DynamicRow<'_>) {
+            let PartMut::Real(pos) = obs.part(0) else {
+                panic!("expected real part");
+            };
+            pos.copy_from_slice(&self.0.pos);
+            let PartMut::Discrete(mode) = obs.part(1) else {
+                panic!("expected discrete part");
+            };
+            *mode = self.0.mode;
+        }
+    }
+
+    impl Environment for DynamicContinuous {
+        type Action = Dynamic;
+        type Observation = Dynamic;
+
+        fn action_space(&self) -> ActionSpace {
+            RandomContinuousCore::action_space()
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            RandomContinuousCore::observation_space()
+        }
+
+        fn reset_into(&mut self, seed: Option<u64>, obs: DynamicRow<'_>) {
+            self.0.reset(seed);
+            self.write(obs);
+        }
+
+        fn step_into(
+            &mut self,
+            action: DynamicAction<'_>,
+            obs: DynamicRow<'_>,
+        ) -> Result<StepOutcome, StepError> {
+            let DynamicAction::Continuous(action) = action else {
+                return Err(StepError::InvalidAction);
+            };
+            let outcome = self.0.step(action)?;
+            self.write(obs);
+            Ok(outcome)
+        }
+    }
+
+    #[test]
+    fn test_dynamic_continuous_batch_matches_static_and_clamps() {
+        const COUNT: usize = 4;
+        for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+            let mut static_batch = BatchEnv::new(
+                (0..COUNT)
+                    .map(|_| StaticContinuous(RandomContinuousCore::new()))
+                    .collect(),
+                autoreset,
+            )
+            .unwrap();
+            let mut dynamic_batch = BatchEnv::new(
+                (0..COUNT)
+                    .map(|_| DynamicContinuous(RandomContinuousCore::new()))
+                    .collect(),
+                autoreset,
+            )
+            .unwrap();
+
+            assert_eq!(
+                static_batch.reset(Some(99)).unwrap(),
+                dynamic_batch.reset(Some(99)).unwrap()
+            );
+
+            // First step sends values past every bound, checking both batches receive clamped values.
+            let past_bounds = [5.0, -9.0, -4.0, 10.0, 2.5, -3.5, -0.5, 4.0];
+            let expected_clamped = [[1.0, -2.0], [-1.0, 3.0], [1.0, -2.0], [-0.5, 3.0]];
+            assert_eq!(
+                static_batch
+                    .step(Actions::Continuous(&past_bounds))
+                    .unwrap(),
+                dynamic_batch
+                    .step(Actions::Continuous(&past_bounds))
+                    .unwrap()
+            );
+            for (i, expected) in expected_clamped.iter().enumerate() {
+                assert_eq!(static_batch.envs[i].0.last_action, *expected);
+                assert_eq!(dynamic_batch.envs[i].0.last_action, *expected);
+            }
+
+            let mut total_finished = 0usize;
+            let mut saw_partial_finish = false;
+
+            for step_idx in 0..80 {
+                let actions: Vec<f32> = (0..COUNT)
+                    .flat_map(|i| {
+                        let sign = if (step_idx + i) % 2 == 0 { 1.0 } else { -1.0 };
+                        [sign * (step_idx % 5) as f32, -sign * ((i + 1) as f32 * 2.0)]
+                    })
+                    .collect();
+                let static_step = static_batch.step(Actions::Continuous(&actions)).unwrap();
+                let dynamic_step = dynamic_batch.step(Actions::Continuous(&actions)).unwrap();
+                assert_eq!(static_step, dynamic_step);
+
+                total_finished += static_step.final_indices.len();
+                if !static_step.final_indices.is_empty() && static_step.final_indices.len() < COUNT
+                {
+                    saw_partial_finish = true;
+                }
+            }
+
+            assert!(saw_partial_finish);
+            assert!(total_finished >= 20);
+            assert_eq!(
+                static_batch.reset(None).unwrap(),
+                dynamic_batch.reset(None).unwrap()
+            );
         }
     }
 }

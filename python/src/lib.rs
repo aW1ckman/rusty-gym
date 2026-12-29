@@ -1,6 +1,7 @@
 //! Python classes over the `rusty_gym` library. `docs/architecture/python.md` holds the design.
 
 mod arguments;
+mod compiled;
 mod spaces;
 
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -13,11 +14,11 @@ use pyo3::{
     exceptions::{PyConnectionError, PyRuntimeError, PyTypeError, PyValueError},
     intern,
     prelude::*,
-    types::PyDict,
+    types::{PyDict, PyString},
 };
 use rusty_gym::{
     core::{
-        batch::{self, Autoreset, BatchError, ConnectionError, RefusalCode},
+        batch::{self, Autoreset, BatchCreateError, BatchError, ConnectionError, RefusalCode},
         layout::Actions,
         spaces::ActionSpace,
     },
@@ -30,6 +31,7 @@ use rusty_gym::{
     remote::client::RemoteConfig,
 };
 
+use compiled::{CompiledBatch, CompiledEnvironment, CompiledOpenError};
 use spaces::Space;
 
 /// Description of one registered environment, its version, default settings and their descriptions.
@@ -111,10 +113,11 @@ fn environments<'py>(
 /// Steps many copies of one environment with a single call.
 ///
 /// `env` names an environment, such as "CartPole", "GridWorld" or "Pong", or any environment
-/// served at `address`. Call `environments()` to list the available names and settings. Every
-/// environment setting is optional and passed by keyword, so `Batch("GridWorld", 64)` is valid.
-/// `settings` returns a dictionary of every setting with its value, and
-/// `Batch(env, count, **other.settings)` opens a batch like another one.
+/// served at `address`, or is a `rusty_gym.numba.Environment` (which runs in this process only,
+/// with `address=None`). Call `environments()` to list the available built-in or served names
+/// and settings. Every environment setting is optional and passed by keyword, so
+/// `Batch("GridWorld", 64)` is valid. `settings` returns a dictionary of every setting with its
+/// value, and `Batch(env, count, **other.settings)` opens a batch like another one.
 /// The batch runs in this process, or on the server at `address`, such as "127.0.0.1:7450".
 /// `timeout` limits each exchange with the server, in seconds.
 ///
@@ -123,8 +126,9 @@ fn environments<'py>(
 /// With "next_step", the environment restarts on the following step. `step` says which rows to
 /// skip then.
 ///
-/// Raises ValueError or TypeError if an argument is wrong, and ConnectionError if the server
-/// cannot be reached or refuses the batch. A batch cannot be used by two threads at once.
+/// Raises ValueError or TypeError if an argument is wrong, ConnectionError if the server
+/// cannot be reached or refuses the batch, and RuntimeError if a Python environment raises an
+/// exception while opening. A batch cannot be used by two threads at once.
 #[pyclass(frozen, module = "rusty_gym")]
 struct Batch {
     state: Mutex<State>,
@@ -145,8 +149,8 @@ struct State {
     // `None` once the batch is closed.
     batch: Option<Box<dyn batch::Batch>>,
     actions: ActionBuffer,
-    // Remembered so later calls return the same error even before checking actions.
-    connection_error: Option<String>,
+    // Remembered so later calls return the same error with its type, even before checking actions.
+    fatal_error: Option<BatchError>,
 }
 
 enum ActionBuffer {
@@ -179,33 +183,74 @@ impl Batch {
     #[pyo3(signature = (env, count, *, address=None, timeout=30.0, autoreset="same_step", **settings))]
     fn new(
         py: Python<'_>,
-        env: &str,
+        env: &Bound<'_, PyAny>,
         count: &Bound<'_, PyAny>,
         address: Option<String>,
         timeout: f64,
         autoreset: &str,
         settings: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let spec = arguments::batch_spec(env, count, autoreset, settings)?;
-        let timeout = arguments::timeout(timeout)?;
-        let location = match address {
-            Some(address) => Location::Remote(RemoteConfig { address, timeout }),
-            None => Location::InProcess,
-        };
+        let (batch, autoreset_mode, fallback_name): (Box<dyn batch::Batch>, Autoreset, String) =
+            if env.is_instance_of::<PyString>() {
+                let env_name: String = env.extract()?;
+                let spec = arguments::batch_spec(&env_name, count, autoreset, settings)?;
+                let timeout = arguments::timeout(timeout)?;
+                let location = match address {
+                    Some(address) => Location::Remote(RemoteConfig { address, timeout }),
+                    None => Location::InProcess,
+                };
+                let batch = py.detach(|| open(&spec, &location)).map_err(open_error)?;
+                (batch, spec.autoreset, env_name)
+            } else if is_numba_environment(py, env)? {
+                let count: usize = arguments::whole_numbers(count, "count")?;
+                if count == 0 {
+                    return Err(PyValueError::new_err(BatchCreateError::Empty.to_string()));
+                }
+                if u32::try_from(count).is_err() {
+                    return Err(PyValueError::new_err(
+                        BatchCreateError::TooManyEnvironments { count }.to_string(),
+                    ));
+                }
+                let autoreset_mode = arguments::autoreset(autoreset)?;
+                let _timeout = arguments::timeout(timeout)?;
+                if address.is_some() {
+                    return Err(PyValueError::new_err(
+                        "address is not supported for Python environments; omit address to run in this process",
+                    ));
+                }
+                let given = match settings {
+                    Some(dict) => dict.copy()?,
+                    None => PyDict::new(py),
+                };
+                let compiled_obj = env.call_method1(intern!(py, "_compile"), (given,))?;
+                let compiled = compiled_obj.cast::<CompiledEnvironment>().map_err(|_| {
+                    PyTypeError::new_err("environment._compile must return a CompiledEnvironment")
+                })?;
+                let shared = compiled.get().shared();
+                let batch = py
+                    .detach(|| CompiledBatch::new(shared, count, autoreset_mode))
+                    .map_err(compiled_open_error)?;
+                let fallback_name = batch::Batch::env(&batch)
+                    .map(|desc| desc.name.clone())
+                    .unwrap_or_default();
+                (Box::new(batch), autoreset_mode, fallback_name)
+            } else {
+                return Err(PyTypeError::new_err(
+                    "env has the wrong type; pass an environment name (str) or a rusty_gym.numba.Environment",
+                ));
+            };
 
-        let batch = py.detach(|| open(&spec, &location)).map_err(open_error)?;
-        let observation_parts = spaces::observation_parts(batch.observation_space(), env)?;
+        let (env_name, env_version, settings) = match batch.env() {
+            Some(desc) => (desc.name.clone(), desc.version, desc.settings.clone()),
+            None => (fallback_name, 0, Vec::new()),
+        };
+        let observation_parts = spaces::observation_parts(batch.observation_space(), &env_name)?;
         let action_space = batch.action_space().clone();
-        let action_space_py = Space::from_action(&action_space, env)?;
+        let action_space_py = Space::from_action(&action_space, &env_name)?;
         let action_buffer = match &action_space {
             ActionSpace::Discrete(_) => ActionBuffer::Discrete(Vec::new()),
             ActionSpace::Continuous { .. } => ActionBuffer::Continuous(Vec::new()),
             _ => unreachable!("Space::from_action rejected unknown action spaces"),
-        };
-
-        let (env_name, env_version, settings) = match batch.env() {
-            Some(desc) => (desc.name.clone(), desc.version, desc.settings.clone()),
-            None => (env.to_string(), 0, Vec::new()),
         };
 
         Ok(Batch {
@@ -215,12 +260,12 @@ impl Batch {
             observation_parts,
             action_space,
             action_space_py,
-            autoreset: spec.autoreset,
+            autoreset: autoreset_mode,
             settings,
             state: Mutex::new(State {
                 batch: Some(batch),
                 actions: action_buffer,
-                connection_error: None,
+                fatal_error: None,
             }),
         })
     }
@@ -255,7 +300,8 @@ impl Batch {
     /// A seed makes the episodes repeatable. Without one, each environment carries on with its
     /// own random numbers.
     /// Raises ValueError if the seed is negative or needs more than 64 bits, ConnectionError if
-    /// the connection fails, and RuntimeError if the batch is closed or in use.
+    /// the connection fails, and RuntimeError if the batch is closed, in use or its environment
+    /// failed.
     #[pyo3(signature = (seed=None))]
     fn reset<'py>(
         &self,
@@ -267,20 +313,17 @@ impl Batch {
             .transpose()?;
         let mut state = self.lock()?;
         let State {
-            batch,
-            connection_error,
-            ..
+            batch, fatal_error, ..
         } = &mut *state;
         let batch = batch.as_deref_mut().ok_or_else(closed)?;
-        if let Some(message) = connection_error {
-            return Err(PyConnectionError::new_err(message.clone()));
+        if let Some(err) = fatal_error.as_ref() {
+            return Err(self.batch_error(None, err.clone()));
         }
         let observations = py.detach(|| batch.reset(seed)).map_err(|err| {
-            let message = err.to_string();
-            if matches!(err, BatchError::Connection(_)) {
-                *connection_error = Some(message.clone());
+            if is_fatal(&err) {
+                *fatal_error = Some(err.clone());
             }
-            PyConnectionError::new_err(message)
+            self.batch_error(None, err)
         })?;
         spaces::observations_to_py(py, observations, self.env_count)
     }
@@ -298,17 +341,18 @@ impl Batch {
     ///
     /// Raises TypeError if `actions` has the wrong type, and ValueError if its shape or a value
     /// is wrong. The batch is then unchanged. Raises ConnectionError if the connection fails,
-    /// which ends the batch, and RuntimeError if the batch is closed or in use.
+    /// which ends the batch, and RuntimeError if the batch is closed, in use or its environment
+    /// failed.
     fn step(&self, py: Python<'_>, actions: &Bound<'_, PyAny>) -> PyResult<BatchStep> {
         let mut state = self.lock()?;
         let State {
             batch,
             actions: buffer,
-            connection_error,
+            fatal_error,
         } = &mut *state;
         let batch = batch.as_deref_mut().ok_or_else(closed)?;
-        if let Some(message) = connection_error {
-            return Err(PyConnectionError::new_err(message.clone()));
+        if let Some(err) = fatal_error.as_ref() {
+            return Err(self.batch_error(None, err.clone()));
         }
 
         match (&self.action_space, &mut *buffer) {
@@ -330,10 +374,10 @@ impl Batch {
                 batch.step(actions)
             })
             .map_err(|err| {
-                if let BatchError::Connection(conn_err) = &err {
-                    *connection_error = Some(conn_err.to_string());
+                if is_fatal(&err) {
+                    *fatal_error = Some(err.clone());
                 }
-                self.step_error(actions, err)
+                self.batch_error(Some(actions), err)
             })?;
 
         let final_indices: Vec<i64> = step.final_indices.iter().map(|&i| i as i64).collect();
@@ -390,26 +434,63 @@ impl Batch {
 
     // Reports the action as the caller gave it, because `read_discrete_actions` may have replaced
     // values that did not fit in `u32`.
-    fn step_error(&self, actions: &Bound<'_, PyAny>, err: BatchError) -> PyErr {
+    fn batch_error(&self, actions: Option<&Bound<'_, PyAny>>, err: BatchError) -> PyErr {
         match err {
             BatchError::InvalidAction { index, .. } => {
                 let limit = match self.action_space {
                     ActionSpace::Discrete(limit) => limit,
                     _ => unreachable!("InvalidAction is only returned for discrete spaces"),
                 };
-                match actions.get_item(index) {
-                    Ok(action) => PyValueError::new_err(format!(
-                        "invalid action {action} for environment at index {index}; use whole numbers from 0 to {}",
-                        limit - 1
-                    )),
-                    Err(err) => err,
+                if let Some(actions) = actions {
+                    match actions.get_item(index) {
+                        Ok(action) => PyValueError::new_err(format!(
+                            "invalid action {action} for environment at index {index}; use whole numbers from 0 to {}",
+                            limit - 1
+                        )),
+                        Err(err) => err,
+                    }
+                } else {
+                    PyValueError::new_err(err.to_string())
                 }
             }
             BatchError::WrongActionCount { .. }
             | BatchError::WrongActionKind
             | BatchError::NonFiniteAction { .. } => PyValueError::new_err(err.to_string()),
             BatchError::Connection(_) => PyConnectionError::new_err(err.to_string()),
+            BatchError::EnvironmentFailed { message } => PyRuntimeError::new_err(message),
         }
+    }
+}
+
+fn is_fatal(err: &BatchError) -> bool {
+    matches!(
+        err,
+        BatchError::Connection(_) | BatchError::EnvironmentFailed { .. }
+    )
+}
+
+// Checks whether `env` is a `rusty_gym.numba.Environment` without importing `numba`.
+fn is_numba_environment(py: Python<'_>, env: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let modules = py
+        .import(intern!(py, "sys"))?
+        .getattr(intern!(py, "modules"))?;
+    let Some(numba_mod) = modules
+        .call_method1(intern!(py, "get"), (intern!(py, "rusty_gym.numba"),))
+        .ok()
+        .filter(|obj| !obj.is_none())
+    else {
+        return Ok(false);
+    };
+    let Ok(env_cls) = numba_mod.getattr(intern!(py, "Environment")) else {
+        return Ok(false);
+    };
+    env.is_instance(&env_cls)
+}
+
+fn compiled_open_error(err: CompiledOpenError) -> PyErr {
+    match err {
+        CompiledOpenError::Create(err) => PyValueError::new_err(err.to_string()),
+        CompiledOpenError::Failed(message) => PyRuntimeError::new_err(message),
     }
 }
 
@@ -518,7 +599,7 @@ fn read_continuous_actions(
     if shape != [rows, cols] {
         return Err(PyValueError::new_err(format!(
             "actions have shape {}; pass a two-dimensional array of shape ({rows}, {cols})",
-            format_shape(shape)
+            spaces::format_shape(shape)
         )));
     }
 
@@ -592,17 +673,6 @@ fn fill_discrete<T: Copy + TryInto<u32>>(buffer: &mut Vec<u32>, actions: &[T]) {
     );
 }
 
-fn format_shape(shape: &[usize]) -> String {
-    match shape {
-        [] => "()".to_string(),
-        [only] => format!("({only},)"),
-        dims => {
-            let parts: Vec<String> = dims.iter().map(usize::to_string).collect();
-            format!("({})", parts.join(", "))
-        }
-    }
-}
-
 fn wrong_discrete_actions_type() -> PyErr {
     PyTypeError::new_err("actions are not whole numbers; pass a NumPy array of an integer type")
 }
@@ -619,5 +689,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<BatchStep>()?;
     module.add_class::<Space>()?;
     module.add_class::<EnvInfo>()?;
+    module.add_class::<CompiledEnvironment>()?;
+    module.add("MAX_OBSERVATION_PARTS", compiled::MAX_OBSERVATION_PARTS)?;
     module.add_function(wrap_pyfunction!(environments, module)?)
 }

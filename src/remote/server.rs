@@ -403,7 +403,7 @@ mod tests {
     use crate::remote::{
         client::{RemoteBatch, RemoteConfig, list_environments},
         protocol::{
-            ANY_KIND, HEADER_LEN, MAX_OPEN_MESSAGE, OpenRequest, PartBuffers, StepBuffers, VERSION,
+            ANY_KIND, HEADER_LEN, MAX_OPEN_MESSAGE, OpenRequest, StepBuffers, VERSION,
             decode_failed, decode_listing, decode_observations, decode_opened, decode_stepped,
             encode_list, encode_open, encode_reset, encode_step,
         },
@@ -1660,7 +1660,7 @@ mod tests {
         conn.send(&combined).unwrap();
 
         let mut body = Vec::new();
-        let mut obs = PartBuffers::new(&shape);
+        let mut obs = shape.part_store();
         let mut step_buf = StepBuffers::new(&shape);
 
         assert_eq!(
