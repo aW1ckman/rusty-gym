@@ -13,7 +13,7 @@ NON_DEFAULT_SETTINGS = {
     "GridWorld": {
         "grid_size": (6, 7),
         "start_pos": (1, 2),
-        "goal_pos": (4, 5),
+        "goal_pos": (3, 4),
         "max_steps": 42,
         "goal_reward": 2.5,
         "timeout_reward": -2.5,
@@ -137,8 +137,7 @@ def test_settings_formatting_and_defaults():
 
 @pytest.mark.parametrize("env", ENVS)
 def test_every_setting_is_accepted_as_a_keyword(env):
-    defaults = Batch(env, 1).settings
-    for name, value in defaults.items():
+    for name, value in NON_DEFAULT_SETTINGS[env].items():
         assert Batch(env, 1, **{name: value}).settings[name] == value
 
 
@@ -332,37 +331,37 @@ def test_bad_actions_change_nothing(actions, error, message, address):
         (("Pong", 1), {"ball_speed": 0.0}, ValueError, "ball_speed"),
         (
             ("GridWorld", 1),
-            SETTINGS["GridWorld"] | {"gird": 1},
+            {"gird": 1},
             TypeError,
             'no setting "gird".*grid_size',
         ),
-        (("GridWorld", 1), SETTINGS["GridWorld"] | {"grid_size": (1, 5)}, ValueError, "grid_size"),
+        (("GridWorld", 1), {"grid_size": (1, 5)}, ValueError, "grid_size"),
         (
             ("GridWorld", 1),
-            SETTINGS["GridWorld"] | {"grid_size": (-4, 5)},
+            {"grid_size": (-4, 5)},
             ValueError,
             "grid_size is",
         ),
-        (("GridWorld", 1), SETTINGS["GridWorld"] | {"grid_size": 5}, TypeError, "grid_size"),
+        (("GridWorld", 1), {"grid_size": 5}, TypeError, "grid_size"),
         (
             ("GridWorld", 1),
-            SETTINGS["GridWorld"] | {"grid_size": (True, 5)},
+            {"grid_size": (True, 5)},
             TypeError,
             "grid_size",
         ),
         (
             ("GridWorld", 1),
-            SETTINGS["GridWorld"] | {"grid_size": (5, np.bool_(False))},
+            {"grid_size": (5, np.bool_(False))},
             TypeError,
             "grid_size",
         ),
         (
             ("GridWorld", 1),
-            SETTINGS["GridWorld"] | {"goal_pos": (1, np.bool_(True))},
+            {"goal_pos": (1, np.bool_(True))},
             TypeError,
             "goal_pos",
         ),
-        (("GridWorld", 1), SETTINGS["GridWorld"] | {"goal_pos": (1,)}, ValueError, "goal_pos is"),
+        (("GridWorld", 1), {"goal_pos": (1,)}, ValueError, "goal_pos is"),
         (("GridWorld", 1), {"goal_pos": (0, 0)}, ValueError, "goal_pos"),
         (("GridWorld", 1), {"step_reward": 1e40}, ValueError, "step_reward"),
     ],

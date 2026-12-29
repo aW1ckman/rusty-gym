@@ -36,9 +36,9 @@ mod tests {
     fn test_setting_error_display() {
         let err = SettingError {
             setting: "ball_size",
-            rule: "above 0 and below 1",
+            rule: "above 0 and below 0.5",
         };
-        assert_eq!(err.to_string(), "ball_size must be above 0 and below 1");
+        assert_eq!(err.to_string(), "ball_size must be above 0 and below 0.5");
     }
 
     #[test]

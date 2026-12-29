@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Observations are one flat slice with a row for each environment. A finished environment restarts within the same step, so `observations` already holds the start of its next episode. The last observation of the old episode is in `final_observations`, and `final_indices` says which environments finished. Use `final_observations` to estimate the value of an episode that was cut off by its step limit.
+Observations are one flat slice with a row for each environment. A finished environment restarts within the same step, so `observations` already holds the start of its next episode. The last observation of the old episode is in `final_observations`, and `final_indices` says which environments finished. Use `final_observations` to estimate the value of an episode that was cut off by its step limit. An episode can also end by the rules on its last allowed step. Both `terminated` and `truncated` may then be true, and the episode was not cut off, so check `terminated` first.
 
 If you set `spec.autoreset` to `Autoreset::NextStep`, a finished environment waits and restarts on the next step instead. [Restart modes](#restart-modes) explains what that means for training.
 
@@ -233,7 +233,7 @@ cargo test
 ```
 
 ```bash
-cargo clippy --all-targets
+cargo clippy --workspace --all-targets
 ```
 
 The Python tests need [uv](https://docs.astral.sh/uv/), which builds the package first.

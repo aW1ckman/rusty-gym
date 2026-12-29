@@ -98,7 +98,7 @@ pub fn open(spec: &BatchSpec, location: &Location) -> Result<Box<dyn Batch>, Ope
 
 The interface sits at the batch and not at `Environment`, because a call for one environment takes about 0.03 µs in-process and 56 µs over a local socket.
 
-The cost to in-process callers is that `reset` now returns a `Result`, and that `BatchError` has a connection case they never meet.
+The cost to in-process callers is that `reset` returns a `Result`, and that `BatchError` has a connection case they never meet.
 
 `Server::bind(config)` opens the port, `local_addr` reports the address in use, and `run` serves until the process ends. The server program takes an address as its only argument, and prints a warning if other machines can reach it.
 
@@ -129,13 +129,13 @@ pub enum OpenError {
 }
 ```
 
-`BatchError` covers `reset` and `step` only. The errors that `BatchEnv::new` returns today move to `BatchCreateError`, so that creating a batch in-process can never report a connection error. `SettingError` names the setting that is wrong and the rule it breaks. All of these can be cloned and compared, but `BatchError` can no longer be copied, because a refusal carries text.
+`BatchError` covers `reset` and `step` only. `BatchEnv::new` has its own `BatchCreateError`, so that creating a batch in-process can never report a connection error. `SettingError` names the setting that is wrong and the rule it breaks. All of these can be cloned and compared, but `BatchError` cannot be copied, because a refusal carries text.
 
 A mistake by the caller leaves the batch unchanged, in-process or remote. `RemoteBatch` checks the number and range of the actions before it sends them, using the same function as `BatchEnv`, so both give the same error. The server checks again, because it cannot trust its clients.
 
 A connection failure ends the batch. The client cannot tell whether the server ran the last step, and sending it again could step the environments twice. `RemoteBatch` closes the connection, keeps the error and returns it from every later call, before it looks at the actions. The caller opens a new batch and loses the episodes in progress. A reply that takes too long counts as a failure as well, because a late reply could be mistaken for the answer to the next request.
 
-`BatchSpec::validate` rejects a count of zero or one too large for a `u32`, then builds and returns one environment to check its settings. `open` calls it before it connects, so these mistakes give the same error in both cases. `BatchSpec::build` creates the `BatchEnv`, and both `open` and the server use it.
+`BatchSpec::validate` rejects a count of zero or one too large for a `u32`, then builds and returns one environment to check its settings. `open` calls it before it connects, so these mistakes give the same error in both cases. `open` and the server then use `BatchSpec::build_from`, which adds the rest of the environments to that first one. `BatchSpec::build` does both steps for callers that want a `BatchEnv` directly.
 
 ## Messages
 

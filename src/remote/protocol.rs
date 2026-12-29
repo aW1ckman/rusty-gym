@@ -74,16 +74,6 @@ pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
 const OPEN_LEN_HINT: usize = 128;
 const MARKER: &[u8; 4] = b"RGYM";
 
-// Refusal code numbers are part of the fixed wire format and must never change.
-const REFUSAL_CODES: [(u32, RefusalCode); 6] = [
-    (1, RefusalCode::WrongVersion),
-    (2, RefusalCode::UnknownEnvironment),
-    (3, RefusalCode::InvalidSettings),
-    (4, RefusalCode::BatchTooLarge),
-    (5, RefusalCode::ServerFull),
-    (6, RefusalCode::InvalidRequest),
-];
-
 /// Tag identifying the kind of a wire message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -414,22 +404,28 @@ fn usize_to_u64(value: usize, what: &str) -> u64 {
     u64::try_from(value).unwrap_or_else(|_| panic!("{what} ({value}) does not fit in a u64"))
 }
 
+// These numbers are part of the fixed wire format and must never change.
 fn refusal_code_to_u32(code: RefusalCode) -> u32 {
-    for (num, candidate) in REFUSAL_CODES {
-        if candidate == code {
-            return num;
-        }
+    match code {
+        RefusalCode::WrongVersion => 1,
+        RefusalCode::UnknownEnvironment => 2,
+        RefusalCode::InvalidSettings => 3,
+        RefusalCode::BatchTooLarge => 4,
+        RefusalCode::ServerFull => 5,
+        RefusalCode::InvalidRequest => 6,
     }
-    unreachable!("every RefusalCode variant is listed in REFUSAL_CODES")
 }
 
 fn refusal_code_from_u32(raw: u32) -> Option<RefusalCode> {
-    for (num, code) in REFUSAL_CODES {
-        if num == raw {
-            return Some(code);
-        }
+    match raw {
+        1 => Some(RefusalCode::WrongVersion),
+        2 => Some(RefusalCode::UnknownEnvironment),
+        3 => Some(RefusalCode::InvalidSettings),
+        4 => Some(RefusalCode::BatchTooLarge),
+        5 => Some(RefusalCode::ServerFull),
+        6 => Some(RefusalCode::InvalidRequest),
+        _ => None,
     }
-    None
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
@@ -1985,6 +1981,24 @@ mod tests {
         assert!(largest.largest_reply() <= u32::MAX as usize);
 
         assert_eq!(BatchShape::new(max_count + 1, 1, 1), None);
+    }
+
+    #[test]
+    fn test_refusal_code_numbers_are_fixed() {
+        let codes = [
+            (1, RefusalCode::WrongVersion),
+            (2, RefusalCode::UnknownEnvironment),
+            (3, RefusalCode::InvalidSettings),
+            (4, RefusalCode::BatchTooLarge),
+            (5, RefusalCode::ServerFull),
+            (6, RefusalCode::InvalidRequest),
+        ];
+        for (number, code) in codes {
+            assert_eq!(refusal_code_to_u32(code), number);
+            assert_eq!(refusal_code_from_u32(number), Some(code));
+        }
+        assert_eq!(refusal_code_from_u32(0), None);
+        assert_eq!(refusal_code_from_u32(7), None);
     }
 
     #[test]

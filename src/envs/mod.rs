@@ -179,6 +179,13 @@ mod tests {
         envs
     }
 
+    // Every environment except those that ignore the seed.
+    fn random_envs() -> Vec<Box<dyn Environment>> {
+        let mut envs = default_envs();
+        envs.retain(|env| env.name() != "GridWorld");
+        envs
+    }
+
     fn num_actions(env: &dyn Environment) -> usize {
         match env.action_space() {
             Space::Discrete(n) => n,
@@ -204,6 +211,48 @@ mod tests {
                 low[i],
                 high[i]
             );
+        }
+    }
+
+    #[test]
+    fn test_same_seed_repeats_episode() {
+        for (mut used, mut fresh) in all_envs().into_iter().zip(all_envs()) {
+            let n = num_actions(used.as_ref());
+            for seed in 0..5 {
+                // Part of another episode must leave nothing behind.
+                used.reset(Some(seed + 100));
+                for step in 0..5 {
+                    if !used.is_terminal() {
+                        used.step(step % n).unwrap();
+                    }
+                }
+
+                assert_eq!(used.reset(Some(seed)), fresh.reset(Some(seed)));
+                let mut step = 0;
+                while !used.is_terminal() {
+                    assert_eq!(used.step(step % n), fresh.step(step % n));
+                    step += 1;
+                }
+                assert!(fresh.is_terminal());
+            }
+        }
+    }
+
+    #[test]
+    fn test_different_seeds_differ() {
+        for mut env in random_envs() {
+            assert_ne!(env.reset(Some(1)), env.reset(Some(2)), "{}", env.name());
+        }
+    }
+
+    #[test]
+    fn test_reset_without_seed_continues() {
+        for (mut env_a, mut env_b) in random_envs().into_iter().zip(random_envs()) {
+            let first = env_a.reset(Some(1));
+            let second = env_a.reset(None);
+            assert_ne!(first, second, "{}", env_a.name());
+            assert_eq!(env_b.reset(Some(1)), first);
+            assert_eq!(env_b.reset(None), second);
         }
     }
 
@@ -285,9 +334,10 @@ mod tests {
     #[test]
     fn test_observation_len_matches_bounds() {
         for env in all_envs() {
-            let Space::Box { low, high, .. } = env.observation_bounds() else {
+            let Space::Box { low, high, labels } = env.observation_bounds() else {
                 panic!("expected box observation bounds for {}", env.name());
             };
+            assert_eq!(env.observation_len(), labels.len(), "{} labels", env.name());
             assert_eq!(env.observation_len(), low.len(), "{} low len", env.name());
             assert_eq!(env.observation_len(), high.len(), "{} high len", env.name());
         }

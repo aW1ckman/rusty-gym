@@ -5,6 +5,8 @@ use crate::core::{
 use crate::envs::setting::{SettingError, check};
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
+const OBS_LABELS: [&str; 4] = ["cart_pos", "cart_vel", "pole_angle", "pole_vel"];
+
 /// Settings for a [`CartPole`] environment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CartPoleConfig {
@@ -122,7 +124,6 @@ pub struct CartPole {
     steps: usize,
     terminated: bool,
     truncated: bool,
-    obs_labels: Vec<String>,
     rng: Xoshiro256PlusPlus,
 }
 
@@ -140,12 +141,6 @@ impl CartPole {
             steps: 0,
             terminated: false,
             truncated: false,
-            obs_labels: vec![
-                "cart_pos".to_string(),
-                "cart_vel".to_string(),
-                "pole_angle".to_string(),
-                "pole_vel".to_string(),
-            ],
             rng: rand::make_rng(),
         };
         cart_pole.reset(None);
@@ -293,7 +288,7 @@ impl Environment for CartPole {
         Space::Box {
             low: vec![-pos_bound, -f32::INFINITY, -angle_bound, -f32::INFINITY],
             high: vec![pos_bound, f32::INFINITY, angle_bound, f32::INFINITY],
-            labels: self.obs_labels.clone(),
+            labels: OBS_LABELS.map(String::from).into(),
         }
     }
 
@@ -306,6 +301,8 @@ impl Environment for CartPole {
     }
 }
 
+/// Directions to push the cart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CartPoleAction {
     Left = 0,
     Right = 1,
@@ -324,7 +321,7 @@ impl TryFrom<usize> for CartPoleAction {
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
 
     impl CartPole {
@@ -339,12 +336,6 @@ mod test {
                 steps: 0,
                 terminated: false,
                 truncated: false,
-                obs_labels: vec![
-                    "cart_pos".to_string(),
-                    "cart_vel".to_string(),
-                    "pole_angle".to_string(),
-                    "pole_vel".to_string(),
-                ],
                 rng: Xoshiro256PlusPlus::seed_from_u64(0),
             }
         }
@@ -352,7 +343,11 @@ mod test {
 
     #[test]
     fn test_reset() {
-        let mut env = CartPole::default();
+        let mut env = CartPole::fixed_vals();
+        env.pole_angle = 0.5;
+        env.steps = 10;
+        env.terminated = true;
+        env.truncated = true;
         env.reset(None);
         assert_eq!(env.steps, 0);
         assert!(!env.terminated);
@@ -418,19 +413,6 @@ mod test {
     }
 
     #[test]
-    fn test_invalid_action() {
-        let mut env = CartPole::fixed_vals();
-
-        assert_eq!(env.step(10), Err(StepError::InvalidAction(10)));
-
-        assert_eq!(env.cart_pos, 1.0);
-        assert_eq!(env.cart_vel, 0.5);
-        assert_eq!(env.pole_angle, 0.0);
-        assert_eq!(env.pole_vel, 0.5);
-        assert_eq!(env.steps, 0);
-    }
-
-    #[test]
     fn test_angle_threshold() {
         let mut env = CartPole::fixed_vals();
         env.pole_angle = 11.9_f32.to_radians();
@@ -459,59 +441,6 @@ mod test {
         assert!(step_res.truncated);
         assert_eq!(step_res.reward, 1.0);
         assert_eq!(env.step(0), Err(StepError::EpisodeEnded));
-    }
-
-    #[test]
-    fn test_same_seed_repeats_episode() {
-        let actions = [0, 1];
-        for seed in 0..20 {
-            let mut used = CartPole::default();
-            used.reset(Some(seed + 100));
-            for action in [0, 1, 0, 1, 0] {
-                used.step(action).unwrap();
-            }
-
-            let mut fresh = CartPole::default();
-
-            let obs_used = used.reset(Some(seed));
-            let obs_fresh = fresh.reset(Some(seed));
-            assert_eq!(obs_used, obs_fresh);
-
-            let mut step = 0;
-            while !used.is_terminal() {
-                let action = actions[step % actions.len()];
-                let res_used = used.step(action).unwrap();
-                let res_fresh = fresh.step(action).unwrap();
-                assert_eq!(res_used.observation, res_fresh.observation);
-                assert_eq!(res_used.reward, res_fresh.reward);
-                assert_eq!(res_used.terminated, res_fresh.terminated);
-                assert_eq!(res_used.truncated, res_fresh.truncated);
-                step += 1;
-            }
-            assert!(fresh.is_terminal());
-        }
-    }
-
-    #[test]
-    fn test_different_seeds_differ() {
-        let mut env = CartPole::default();
-        let obs_one = env.reset(Some(1));
-        let obs_two = env.reset(Some(2));
-        assert_ne!(obs_one, obs_two);
-    }
-
-    #[test]
-    fn test_reset_without_seed_continues() {
-        let mut env_a = CartPole::default();
-        let first_a = env_a.reset(Some(1));
-        let second_a = env_a.reset(None);
-        assert_ne!(first_a, second_a);
-
-        let mut env_b = CartPole::default();
-        let first_b = env_b.reset(Some(1));
-        let second_b = env_b.reset(None);
-        assert_eq!(first_a, first_b);
-        assert_eq!(second_a, second_b);
     }
 
     #[test]
@@ -586,7 +515,7 @@ mod test {
                 "angle_limit_degrees",
                 "between 0.1 and 180",
                 &[0.09, 180.1],
-                &[3.0, 180.0],
+                &[0.1, 180.0],
             ),
             (
                 |c, v| c.start_range = v,

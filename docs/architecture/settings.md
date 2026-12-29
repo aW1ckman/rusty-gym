@@ -132,7 +132,7 @@ By default the ball moves exactly one paddle width in a step. A faster ball coul
 
 ## Checks and errors
 
-Each environment checks its own settings in one place. A mistake gives a `SettingError`, such as "ball_size must be above 0 and below 1". `open` checks before it connects, so a bad setting gives the same error in-process and remotely. The server checks again, because it cannot trust its clients, and refuses with the existing code for invalid settings.
+Each environment checks its own settings in one place. A mistake gives a `SettingError`, such as "ball_size must be above 0 and below 0.5". `open` checks before it connects, so a bad setting gives the same error in-process and remotely. The server checks again, because it cannot trust its clients, and refuses with the existing code for invalid settings.
 
 In Python, a value out of range raises `ValueError`. An unknown setting or a wrong type raises `TypeError`, and that includes `True` or `False` in place of a number.
 

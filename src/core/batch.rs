@@ -827,62 +827,6 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_works_through_the_trait() {
-        const COUNT: usize = 3;
-        const SEED: u64 = 17;
-
-        let make_batch = || {
-            BatchEnv::new(
-                (0..COUNT)
-                    .map(|_| Box::new(CartPole::default()) as Box<dyn Environment>)
-                    .collect(),
-                Autoreset::SameStep,
-            )
-            .unwrap()
-        };
-
-        let mut via_trait: Box<dyn Batch> = Box::new(make_batch());
-        let mut direct = make_batch();
-
-        assert_eq!(via_trait.env_count(), direct.env_count());
-        assert_eq!(via_trait.observation_len(), direct.observation_len());
-        assert_eq!(via_trait.observation_bounds(), direct.observation_bounds());
-        assert_eq!(via_trait.action_space(), direct.action_space());
-
-        assert_eq!(
-            via_trait.reset(Some(SEED)).unwrap(),
-            direct.reset(Some(SEED)).unwrap()
-        );
-
-        assert_eq!(
-            via_trait.step(&[0, 1]),
-            Err(BatchError::WrongActionCount {
-                expected: COUNT,
-                got: 2,
-            })
-        );
-        assert_eq!(via_trait.step(&[0, 1]), direct.step(&[0, 1]));
-        assert_eq!(
-            via_trait.step(&[0, 1, 2]),
-            Err(BatchError::InvalidAction {
-                index: 2,
-                action: 2,
-            })
-        );
-        assert_eq!(via_trait.step(&[0, 1, 2]), direct.step(&[0, 1, 2]));
-
-        for step_idx in 0..300 {
-            let actions = [step_idx % 2, (step_idx + 1) % 2, (step_idx / 2) % 2];
-            assert_eq!(
-                via_trait.step(&actions).unwrap(),
-                direct.step(&actions).unwrap()
-            );
-        }
-
-        assert_eq!(via_trait.reset(None).unwrap(), direct.reset(None).unwrap());
-    }
-
-    #[test]
     fn test_batch_connection_error_displays_inner_error() {
         use std::error::Error;
 

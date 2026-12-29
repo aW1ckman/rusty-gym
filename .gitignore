@@ -21,10 +21,7 @@ target
 #.idea/
 
 
-# Added by cargo
-
-/target
-
+# Instructions for coding agents
 AGENTS.md
 CLAUDE.md
 
@@ -34,3 +31,6 @@ __pycache__
 .pytest_cache
 *.so
 *.pyd
+
+# Claude Code
+.claude/worktrees

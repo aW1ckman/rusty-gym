@@ -156,7 +156,7 @@ while training:
 
 The docstring of `Batch.step`, the comment on `Autoreset::NextStep` and the README all state this rule, because a loop that misses it trains on false data without an error.
 
-`Batch` defaults to the same step, as Rust does today, because every row is then a real step and a custom loop has nothing to skip. `VectorEnv` defaults to the next step, as Gymnasium does. The cost is two defaults in one package, which the documentation has to state next to both classes.
+`Batch` defaults to the same step, as `BatchSpec::new` does in Rust, because every row is then a real step and a custom loop has nothing to skip. `VectorEnv` defaults to the next step, as Gymnasium does. The cost is two defaults in one package, which the documentation has to state next to both classes.
 
 ## Arrays and actions
 

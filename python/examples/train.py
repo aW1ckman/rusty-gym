@@ -26,11 +26,6 @@ import numpy as np
 import optax
 from rusty_gym import Batch
 
-SETTINGS: dict[str, dict[str, Any]] = {
-    "CartPole": {},
-    "GridWorld": {"grid_size": (5, 5), "start_pos": (0, 0), "goal_pos": (4, 4), "max_steps": 100},
-    "Pong": {},
-}
 # Environments in the batch, and environment steps for each agent.
 TRAINING_SIZE = {"CartPole": (64, 500_000), "GridWorld": (64, 200_000), "Pong": (256, 3_000_000)}
 
@@ -237,7 +232,7 @@ def train(
     recent_returns: list[np.ndarray] = []
     seconds = dict.fromkeys(["stepping", "acting", "learning", "other"], 0.0)
 
-    with Batch(env, env_count, address=address, autoreset=autoreset, **SETTINGS[env]) as batch:
+    with Batch(env, env_count, address=address, autoreset=autoreset) as batch:
         key, init_key = jax.random.split(jax.random.key(seed))
         params = init_params(init_key, batch.observation_len, batch.action_count)
         optimiser_state = optimiser.init(params)
@@ -347,7 +342,7 @@ def evaluate(env: str, policy: Policy, seed: int) -> Score:
     won = np.zeros(EVALUATION_EPISODES, dtype=bool)
     lost = np.zeros(EVALUATION_EPISODES, dtype=bool)
     playing = np.ones(EVALUATION_EPISODES, dtype=bool)
-    with Batch(env, EVALUATION_EPISODES, **SETTINGS[env]) as batch:
+    with Batch(env, EVALUATION_EPISODES) as batch:
         observations = batch.reset(EVALUATION_SEED + seed)
         while playing.any():
             step = batch.step(policy(observations))
@@ -363,7 +358,7 @@ def evaluate(env: str, policy: Policy, seed: int) -> Score:
 
 def random_policy(env: str, seed: int) -> Policy:
     generator = np.random.default_rng(seed)
-    with Batch(env, 1, **SETTINGS[env]) as batch:
+    with Batch(env, 1) as batch:
         action_count = batch.action_count
     return lambda observations: generator.integers(action_count, size=len(observations))
 
@@ -394,7 +389,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("env", choices=SETTINGS)
+    parser.add_argument("env", choices=TRAINING_SIZE)
     parser.add_argument("--seeds", type=positive_int, default=5, help="number of agents to train")
     parser.add_argument("--envs", type=positive_int, help="environments in the batch")
     parser.add_argument("--steps", type=positive_int, help="environment steps for each agent")

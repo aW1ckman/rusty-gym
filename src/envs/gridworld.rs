@@ -3,7 +3,8 @@ use crate::core::{
     spaces::Space,
 };
 use crate::envs::setting::{SettingError, check};
-use std::convert::TryFrom;
+
+const OBS_LABELS: [&str; 2] = ["x", "y"];
 
 /// Settings for a [`GridWorld`] environment.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,7 +89,6 @@ pub struct GridWorld {
     steps: usize,
     terminated: bool,
     truncated: bool,
-    obs_labels: Vec<String>,
 }
 
 impl Default for GridWorld {
@@ -108,7 +108,6 @@ impl GridWorld {
             steps: 0,
             terminated: false,
             truncated: false,
-            obs_labels: vec!["x".to_string(), "y".to_string()],
         })
     }
 
@@ -152,7 +151,7 @@ impl Environment for GridWorld {
         Space::Box {
             low: vec![0.0, 0.0],
             high: vec![1.0, 1.0],
-            labels: self.obs_labels.clone(),
+            labels: OBS_LABELS.map(String::from).into(),
         }
     }
     fn step_into(
@@ -204,6 +203,8 @@ impl Environment for GridWorld {
     }
 }
 
+/// Moves of one cell. `Up` raises y and `Right` raises x.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridWorldAction {
     Up = 0,
     Down = 1,
@@ -231,8 +232,15 @@ mod tests {
 
     #[test]
     fn test_reset() {
-        let mut env = GridWorld::default();
+        let mut env = GridWorld {
+            agent_pos: (3, 2),
+            steps: 10,
+            terminated: true,
+            truncated: true,
+            ..Default::default()
+        };
         env.reset(None);
+        assert_eq!(env.agent_pos, (0, 0));
         assert_eq!(env.steps, 0);
         assert!(!env.terminated);
         assert!(!env.truncated);

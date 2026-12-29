@@ -6,6 +6,15 @@ use crate::core::{
 };
 use crate::envs::setting::{SettingError, check};
 
+const OBS_LABELS: [&str; 6] = [
+    "ball_x",
+    "ball_y",
+    "ball_vx",
+    "ball_vy",
+    "paddle_y",
+    "opp_paddle_y",
+];
+
 /// Settings for a [`Pong`] environment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PongConfig {
@@ -169,7 +178,6 @@ pub struct Pong {
     steps: usize,
     terminated: bool,
     truncated: bool,
-    obs_labels: Vec<String>,
     rng: Xoshiro256PlusPlus,
 }
 
@@ -190,14 +198,6 @@ impl Pong {
             steps: 0,
             terminated: false,
             truncated: false,
-            obs_labels: vec![
-                "ball_x".to_string(),
-                "ball_y".to_string(),
-                "ball_vx".to_string(),
-                "ball_vy".to_string(),
-                "paddle_y".to_string(),
-                "opp_paddle_y".to_string(),
-            ],
             rng: rand::make_rng(),
         };
         pong_game.reset(None);
@@ -234,7 +234,7 @@ impl Default for Pong {
     }
 }
 
-pub struct Paddle {
+struct Paddle {
     paddle_y: f32,
     paddle_x: f32,
     height: f32,
@@ -244,7 +244,7 @@ pub struct Paddle {
 impl Paddle {
     /// Creates a paddle on the agent's side (`agent = true`) or the opponent's side
     /// (`agent = false`) using dimensions and speed from `config`.
-    pub fn new(agent: bool, config: &PongConfig) -> Self {
+    fn new(agent: bool, config: &PongConfig) -> Self {
         let paddle_x = if agent {
             config.paddle_margin
         } else {
@@ -292,7 +292,7 @@ impl Paddle {
     }
 }
 
-pub trait OpponentPolicy {
+trait OpponentPolicy {
     /// Chooses an action for the opponent.
     /// Draw every random number from `rng`, so that a seeded episode can be repeated.
     fn take_action(
@@ -303,14 +303,14 @@ pub trait OpponentPolicy {
     ) -> PongAction;
 }
 
-pub struct TrackingOpponent {
+struct TrackingOpponent {
     reaction: f32,
     dead_zone: f32,
 }
 
 impl TrackingOpponent {
     /// Creates a tracking opponent with the given reaction probability and dead zone.
-    pub fn new(reaction: f32, dead_zone: f32) -> Self {
+    fn new(reaction: f32, dead_zone: f32) -> Self {
         TrackingOpponent {
             reaction,
             dead_zone,
@@ -318,7 +318,7 @@ impl TrackingOpponent {
     }
 
     /// Creates a tracking opponent from `config`, scaling its dead zone by the paddle's reach.
-    pub fn from_config(config: &PongConfig) -> Self {
+    fn from_config(config: &PongConfig) -> Self {
         let dead_zone = config.opponent_error * ((config.paddle_height + config.ball_size) / 2.0);
         Self::new(config.opponent_reaction, dead_zone)
     }
@@ -582,7 +582,7 @@ impl Environment for Pong {
         Space::Box {
             low: vec![0.0, 0.0, -self.config.ball_speed, -max_vy, 0.0, 0.0],
             high: vec![1.0, 1.0, self.config.ball_speed, max_vy, 1.0, 1.0],
-            labels: self.obs_labels.clone(),
+            labels: OBS_LABELS.map(String::from).into(),
         }
     }
 
@@ -595,6 +595,8 @@ impl Environment for Pong {
     }
 }
 
+/// Moves of the agent's paddle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PongAction {
     Stay = 0,
     Up = 1,
@@ -615,7 +617,7 @@ impl TryFrom<usize> for PongAction {
 }
 
 #[derive(PartialEq)]
-pub enum PongEvent {
+enum PongEvent {
     AgentHit,
     OppHit,
     AgentScore,
@@ -658,14 +660,6 @@ mod tests {
                 steps: 0,
                 terminated: false,
                 truncated: false,
-                obs_labels: vec![
-                    "ball_x".to_string(),
-                    "ball_y".to_string(),
-                    "ball_vx".to_string(),
-                    "ball_vy".to_string(),
-                    "paddle_y".to_string(),
-                    "opp_paddle_y".to_string(),
-                ],
                 rng: Xoshiro256PlusPlus::seed_from_u64(0),
             }
         }
@@ -965,8 +959,8 @@ mod tests {
         for _ in 0..100 {
             let action =
                 opponent.take_action(paddle_centre + just_out_of_reach, paddle_centre, &mut rng);
-            assert!(!matches!(action, PongAction::Up));
-            if matches!(action, PongAction::Down) {
+            assert_ne!(action, PongAction::Up);
+            if action == PongAction::Down {
                 chose_down = true;
             }
         }
@@ -976,8 +970,8 @@ mod tests {
         for _ in 0..100 {
             let action =
                 opponent.take_action(paddle_centre - just_out_of_reach, paddle_centre, &mut rng);
-            assert!(!matches!(action, PongAction::Down));
-            if matches!(action, PongAction::Up) {
+            assert_ne!(action, PongAction::Down);
+            if action == PongAction::Up {
                 chose_up = true;
             }
         }
@@ -985,68 +979,19 @@ mod tests {
 
         for _ in 0..100 {
             let action = opponent.take_action(paddle_centre, paddle_centre, &mut rng);
-            assert!(matches!(action, PongAction::Stay));
+            assert_eq!(action, PongAction::Stay);
         }
     }
 
     #[test]
-    fn test_same_seed_repeats_episode() {
-        let actions = [0, 1, 2];
-        let mut opp_moved = false;
-
-        for seed in 0..20 {
-            let mut used = Pong::default();
-            used.reset(Some(seed + 100));
-            for action in [0, 1, 2, 1, 0] {
-                used.step(action).unwrap();
-            }
-
-            let mut fresh = Pong::default();
-
-            let obs_used = used.reset(Some(seed));
-            let obs_fresh = fresh.reset(Some(seed));
-            assert_eq!(obs_used, obs_fresh);
-
-            let mut step = 0;
-            while !used.is_terminal() {
-                let action = actions[step % actions.len()];
-                let res_used = used.step(action).unwrap();
-                let res_fresh = fresh.step(action).unwrap();
-                assert_eq!(res_used.observation, res_fresh.observation);
-                assert_eq!(res_used.reward, res_fresh.reward);
-                assert_eq!(res_used.terminated, res_fresh.terminated);
-                assert_eq!(res_used.truncated, res_fresh.truncated);
-                if res_used.observation[5] != obs_used[5] {
-                    opp_moved = true;
-                }
-                step += 1;
-            }
-            assert!(fresh.is_terminal());
-        }
-
-        assert!(opp_moved);
-    }
-
-    #[test]
-    fn test_different_seeds_differ() {
+    fn test_opponent_plays_in_a_real_episode() {
         let mut env = Pong::default();
-        let obs_one = env.reset(Some(1));
-        let obs_two = env.reset(Some(2));
-        assert_ne!(obs_one, obs_two);
-    }
-
-    #[test]
-    fn test_reset_without_seed_continues() {
-        let mut env_a = Pong::default();
-        let first_a = env_a.reset(Some(1));
-        let second_a = env_a.reset(None);
-        assert_ne!(first_a, second_a);
-
-        let mut env_b = Pong::default();
-        let first_b = env_b.reset(Some(1));
-        let second_b = env_b.reset(None);
-        assert_eq!(first_a, first_b);
-        assert_eq!(second_a, second_b);
+        let start = env.reset(Some(0))[5];
+        let mut moved = false;
+        while !env.is_terminal() {
+            moved |= env.step(PongAction::Stay as usize).unwrap().observation[5] != start;
+        }
+        assert!(moved);
     }
 
     #[test]
