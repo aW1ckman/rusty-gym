@@ -3,7 +3,7 @@ use crate::core::{
     layout::{Array, Discrete},
     spaces::{ActionSpace, ObservationSpace, Space},
 };
-use crate::envs::setting::{SettingError, check};
+use crate::envs::setting::{SettingError, check, check_max_steps};
 use crate::envs::spec::EnvConfig;
 use crate::settings;
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
@@ -14,7 +14,7 @@ settings! {
     /// Settings for a [`CartPole`] environment.
     #[derive(Copy)]
     pub struct CartPoleConfig {
-        /// Maximum steps per episode before truncation. Must be at least 1.
+        /// Maximum steps per episode before truncation. Must be between 1 and 4294967295.
         pub max_steps: usize = 500,
         /// Downward gravitational acceleration in m/s^2. Must be between 0 and 100.
         pub gravity: f32 = 9.8,
@@ -49,7 +49,7 @@ impl CartPoleConfig {
     /// Checks that every setting is within its allowed range.
     /// Fails with a [`SettingError`] naming the first invalid setting.
     pub fn validate(&self) -> Result<(), SettingError> {
-        check(self.max_steps >= 1, "max_steps", "at least 1")?;
+        check_max_steps(self.max_steps)?;
         check(
             (0.0..=100.0).contains(&self.gravity),
             "gravity",
@@ -318,6 +318,7 @@ impl TryFrom<u32> for CartPoleAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envs::setting::MAX_STEPS_RULE;
 
     impl CartPole {
         fn fixed_vals() -> Self {
@@ -563,7 +564,7 @@ mod tests {
                 ..default
             },
             "max_steps",
-            "at least 1",
+            MAX_STEPS_RULE,
         );
     }
 

@@ -19,7 +19,7 @@ settings! {
         /// Width and height of the square grid in cells, including walls. Must be between 4 and 32.
         pub size: usize = 8,
         /// Maximum steps per episode before truncation, or `None` for `4 * size * size`.
-        /// Must be at least 1 when given.
+        /// Must be between 1 and 4294967295 when given.
         pub max_steps: Option<usize> = None,
         /// Side length of the agent's square view in cells. Must be an odd number between 3 and 15.
         pub view_size: usize = 7,
@@ -153,6 +153,7 @@ impl Environment for MiniGridEmpty {
 mod tests {
     use super::*;
     use crate::envs::minigrid::grid::{MiniGridAction, test_support::replay_recorded_file};
+    use crate::envs::setting::MAX_STEPS_RULE;
 
     #[test]
     fn test_recorded_episodes_match_minigrid() {
@@ -270,7 +271,7 @@ mod tests {
                 ..Default::default()
             },
             "max_steps",
-            "at least 1",
+            MAX_STEPS_RULE,
         );
         for bad_view in [0, 1, 2, 4, 6, 14, 16, 17] {
             assert_bad(
@@ -363,5 +364,16 @@ mod tests {
                 "changing {name} had no effect on episode or space"
             );
         }
+    }
+
+    #[test]
+    fn test_rewards_that_overflow_are_rejected() {
+        let config = MiniGridEmptyConfig {
+            goal_reward: -3e38,
+            step_penalty: 3e38,
+            ..Default::default()
+        };
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().starts_with("step_penalty must be"), "{err}");
     }
 }

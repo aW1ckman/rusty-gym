@@ -139,7 +139,7 @@ pub(super) struct Header {
 
 /// Decoded fields of an `Open` request.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct OpenRequest {
+pub(crate) struct OpenRequest {
     pub name: String,
     pub env_version: Option<u32>,
     pub settings: Vec<(String, Value)>,
@@ -149,7 +149,7 @@ pub(super) struct OpenRequest {
 
 /// Decoded fields of an `Opened` reply.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct OpenedReply {
+pub(crate) struct OpenedReply {
     pub env_version: u32,
     pub observation_space: ObservationSpace,
     pub action_space: ActionSpace,
@@ -194,7 +194,7 @@ pub(super) struct Refusal {
 
 /// Errors produced when encoding or decoding a message header or body.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum MessageError {
+pub(crate) enum MessageError {
     WrongVersion { got: u32 },
     Malformed(&'static str),
 }
@@ -430,6 +430,12 @@ impl BatchShape {
         self.env_count
     }
 
+    /// Returns the body size in bytes of the largest message for this batch, in either direction.
+    /// A `Step` can be larger than any reply, because one continuous action holds many values.
+    pub(super) fn largest_message(&self) -> usize {
+        self.largest_reply().max(self.step_body_len())
+    }
+
     /// Returns the body size in bytes of a `Stepped` message when every environment finished.
     pub(super) fn largest_reply(&self) -> usize {
         self.env_count * (self.obs_row_bytes * 2 + 18) + 4
@@ -475,9 +481,10 @@ impl Header {
                 Ok(())
             }
             MessageKind::List => {
-                if self.len != LIST_BODY_LEN {
+                // The exact length is checked after the version, which decides what it should be.
+                if self.len < LIST_BODY_LEN || self.len > MAX_TEXT_MESSAGE {
                     return Err(MessageError::Malformed(
-                        "List body must be 8 bytes; send marker and protocol version",
+                        "List body has an impossible length; send marker and protocol version",
                     ));
                 }
                 Ok(())
@@ -906,7 +913,7 @@ pub(super) fn encode_list(out: &mut Vec<u8>) {
 /// Encodes an `Open` request into `out`, clearing any previous contents.
 /// Fails with [`MessageError::Malformed`] if any name, value, setting count or total size exceeds
 /// the protocol limits.
-pub(super) fn encode_open(req: &OpenRequest, out: &mut Vec<u8>) -> Result<(), MessageError> {
+pub(crate) fn encode_open(req: &OpenRequest, out: &mut Vec<u8>) -> Result<(), MessageError> {
     let mut writer = Writer::new(out, MAX_OPEN_MESSAGE);
     writer.write_bytes(MARKER)?;
     writer.write_u32(VERSION)?;
@@ -963,7 +970,7 @@ pub(super) fn encode_step(actions: Actions<'_>, out: &mut Vec<u8>) {
 /// Encodes an `Opened` reply into `out`, clearing any previous contents.
 /// Fails with [`MessageError::Malformed`] if spaces, settings or total size exceed the protocol
 /// limits.
-pub(super) fn encode_opened(reply: &OpenedReply, out: &mut Vec<u8>) -> Result<(), MessageError> {
+pub(crate) fn encode_opened(reply: &OpenedReply, out: &mut Vec<u8>) -> Result<(), MessageError> {
     let mut writer = Writer::new(out, MAX_OPENED_MESSAGE);
     writer.write_u32(reply.env_version)?;
     writer.write_observation_space(&reply.observation_space)?;
@@ -976,7 +983,7 @@ pub(super) fn encode_opened(reply: &OpenedReply, out: &mut Vec<u8>) -> Result<()
 /// Encodes a `Listing` reply into `out`, clearing any previous contents.
 /// Fails with [`MessageError::Malformed`] if the environment count, settings, text or total size
 /// exceed the protocol limits.
-pub(super) fn encode_listing(envs: &[EnvInfo], out: &mut Vec<u8>) -> Result<(), MessageError> {
+pub(crate) fn encode_listing(envs: &[EnvInfo], out: &mut Vec<u8>) -> Result<(), MessageError> {
     if envs.len() > MAX_LISTING_ENVS {
         return Err(MessageError::Malformed(
             "too many environments in listing; register at most 1024",
@@ -1410,11 +1417,6 @@ fn read_flags(bytes: &[u8], out: &mut Vec<bool>) -> Result<(), MessageError> {
 /// Decodes a `List` request body, verifying marker and protocol version.
 /// Fails with `WrongVersion` or `Malformed`.
 pub(super) fn decode_list(body: &[u8]) -> Result<(), MessageError> {
-    if body.len() != LIST_BODY_LEN {
-        return Err(MessageError::Malformed(
-            "List body must be 8 bytes; send marker and protocol version",
-        ));
-    }
     let mut reader = Reader::new(body);
     if reader.take(MARKER.len())? != MARKER {
         return Err(MessageError::Malformed(
@@ -2980,7 +2982,7 @@ mod tests {
                 Err(MessageError::Malformed(_))
             ));
             assert!(matches!(
-                check(MessageKind::List, 9, s),
+                check(MessageKind::List, MAX_TEXT_MESSAGE + 1, s),
                 Err(MessageError::Malformed(_))
             ));
         }
@@ -3111,6 +3113,43 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn test_wide_actions_count_towards_the_largest_message() {
+        let space = ObservationSpace::single("state", Space::Discrete(2));
+        let action = ActionSpace::Continuous {
+            low: vec![-1.0; 1000],
+            high: vec![1.0; 1000],
+            labels: vec![],
+        };
+        let shape = BatchShape::for_spaces(10, &space, &action).unwrap();
+        assert!(shape.largest_reply() < 1000);
+        assert_eq!(shape.largest_message(), 10 * 1000 * 4);
+    }
+
+    #[test]
+    fn test_newer_list_is_refused_for_its_version() {
+        let mut body = MARKER.to_vec();
+        body.extend_from_slice(&(VERSION + 1).to_le_bytes());
+        body.extend_from_slice(b"a field added later");
+        let header = Header {
+            kind: MessageKind::List,
+            len: body.len(),
+        };
+        assert_eq!(header.check_length(None), Ok(()));
+        assert_eq!(
+            decode_list(&body),
+            Err(MessageError::WrongVersion { got: VERSION + 1 })
+        );
+
+        let mut long = Vec::new();
+        encode_list(&mut long);
+        long.push(0);
+        assert!(matches!(
+            decode_list(&long[HEADER_LEN..]),
+            Err(MessageError::Malformed(_))
+        ));
     }
 
     // The encoders refuse these as well, so the messages are written by hand.

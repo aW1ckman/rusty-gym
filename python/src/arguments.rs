@@ -121,8 +121,10 @@ fn python_to_value(value: &Bound<'_, PyAny>, name: &str, depth: usize) -> PyResu
     }
     if let Ok(array) = value.cast::<PyUntypedArray>() {
         if array.ndim() == 0 {
+            // An object array can hold itself.
+            check_depth(name, depth)?;
             let scalar = value.call_method0(intern!(py, "item"))?;
-            return python_to_value(&scalar, name, depth);
+            return python_to_value(&scalar, name, depth + 1);
         }
         return sequence_to_value(value, name, depth);
     }
@@ -164,12 +166,17 @@ fn int_to_value(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Value> {
     }
 }
 
-fn sequence_to_value(value: &Bound<'_, PyAny>, name: &str, depth: usize) -> PyResult<Value> {
+fn check_depth(name: &str, depth: usize) -> PyResult<()> {
     if depth >= MAX_PYTHON_DEPTH {
         return Err(PyValueError::new_err(format!(
             "{name} is nested too deeply; use shallower sequences"
         )));
     }
+    Ok(())
+}
+
+fn sequence_to_value(value: &Bound<'_, PyAny>, name: &str, depth: usize) -> PyResult<Value> {
+    check_depth(name, depth)?;
     let mut items = Vec::new();
     for item in value.try_iter()? {
         items.push(python_to_value(&item?, name, depth + 1)?);

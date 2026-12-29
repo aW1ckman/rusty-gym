@@ -5,7 +5,7 @@ use crate::envs::{
     registry::{EnvInfo, Registry},
     spec::{BatchSpec, BatchSpecError},
 };
-use crate::remote::client::{RemoteBatch, RemoteConfig, list_environments};
+use crate::remote::client::{RemoteBatch, RemoteConfig, check_request, list_environments};
 
 /// Where a batch opened with [`open`] runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +55,7 @@ pub fn open(spec: &BatchSpec, location: &Location) -> Result<Box<dyn Batch>, Ope
         }
         Location::Remote(config) => {
             let remote_spec = spec.prepare_remote().map_err(OpenError::Spec)?;
+            check_request(&remote_spec, spec.count, spec.autoreset).map_err(OpenError::Spec)?;
             let batch = RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, config)
                 .map_err(OpenError::Connection)?;
             Ok(Box::new(batch))
@@ -369,5 +370,19 @@ mod tests {
             assert_eq!(open_conn.to_string(), conn_err.to_string());
             assert!(open_conn.source().is_none());
         }
+    }
+
+    #[test]
+    fn test_settings_too_large_to_send_fail_before_connecting() {
+        // Nothing listens here, so an attempt to connect would give another error.
+        let (_guard, refused_addr) = refused_socket();
+        let location = Location::Remote(RemoteConfig::new(refused_addr.to_string()));
+        let spec = BatchSpec::named("CartPole", 2).set("gravity", "g".repeat(5000));
+        let err = open(&spec, &location).err().unwrap();
+        assert!(
+            matches!(err, OpenError::Spec(BatchSpecError::TooLarge { .. })),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("refused"), "{err}");
     }
 }

@@ -390,6 +390,9 @@ def test_bad_actions_change_nothing(actions, error, message, address):
         (("CartPole", 1), {"max_steps": np.bool_(False)}, TypeError, "max_steps"),
         (("CartPole", 1), {"max_steps": 1.5}, TypeError, "max_steps"),
         (("CartPole", 1), {"max_steps": 0}, ValueError, "max_steps"),
+        (("CartPole", 1), {"max_steps": 10**20}, ValueError, "max_steps must be"),
+        (("CartPole", 1), {"max_steps": -(10**20)}, ValueError, "max_steps must be"),
+        (("CartPole", 1), {"max_steps": np.uint64(2**63)}, ValueError, "max_steps must be"),
         (("CartPole", 1), {"gravity": True}, TypeError, "gravity"),
         (("CartPole", 1), {"gravity": False}, TypeError, "gravity"),
         (("CartPole", 1), {"gravity": np.bool_(True)}, TypeError, "gravity"),
@@ -1125,3 +1128,16 @@ def test_environments_errors_and_gil_release():
 
     assert len(errors) == 1
     assert "timed out" in str(errors[0])
+
+
+def test_array_that_holds_itself_is_refused():
+    loop = np.empty((), dtype=object)
+    loop[()] = loop
+    with pytest.raises(ValueError, match="gravity is nested too deeply"):
+        Batch("CartPole", 1, gravity=loop)
+
+
+def test_settings_too_large_to_send_are_a_value_error():
+    # Nothing listens at the address, so a request that was sent would fail in another way.
+    with pytest.raises(ValueError, match="too large to send"):
+        Batch("CartPole", 1, address="127.0.0.1:1", gravity="g" * 5000)

@@ -193,9 +193,16 @@ impl fmt::Debug for BatchSpec {
 /// Errors returned when validating or building a batch from a [`BatchSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchSpecError {
-    UnknownEnvironment { name: String, known: Vec<String> },
+    UnknownEnvironment {
+        name: String,
+        known: Vec<String>,
+    },
     Environment(SettingError),
     Batch(BatchCreateError),
+    /// The settings do not fit in a message to a server.
+    TooLarge {
+        reason: String,
+    },
 }
 
 impl fmt::Display for BatchSpecError {
@@ -213,6 +220,9 @@ impl fmt::Display for BatchSpecError {
             }
             BatchSpecError::Environment(err) => err.fmt(f),
             BatchSpecError::Batch(err) => err.fmt(f),
+            BatchSpecError::TooLarge { reason } => {
+                write!(f, "settings are too large to send to a server: {reason}")
+            }
         }
     }
 }
@@ -220,7 +230,7 @@ impl fmt::Display for BatchSpecError {
 impl std::error::Error for BatchSpecError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            BatchSpecError::UnknownEnvironment { .. } => None,
+            BatchSpecError::UnknownEnvironment { .. } | BatchSpecError::TooLarge { .. } => None,
             BatchSpecError::Environment(err) => err.source(),
             BatchSpecError::Batch(err) => err.source(),
         }

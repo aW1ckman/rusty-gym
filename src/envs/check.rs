@@ -3,16 +3,17 @@
 use std::{fmt, slice};
 
 use crate::core::{
-    batch::validate_env_spaces,
+    batch::{Autoreset, validate_env_spaces},
     environment::{Environment, StepError, StepOutcome},
     layout::{ActionKind, Actions, Layout, PartData, PartStore},
     spaces::{ActionSpace, ObservationSpace, Space},
 };
 use crate::envs::{
-    registry::{describe_env, listing_problem},
+    registry::{describe_env, message_problem},
     setting::Value,
     spec::EnvConfig,
 };
+use crate::remote::protocol::{OpenRequest, OpenedReply, encode_open, encode_opened};
 
 const SEEDS: u64 = 5;
 /// Some environments have episodes with no end.
@@ -64,7 +65,7 @@ fn broken(rule: &'static str, detail: impl Into<String>) -> RuleError {
 /// passed on.
 pub fn check_environment<C: EnvConfig>(config: &C) -> Result<(), RuleError> {
     let spaces = check_spaces(config)?;
-    check_limits(config)?;
+    check_limits(config, &spaces)?;
     play_alone(config, &spaces, SEEDS, |_| None)?;
     check_repeats(config, &spaces)?;
     check_continues(config, &spaces)?;
@@ -545,7 +546,7 @@ fn same_spaces<E: Environment>(
     Ok(())
 }
 
-fn check_limits<C: EnvConfig>(config: &C) -> Result<(), RuleError> {
+fn check_limits<C: EnvConfig>(config: &C, spaces: &Spaces) -> Result<(), RuleError> {
     if C::NAME.is_empty() {
         return Err(broken(LIMITS, "the name is empty; give EnvConfig::NAME"));
     }
@@ -553,10 +554,41 @@ fn check_limits<C: EnvConfig>(config: &C) -> Result<(), RuleError> {
         ("the default config", describe_env(&C::default())),
         ("this config", describe_env(config)),
     ] {
-        if let Some(problem) = listing_problem(&info) {
+        if let Some(problem) = message_problem(&info) {
             return Err(broken(LIMITS, format!("in {what}, {problem}")));
         }
     }
+
+    // The messages that open a batch on a server, in the form that the server and client send.
+    let too_large = |what: &str, err| {
+        broken(
+            LIMITS,
+            format!("a server could not serve it: {what} do not fit ({err})"),
+        )
+    };
+    let owned = |config: &C| -> Vec<(String, Value)> {
+        let settings = config.list().into_iter();
+        settings
+            .map(|(name, value)| (name.to_string(), value))
+            .collect()
+    };
+    let request = OpenRequest {
+        name: C::NAME.to_string(),
+        env_version: Some(C::VERSION),
+        settings: owned(config),
+        count: 1,
+        autoreset: Autoreset::SameStep,
+    };
+    encode_open(&request, &mut Vec::new())
+        .map_err(|err| too_large("the settings together", err))?;
+    let reply = OpenedReply {
+        env_version: C::VERSION,
+        observation_space: spaces.observation.clone(),
+        action_space: spaces.action.clone(),
+        settings: owned(&config.resolved()),
+    };
+    encode_opened(&reply, &mut Vec::new())
+        .map_err(|err| too_large("the names, labels, shapes and bounds of the spaces", err))?;
     Ok(())
 }
 
@@ -569,6 +601,17 @@ fn play_alone<C: EnvConfig>(
     inspect: impl Fn(&Store<C::Env>) -> Option<String>,
 ) -> Result<(), RuleError> {
     let mut alone = runner(config, spaces, false)?;
+    let action = spaces.action(0, 0);
+    alone
+        .step(spaces, &action, format_args!("the first step after build"))?
+        .map_err(|err| {
+            broken(
+                ACCEPTS,
+                format!(
+                    "an environment straight from build refused {action:?} with {err:?}; return it ready to step"
+                ),
+            )
+        })?;
     let inspect = |store: &Store<C::Env>, at: fmt::Arguments<'_>| match inspect(store) {
         Some(problem) => Err(broken(BOUNDS, format!("{at}: {problem}"))),
         None => Ok(()),
@@ -955,6 +998,7 @@ mod tests {
                 done: false,
             };
             env.restart();
+            env.done = env.has("not ready when built");
             Ok(env)
         }
 
@@ -988,7 +1032,11 @@ mod tests {
                         shape: vec![2],
                         low: vec![0.0, 0.0],
                         high: vec![high, f32::INFINITY],
-                        labels: Vec::new(),
+                        labels: if self.has("long label") {
+                            vec!["l".repeat(300), "short".to_string()]
+                        } else {
+                            Vec::new()
+                        },
                     },
                 ),
                 (
@@ -1130,7 +1178,11 @@ mod tests {
 
     #[test]
     fn test_accepted_actions_rule_is_reported() {
-        for fault in ["refuses a valid action", "stays ended"] {
+        for fault in [
+            "refuses a valid action",
+            "stays ended",
+            "not ready when built",
+        ] {
             assert_breaks(&faulty(fault), ACCEPTS);
         }
     }
@@ -1196,6 +1248,8 @@ mod tests {
     fn test_message_limits_rule_is_reported() {
         let detail = assert_breaks(&faulty(&"x".repeat(5000)), LIMITS);
         assert!(detail.contains("fault"), "{detail}");
+        let detail = assert_breaks(&faulty("long label"), LIMITS);
+        assert!(detail.contains("labels"), "{detail}");
     }
 
     settings! {

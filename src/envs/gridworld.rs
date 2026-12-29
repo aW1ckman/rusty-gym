@@ -3,7 +3,7 @@ use crate::core::{
     layout::{Array, Discrete},
     spaces::{ActionSpace, ObservationSpace, Space},
 };
-use crate::envs::setting::{SettingError, check};
+use crate::envs::setting::{SettingError, check, check_max_steps};
 use crate::envs::spec::EnvConfig;
 use crate::settings;
 
@@ -13,7 +13,7 @@ settings! {
     /// Settings for a [`GridWorld`] environment.
     #[derive(Copy)]
     pub struct GridWorldConfig {
-        /// Width and height of the grid in cells. Each must be at least 2.
+        /// Width and height of the grid in cells. Each must be between 2 and 4294967295.
         pub grid_size: (usize, usize) = (5, 5),
         /// Starting `(x, y)` cell in grid coordinates. Must lie inside `grid_size`.
         pub start_pos: (usize, usize) = (0, 0),
@@ -21,7 +21,7 @@ settings! {
         /// `(grid_size.0 - 1, grid_size.1 - 1)`. Must lie inside `grid_size` and differ from
         /// `start_pos`.
         pub goal_pos: Option<(usize, usize)> = None,
-        /// Maximum steps per episode before truncation. Must be at least 1.
+        /// Maximum steps per episode before truncation. Must be between 1 and 4294967295.
         pub max_steps: usize = 100,
         /// Reward given on reaching the goal. Must be finite.
         pub goal_reward: f32 = 1.0,
@@ -46,9 +46,11 @@ impl GridWorldConfig {
     /// Fails with a [`SettingError`] naming the first invalid setting.
     pub fn validate(&self) -> Result<(), SettingError> {
         check(
-            self.grid_size.0 >= 2 && self.grid_size.1 >= 2,
+            [self.grid_size.0, self.grid_size.1]
+                .iter()
+                .all(|&side| side >= 2 && u32::try_from(side).is_ok()),
             "grid_size",
-            "at least 2 on each axis",
+            "between 2 and 4294967295 on each axis",
         )?;
         check(
             self.start_pos.0 < self.grid_size.0 && self.start_pos.1 < self.grid_size.1,
@@ -66,7 +68,7 @@ impl GridWorldConfig {
             "goal_pos",
             "different from start_pos",
         )?;
-        check(self.max_steps >= 1, "max_steps", "at least 1")?;
+        check_max_steps(self.max_steps)?;
         check(self.goal_reward.is_finite(), "goal_reward", "finite")?;
         check(self.timeout_reward.is_finite(), "timeout_reward", "finite")?;
         check(self.step_reward.is_finite(), "step_reward", "finite")?;
@@ -240,6 +242,7 @@ impl TryFrom<u32> for GridWorldAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envs::setting::MAX_STEPS_RULE;
 
     #[test]
     fn test_reset() {
@@ -454,22 +457,22 @@ mod tests {
             (
                 |c| c.grid_size = (0, 5),
                 "grid_size",
-                "at least 2 on each axis",
+                "between 2 and 4294967295 on each axis",
             ),
             (
                 |c| c.grid_size = (1, 5),
                 "grid_size",
-                "at least 2 on each axis",
+                "between 2 and 4294967295 on each axis",
             ),
             (
                 |c| c.grid_size = (5, 0),
                 "grid_size",
-                "at least 2 on each axis",
+                "between 2 and 4294967295 on each axis",
             ),
             (
                 |c| c.grid_size = (5, 1),
                 "grid_size",
-                "at least 2 on each axis",
+                "between 2 and 4294967295 on each axis",
             ),
             (|c| c.start_pos = (5, 0), "start_pos", "inside grid_size"),
             (|c| c.start_pos = (0, 5), "start_pos", "inside grid_size"),
@@ -499,7 +502,7 @@ mod tests {
                 "goal_pos",
                 "different from start_pos",
             ),
-            (|c| c.max_steps = 0, "max_steps", "at least 1"),
+            (|c| c.max_steps = 0, "max_steps", MAX_STEPS_RULE),
         ];
 
         for (set, name, rule) in other {

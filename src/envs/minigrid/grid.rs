@@ -4,7 +4,7 @@ use crate::core::{
     environment::{StepError, StepOutcome},
     spaces::{ActionSpace, ObservationSpace, Space},
 };
-use crate::envs::setting::{SettingError, check};
+use crate::envs::setting::{SettingError, check, check_max_steps};
 
 // A server lets its clients choose the size, so this also limits the memory of a batch.
 pub(super) const MAX_SIZE: usize = 32;
@@ -165,11 +165,7 @@ pub(super) fn validate_common(
     step_penalty: f32,
 ) -> Result<(), SettingError> {
     check((min_size..=MAX_SIZE).contains(&size), "size", size_rule)?;
-    check(
-        max_steps.is_none_or(|steps| steps >= 1),
-        "max_steps",
-        "at least 1",
-    )?;
+    max_steps.map_or(Ok(()), check_max_steps)?;
     check(
         (MIN_VIEW_SIZE..=MAX_VIEW_SIZE).contains(&view_size) && view_size % 2 == 1,
         "view_size",
@@ -180,6 +176,11 @@ pub(super) fn validate_common(
         step_penalty.is_finite() && step_penalty >= 0.0,
         "step_penalty",
         "finite and at least 0",
+    )?;
+    check(
+        (goal_reward - step_penalty).is_finite(),
+        "step_penalty",
+        "small enough that goal_reward - step_penalty is finite",
     )?;
     Ok(())
 }

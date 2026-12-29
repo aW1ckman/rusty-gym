@@ -134,7 +134,15 @@ rusty_gym.environments(address="127.0.0.1:7450")  # names, versions, settings an
 batch = Batch("Maze", 1024, address="127.0.0.1:7450", size=12)
 ```
 
-`check_environment(&MazeConfig::default())` runs the rules that the built-in environments are tested against. It checks that a seed repeats an episode, that observations stay within their bounds and match the described spaces, and that a failed step changes nothing. The built-in environments are tested with the same function.
+`check_environment(&MazeConfig::default())` runs the rules that the built-in environments are tested against. It checks that a seed repeats an episode, that observations stay within their bounds and match the described spaces, and that a failed step changes nothing. It also checks that a server could describe the environment, because names, labels and settings have limits. The built-in environments are tested with the same function.
+
+Some points that an author meets:
+
+- `settings!` already derives `Debug`, `Clone` and `PartialEq`. Add others, such as `Copy`, above the struct.
+- A setting that follows another one is an `Option`. `EnvConfig::resolved` fills it in, so that clients see the value in use.
+- An observation has at most four parts.
+- An environment with `type Action = Continuous` receives a slice of `f32`, which `BatchEnv` has already checked and moved within the bounds. It must still refuse a value that is not finite, for callers that step it directly. `src/envs/pendulum.rs` is an example.
+- A server limits the size of messages and not what an environment stores, so limit any setting that decides how much memory it takes.
 
 ## Actions and observations
 
@@ -187,7 +195,7 @@ In next-step mode, the step that only restarts an environment counts towards nei
 
 `settings!` takes the struct with a default next to each field. It writes the struct, its `Default`, and the functions that list and change settings by name. The comments on the fields become the descriptions that Python shows. Messages and Python arguments work from those names, so a new setting is one line in the environment's own file. Before this design, each one was written by hand in five places.
 
-A setting can be a whole number, an `f32`, a boolean, text, a pair or an `Option`. An `Option` lets a default follow another setting, as `goal_pos` does today. MiniGrid's step limit does the same, because it depends on the size.
+A setting can be a `usize`, `u32`, `i32`, `i64`, `f32`, boolean, text, a pair or an `Option`. An `Option` lets a default follow another setting, as `goal_pos` does today. MiniGrid's step limit does the same, because it depends on the size.
 
 The checks stay in the environment's file. Errors name the setting, and there are three kinds: an unknown name, a wrong type and a value that breaks a rule. Python raises `TypeError` for the first two and `ValueError` for the third, as it does now, in both locations.
 
@@ -260,8 +268,8 @@ An earlier prototype compared a layout as a type with types known only at run ti
 | Later change | Where it fits |
 |---|---|
 | Environments written in Python | An entry in a registry inside the Python program, so they need no server. In a test, Numba compiled a CartPole written in Python, and Rust called it through its address at about the speed of a Rust environment |
-| Whole batches, such as Atari | A registry entry produces a `Batch` and not an `Environment`, so an engine that steps many worlds at once can have its own entry. It would report its own totals and restarts |
-| Settings that differ within a batch | Settings have names, so `Open` can carry a list of values for one of them |
-| Action masks | Another named part of the observation, as `Array<u8>`. Refusing masked actions would be a new rule in `BatchEnv` |
+| Whole batches, such as Atari | A registry entry produces a `Batch` and not an `Environment`, so an engine that steps many worlds at once can have its own entry. It would report its own totals and restarts. The library must first let other crates create `Observations` and add such an entry, which are both additions |
+| Settings that differ within a batch | Settings have names, so `Open` can say that one of them differs. It needs its own kind of value, because a list already stands for a pair, and `batch.settings` needs a form for it |
+| Action masks | Another named part of the observation, as `Array<u8>`. If masked actions are to be refused, the space must say which part is the mask, and the check that `BatchEnv` and `RemoteBatch` share must know it |
 | Rendering | A method on `Environment` that writes an image and does nothing by default, with a request of its own |
 | Threads within a batch | Inside `BatchEnv`. They slow down environments as cheap as these, so reconsider them with the first costly one |

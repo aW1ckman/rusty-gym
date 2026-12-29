@@ -5,7 +5,7 @@ use crate::core::{
     layout::{Array, Discrete},
     spaces::{ActionSpace, ObservationSpace, Space},
 };
-use crate::envs::setting::{SettingError, check};
+use crate::envs::setting::{SettingError, check, check_max_steps};
 use crate::envs::spec::EnvConfig;
 use crate::settings;
 
@@ -22,7 +22,7 @@ settings! {
     /// Settings for a [`Pong`] environment.
     #[derive(Copy)]
     pub struct PongConfig {
-        /// Maximum steps per episode before truncation. Must be at least 1.
+        /// Maximum steps per episode before truncation. Must be between 1 and 4294967295.
         pub max_steps: usize = 1000,
         /// Reward given when the agent hits the ball. Must be finite.
         pub hit_reward: f32 = 0.1,
@@ -73,7 +73,7 @@ impl PongConfig {
     /// Checks that every setting is within its allowed range.
     /// Fails with a [`SettingError`] naming the first invalid setting.
     pub fn validate(&self) -> Result<(), SettingError> {
-        check(self.max_steps >= 1, "max_steps", "at least 1")?;
+        check_max_steps(self.max_steps)?;
         check(self.hit_reward.is_finite(), "hit_reward", "finite")?;
         check(self.score_reward.is_finite(), "score_reward", "finite")?;
         check(self.concede_reward.is_finite(), "concede_reward", "finite")?;
@@ -618,6 +618,7 @@ enum PongEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envs::setting::MAX_STEPS_RULE;
 
     struct StayOpponent;
 
@@ -1142,7 +1143,7 @@ mod tests {
                 ..default
             },
             "max_steps",
-            "at least 1",
+            MAX_STEPS_RULE,
         );
         // The second case adds up to 0.5, where rounding puts the serve inside a paddle.
         for (paddle_margin, paddle_width, ball_size) in [(0.4, 0.09, 0.02), (0.1, 0.1, 0.3)] {

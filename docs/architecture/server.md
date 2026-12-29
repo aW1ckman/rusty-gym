@@ -101,8 +101,10 @@ The cost to in-process callers is that `reset` returns a `Result`, and that `Bat
 
 ```rust
 pub enum BatchError {
+    WrongActionKind,
     WrongActionCount { expected: usize, got: usize },
-    InvalidAction { index: usize, action: usize },
+    InvalidAction { index: usize, action: u32 },
+    NonFiniteAction { index: usize },
     Connection(ConnectionError),
 }
 
@@ -114,8 +116,10 @@ pub enum ConnectionError {
 }
 
 pub enum BatchSpecError {
+    UnknownEnvironment { name: String, known: Vec<String> },
     Environment(SettingError),
     Batch(BatchCreateError),
+    TooLarge { reason: String }, // the settings do not fit in a message
 }
 
 pub enum OpenError {
@@ -151,7 +155,7 @@ The server can answer any request with `Failed`, which holds a code and a readab
 
 `Open` and `List` begin with a fixed marker and a version number, whose layout never changes. `Failed` keeps its layout too, so an older client can read why it was refused. Any other change to the layout of a message raises the version. The server refuses a client with a different version, so the two must be upgraded together. A change to an environment raises that environment's own version instead.
 
-The receiver checks the kind and length of each message before it reserves memory. `Open` and `Failed` may be at most 64 KiB, `Listing` 1 MiB and `Opened` 16 MiB. Inside them, the numbers of parts, dimensions, settings and list items, the lengths of names and texts, and the depth of lists all have limits. Both sides know the largest valid size of every other message from the count and the spaces, and a client refuses a batch whose replies could pass 1 GiB. Flags, indices and discrete values are checked before use.
+The receiver checks the kind and length of each message before it reserves memory. `Open` and `Failed` may be at most 64 KiB, `Listing` 1 MiB and `Opened` 16 MiB. Inside them, the numbers of parts, dimensions, settings and list items, the lengths of names and texts, and the depth of lists all have limits. Both sides know the largest valid size of every other message from the count and the spaces, and a client refuses a batch whose messages could pass 1 GiB. Flags, indices and discrete values are checked before use.
 
 Each message is built in one buffer, and both ends turn on `TCP_NODELAY`. Without this, a message sent in two parts took 86 ms for each exchange in a test, compared with 38 µs. A message of up to 1 MiB is sent with one write. Longer ones take several, because Windows accepts a write of any size at once and the time limit would never apply.
 
@@ -171,7 +175,7 @@ Threads suit this work because each client keeps its thread busy computing. In t
 | Open batches | 64 | Limits memory. The next client is refused with a message |
 | Connections | 128 | Limits threads, including clients that have not sent `Open`. Any more are closed at once |
 | Environments per batch | 65,536 | Limits the memory one client can claim |
-| Largest message | 64 MiB | Limits memory for environments with large observations |
+| Largest message | 64 MiB | Limits memory for environments with large observations or many action values |
 | Time limit | 30 seconds | Frees connections that stall |
 
 The limits on environments and message size apply only to the server, so a very large batch can work in-process and be refused remotely. The server builds one environment to learn its spaces, and checks the limits before it builds the rest. These limits do not cover what an environment stores for itself. Clients choose the settings, so an environment has to limit any setting that decides how much memory it takes, as MiniGrid limits its size.

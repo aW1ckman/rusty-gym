@@ -61,10 +61,10 @@ batch.settings  # every value in use, including the defaults
 
 | GridWorld | Default | Allowed |
 |---|---|---|
-| `grid_size` | (5, 5) | Each side at least 2 |
+| `grid_size` | (5, 5) | Each side from 2 to 4,294,967,295 |
 | `start_pos` | (0, 0) | Inside the grid |
 | `goal_pos` | The far corner | Inside the grid, and not the start |
-| `max_steps` | 100 | At least 1 |
+| `max_steps` | 100 | 1 to 4,294,967,295, as everywhere |
 | `goal_reward`, `timeout_reward`, `step_reward` | 1, -1, -0.01 | Any finite number |
 
 | CartPole | Default | Allowed |
@@ -103,7 +103,7 @@ The defaults of `paddle_height` and `opponent_error` are rounded in this table. 
 | `max_steps` | 4 or 10 times the square of `size` | At least 1 |
 | `view_size` | 7 | Odd, 3 to 15 |
 | `goal_reward` | 1 | Any finite number |
-| `step_penalty` | 0.9 | At least 0 |
+| `step_penalty` | 0.9 | At least 0, and `goal_reward` less this must be finite |
 | `random_start`, for Empty only | No | Yes or no |
 
 | Pendulum | Default | Allowed |
@@ -133,7 +133,7 @@ By default the ball moves exactly one paddle width in a step. A faster ball coul
 
 ## Checks and errors
 
-Each environment checks its own settings in one place. A mistake gives a `SettingError`, such as "ball_size must be above 0 and below 0.5". `open` checks before it connects, so a bad setting gives the same error in-process and remotely. The server checks again, because it cannot trust its clients, and refuses with the existing code for invalid settings.
+Each environment checks its own settings in one place. A mistake gives a `SettingError`, such as "ball_size must be above 0 and below 0.5". `open` checks before it connects, so a bad setting gives the same error in-process and remotely. The server checks again, because it cannot trust its clients, and refuses an unknown setting, a wrong type and a value out of range with a code for each.
 
 In Python, a value out of range raises `ValueError`. An unknown setting or a wrong type raises `TypeError`, and that includes `True` or `False` in place of a number.
 

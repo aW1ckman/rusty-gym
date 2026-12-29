@@ -12,7 +12,10 @@ use crate::core::{
     layout::{Actions, Observations},
     spaces::{ActionSpace, ObservationSpace},
 };
-use crate::envs::{registry::EnvInfo, spec::RemoteSpec};
+use crate::envs::{
+    registry::EnvInfo,
+    spec::{BatchSpecError, RemoteSpec},
+};
 use crate::remote::{
     connection::{Connection, Deadline, ReceiveError, map_io_error},
     protocol::{
@@ -126,6 +129,43 @@ pub(crate) fn list_environments(config: &RemoteConfig) -> Result<Vec<EnvInfo>, C
     Ok(decode_listing(&wire_in)?)
 }
 
+fn open_request(spec: &RemoteSpec, count: usize, autoreset: Autoreset) -> OpenRequest {
+    match spec {
+        RemoteSpec::Typed {
+            name,
+            version,
+            settings,
+            ..
+        } => OpenRequest {
+            name: (*name).to_string(),
+            env_version: Some(*version),
+            settings: settings.clone(),
+            count,
+            autoreset,
+        },
+        RemoteSpec::Named { name, settings } => OpenRequest {
+            name: name.clone(),
+            env_version: None,
+            settings: settings.clone(),
+            count,
+            autoreset,
+        },
+    }
+}
+
+/// Fails with [`BatchSpecError::TooLarge`] if the request for this batch does not fit in a message,
+/// so that the caller learns this without a server.
+pub(crate) fn check_request(
+    spec: &RemoteSpec,
+    count: usize,
+    autoreset: Autoreset,
+) -> Result<(), BatchSpecError> {
+    let request = open_request(spec, count, autoreset);
+    encode_open(&request, &mut Vec::new()).map_err(|err| BatchSpecError::TooLarge {
+        reason: err.to_string(),
+    })
+}
+
 impl RemoteBatch {
     /// Connects to a server and opens the batch described by `spec`.
     /// For a typed spec, checks that the server's version and spaces match what was built locally.
@@ -139,27 +179,7 @@ impl RemoteBatch {
         autoreset: Autoreset,
         config: &RemoteConfig,
     ) -> Result<Self, ConnectionError> {
-        let req = match spec {
-            RemoteSpec::Typed {
-                name,
-                version,
-                settings,
-                ..
-            } => OpenRequest {
-                name: (*name).to_string(),
-                env_version: Some(*version),
-                settings: settings.clone(),
-                count,
-                autoreset,
-            },
-            RemoteSpec::Named { name, settings } => OpenRequest {
-                name: name.clone(),
-                env_version: None,
-                settings: settings.clone(),
-                count,
-                autoreset,
-            },
-        };
+        let req = open_request(spec, count, autoreset);
 
         let mut wire_out = Vec::new();
         encode_open(&req, &mut wire_out).map_err(|err| ConnectionError::Refused {
@@ -191,7 +211,7 @@ impl RemoteBatch {
 
         let shape = BatchShape::for_spaces(count, &opened.observation_space, &opened.action_space)
             .ok_or(ConnectionError::InvalidReply)?;
-        if shape.largest_reply() > MAX_CLIENT_REPLY {
+        if shape.largest_message() > MAX_CLIENT_REPLY {
             return Err(ConnectionError::InvalidReply);
         }
 

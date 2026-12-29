@@ -19,7 +19,7 @@ settings! {
         /// Width and height of the square grid in cells, including walls. Must be between 5 and 32.
         pub size: usize = 8,
         /// Maximum steps per episode before truncation, or `None` for `10 * size * size`.
-        /// Must be at least 1 when given.
+        /// Must be between 1 and 4294967295 when given.
         pub max_steps: Option<usize> = None,
         /// Side length of the agent's square view in cells. Must be an odd number between 3 and 15.
         pub view_size: usize = 7,
@@ -173,6 +173,7 @@ mod tests {
 
     use super::*;
     use crate::envs::minigrid::grid::{MiniGridAction, test_support::replay_recorded_file};
+    use crate::envs::setting::MAX_STEPS_RULE;
 
     fn inspect_layout(env: &MiniGridDoorKey) -> (usize, usize, (usize, usize), (usize, usize)) {
         let size = env.world.size();
@@ -481,7 +482,7 @@ mod tests {
                 ..Default::default()
             },
             "max_steps",
-            "at least 1",
+            MAX_STEPS_RULE,
         );
         for bad_view in [0, 1, 2, 4, 6, 14, 16, 17] {
             assert_bad(

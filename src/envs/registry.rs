@@ -12,7 +12,7 @@ use crate::envs::{
 };
 use crate::open::OpenError;
 use crate::remote::protocol::{
-    MAX_LIST_DEPTH, MAX_LIST_LEN, MAX_LISTING_MESSAGE, MAX_NAME_LEN, MAX_SETTINGS, MAX_TEXT_LEN,
+    MAX_LIST_DEPTH, MAX_LIST_LEN, MAX_NAME_LEN, MAX_SETTINGS, MAX_TEXT_LEN, encode_listing,
 };
 
 /// Description of one setting of a registered environment.
@@ -39,7 +39,8 @@ pub enum RegistryError {
     DuplicateName {
         name: String,
     },
-    /// A listing could not carry the environment, so no client could list any.
+    /// A listing could not carry the environment with those already added, so no client could list
+    /// any.
     TooLarge {
         name: String,
         reason: String,
@@ -108,76 +109,57 @@ pub(crate) fn describe_env<C: EnvConfig>(config: &C) -> EnvInfo {
     }
 }
 
-/// Says why a listing could not carry `env`, and what to shorten, or returns `None` if it could.
-pub(crate) fn listing_problem(env: &EnvInfo) -> Option<String> {
-    fn length(what: &str, len: usize, limit: usize) -> Result<usize, String> {
+/// Says which name, setting or description of `env` is too long to send, or returns `None`.
+pub(crate) fn message_problem(env: &EnvInfo) -> Option<String> {
+    fn length(what: &str, len: usize, limit: usize) -> Result<(), String> {
         if len > limit {
             return Err(format!("{what} has {len} bytes; use at most {limit}"));
         }
-        // Text is sent after its length.
-        Ok(4 + len)
+        Ok(())
     }
 
-    fn value_size(setting: &str, value: &Value, depth: usize) -> Result<usize, String> {
-        Ok(match value {
-            Value::None => 1,
-            Value::Flag(_) => 2,
-            Value::Whole(_) => 9,
-            Value::Real(_) => 5,
+    fn check_value(setting: &str, value: &Value, depth: usize) -> Result<(), String> {
+        match value {
             Value::Text(text) => {
                 let what = format!("the value of setting {setting}");
-                1 + length(&what, text.len(), MAX_TEXT_LEN)?
+                length(&what, text.len(), MAX_TEXT_LEN)
             }
-            Value::List(items) => {
-                if depth >= MAX_LIST_DEPTH {
-                    return Err(format!(
-                        "the value of setting {setting} nests lists too deeply; use at most {} levels",
-                        MAX_LIST_DEPTH
-                    ));
-                }
-                if items.len() > MAX_LIST_LEN {
-                    return Err(format!(
-                        "the value of setting {setting} has a list of {} items; use at most {}",
-                        items.len(),
-                        MAX_LIST_LEN
-                    ));
-                }
-                let mut size = 5;
-                for item in items {
-                    size += value_size(setting, item, depth + 1)?;
-                }
-                size
-            }
-        })
+            Value::List(_) if depth >= MAX_LIST_DEPTH => Err(format!(
+                "the value of setting {setting} nests lists too deeply; use at most {MAX_LIST_DEPTH} levels"
+            )),
+            Value::List(items) if items.len() > MAX_LIST_LEN => Err(format!(
+                "the value of setting {setting} has a list of {} items; use at most {MAX_LIST_LEN}",
+                items.len()
+            )),
+            Value::List(items) => items
+                .iter()
+                .try_for_each(|item| check_value(setting, item, depth + 1)),
+            _ => Ok(()),
+        }
     }
 
-    let size = || -> Result<usize, String> {
+    let check = || -> Result<(), String> {
         if env.settings.len() > MAX_SETTINGS {
             return Err(format!(
-                "there are {} settings; declare at most {}",
-                env.settings.len(),
-                MAX_SETTINGS
+                "there are {} settings; declare at most {MAX_SETTINGS}",
+                env.settings.len()
             ));
         }
-        // The count of environments, then the version and the count of settings.
-        let mut size = 12 + length("the name", env.name.len(), MAX_NAME_LEN)?;
-        for setting in &env.settings {
-            let name = &setting.name;
-            size += length("a setting name", name.len(), MAX_NAME_LEN)?;
-            size += value_size(name, &setting.default, 0)?;
+        length("the name", env.name.len(), MAX_NAME_LEN)?;
+        for SettingInfo {
+            name,
+            default,
+            description,
+        } in &env.settings
+        {
+            length("a setting name", name.len(), MAX_NAME_LEN)?;
+            check_value(name, default, 0)?;
             let what = format!("the description of setting {name}");
-            size += length(&what, setting.description.len(), MAX_TEXT_LEN)?;
+            length(&what, description.len(), MAX_TEXT_LEN)?;
         }
-        Ok(size)
+        Ok(())
     };
-    match size() {
-        Err(problem) => Some(problem),
-        Ok(size) if size > MAX_LISTING_MESSAGE => Some(format!(
-            "its listing takes {size} bytes; shorten the descriptions or defaults to fit {}",
-            MAX_LISTING_MESSAGE
-        )),
-        Ok(_) => None,
-    }
+    check().err()
 }
 
 impl<C: EnvConfig> Entry for ConfigEntry<C> {
@@ -255,11 +237,19 @@ impl Registry {
             return Err(RegistryError::EmptyName);
         }
         let name = C::NAME.to_string();
-        if let Some(reason) = listing_problem(&describe_env(&C::default())) {
-            return Err(RegistryError::TooLarge { name, reason });
-        }
         if self.entries.contains_key(&name) {
             return Err(RegistryError::DuplicateName { name });
+        }
+        let info = describe_env(&C::default());
+        if let Some(reason) = message_problem(&info) {
+            return Err(RegistryError::TooLarge { name, reason });
+        }
+        // One listing carries every environment, so each may fit while all of them do not.
+        let mut listed = self.environments();
+        listed.push(info);
+        if let Err(err) = encode_listing(&listed, &mut Vec::new()) {
+            let reason = format!("the whole listing does not fit in a message ({err})");
+            return Err(RegistryError::TooLarge { name, reason });
         }
         self.entries
             .insert(name, Box::new(ConfigEntry::<C>(PhantomData)));
@@ -327,6 +317,7 @@ mod tests {
     };
     use crate::envs::setting::{SettingError, Settings};
     use crate::open::{Location, environments};
+    use crate::remote::protocol::MAX_LISTING_MESSAGE;
     use crate::remote::{
         client::RemoteConfig,
         server::{Server, ServerConfig},
@@ -522,6 +513,33 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Clone, Default)]
+    struct OtherWordyConfig(WordyConfig<150, MAX_TEXT_LEN>);
+
+    impl Settings for OtherWordyConfig {
+        fn list(&self) -> Vec<(&'static str, Value)> {
+            self.0.list()
+        }
+
+        fn describe() -> Vec<(&'static str, String)> {
+            WordyConfig::<150, MAX_TEXT_LEN>::describe()
+        }
+
+        fn set(&mut self, setting: &str, value: &Value) -> Result<(), SettingError> {
+            self.0.set(setting, value)
+        }
+    }
+
+    impl EnvConfig for OtherWordyConfig {
+        const NAME: &'static str = "OtherWordy";
+        const VERSION: u32 = 1;
+        type Env = DummyEnv;
+
+        fn build(&self) -> Result<Self::Env, SettingError> {
+            Ok(DummyEnv)
+        }
+    }
+
     fn info(name: &str, default: Value, description: &str) -> EnvInfo {
         EnvInfo {
             name: "Env".to_string(),
@@ -561,7 +579,7 @@ mod tests {
             info("list", list, ""),
             info("nested", nested.clone(), ""),
         ] {
-            assert_eq!(listing_problem(&fits), None);
+            assert_eq!(message_problem(&fits), None);
         }
 
         let long_name = "n".repeat(MAX_NAME_LEN + 1);
@@ -577,7 +595,7 @@ mod tests {
             info("list", long_list, ""),
             info("nested", Value::List(vec![nested]), ""),
         ] {
-            assert!(listing_problem(&too_large).is_some(), "{too_large:?}");
+            assert!(message_problem(&too_large).is_some(), "{too_large:?}");
         }
     }
 
@@ -588,6 +606,19 @@ mod tests {
         assert_too_large::<WordyConfig<{ MAX_SETTINGS + 1 }, 1>>("settings");
         // Each part fits, but together they do not.
         assert_too_large::<WordyConfig<{ MAX_SETTINGS }, { MAX_TEXT_LEN }>>("listing");
+
+        // Two environments fit one by one, but not in the same listing.
+        let mut registry = Registry::with_builtins();
+        registry
+            .add::<WordyConfig<150, { MAX_TEXT_LEN }>>()
+            .unwrap();
+        let names = registry.known_names();
+        let second = registry.add::<OtherWordyConfig>();
+        assert!(
+            matches!(second, Err(RegistryError::TooLarge { .. })),
+            "{second:?}"
+        );
+        assert_eq!(registry.known_names(), names);
     }
 
     #[test]

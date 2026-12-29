@@ -1,4 +1,4 @@
-use std::{fmt, num::TryFromIntError};
+use std::fmt;
 
 /// Plain-data value of an environment setting.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,11 +75,12 @@ impl<T: Into<Value>> From<Option<T>> for Value {
     }
 }
 
-impl TryFrom<usize> for Value {
-    type Error = TryFromIntError;
-
-    fn try_from(value: usize) -> Result<Self, Self::Error> {
-        Ok(Value::Whole(i64::try_from(value)?))
+/// Panics above `i64::MAX`, which no setting needs.
+impl From<usize> for Value {
+    fn from(value: usize) -> Self {
+        let whole = i64::try_from(value)
+            .unwrap_or_else(|_| panic!("setting value {value} exceeds maximum of {}", i64::MAX));
+        Value::Whole(whole)
     }
 }
 
@@ -117,6 +118,17 @@ impl fmt::Display for SettingError {
 
 impl std::error::Error for SettingError {}
 
+pub(super) const MAX_STEPS_RULE: &str = "between 1 and 4294967295";
+
+/// Checks a step limit. Episode lengths are reported as `u32`, so a longer episode could not be.
+pub(super) fn check_max_steps(max_steps: usize) -> Result<(), SettingError> {
+    check(
+        max_steps >= 1 && u32::try_from(max_steps).is_ok(),
+        "max_steps",
+        MAX_STEPS_RULE,
+    )
+}
+
 /// Returns a [`SettingError::Invalid`] naming `setting` and `rule` unless `valid` is true.
 pub fn check(valid: bool, setting: &str, rule: &str) -> Result<(), SettingError> {
     if valid {
@@ -143,52 +155,47 @@ pub trait Setting: Sized {
     fn from_value(setting: &str, value: &Value) -> Result<Self, SettingError>;
 }
 
-impl Setting for usize {
-    fn expected() -> String {
-        "a whole number".to_string()
-    }
-
-    fn to_value(&self) -> Value {
-        Value::try_from(*self)
-            .unwrap_or_else(|_| panic!("setting value {self} exceeds maximum of {}", i64::MAX))
-    }
-
-    fn from_value(setting: &str, value: &Value) -> Result<Self, SettingError> {
-        match value {
-            Value::Whole(n) => usize::try_from(*n).map_err(|_| SettingError::Invalid {
-                setting: setting.to_string(),
-                rule: "a non-negative whole number".to_string(),
-            }),
-            _ => Err(SettingError::WrongType {
-                setting: setting.to_string(),
-                expected: Self::expected(),
-            }),
-        }
+// Reads a whole number and fits it into `T`, whose range is `min` to `max`.
+fn whole<T: TryFrom<i64>>(
+    setting: &str,
+    value: &Value,
+    min: impl fmt::Display,
+    max: impl fmt::Display,
+) -> Result<T, SettingError> {
+    let out_of_range = || SettingError::Invalid {
+        setting: setting.to_string(),
+        rule: format!("between {min} and {max}"),
+    };
+    match value {
+        Value::Whole(n) => T::try_from(*n).map_err(|_| out_of_range()),
+        // Python sends a whole number beyond `i64` as a real one.
+        Value::Real(x) if x.abs() >= i64::MAX as f32 => Err(out_of_range()),
+        _ => Err(SettingError::WrongType {
+            setting: setting.to_string(),
+            expected: "a whole number".to_string(),
+        }),
     }
 }
 
-impl Setting for u32 {
-    fn expected() -> String {
-        "a whole number".to_string()
-    }
+macro_rules! whole_setting {
+    ($($ty:ty: $max:expr),+) => {$(
+        impl Setting for $ty {
+            fn expected() -> String {
+                "a whole number".to_string()
+            }
 
-    fn to_value(&self) -> Value {
-        Value::Whole(i64::from(*self))
-    }
+            fn to_value(&self) -> Value {
+                Value::from(*self)
+            }
 
-    fn from_value(setting: &str, value: &Value) -> Result<Self, SettingError> {
-        match value {
-            Value::Whole(n) => u32::try_from(*n).map_err(|_| SettingError::Invalid {
-                setting: setting.to_string(),
-                rule: format!("between 0 and {}", u32::MAX),
-            }),
-            _ => Err(SettingError::WrongType {
-                setting: setting.to_string(),
-                expected: Self::expected(),
-            }),
+            fn from_value(setting: &str, value: &Value) -> Result<Self, SettingError> {
+                whole(setting, value, <$ty>::MIN, $max)
+            }
         }
-    }
+    )+};
 }
+
+whole_setting!(usize: i64::MAX, u32: u32::MAX, i32: i32::MAX, i64: i64::MAX);
 
 impl Setting for f32 {
     fn expected() -> String {
@@ -501,9 +508,7 @@ mod tests {
             Value::from(String::from("xyz")),
             Value::Text("xyz".to_string())
         );
-        assert_eq!(Value::try_from(12usize).unwrap(), Value::Whole(12));
-        #[cfg(target_pointer_width = "64")]
-        assert!(Value::try_from(usize::MAX).is_err());
+        assert_eq!(Value::from(12usize), Value::Whole(12));
     }
 
     #[test]
@@ -667,5 +672,32 @@ mod tests {
             empty.set("anything", &Value::None),
             Err(SettingError::Unknown { known, .. }) if known.is_empty()
         ));
+    }
+
+    #[test]
+    fn test_whole_numbers_out_of_range_break_a_rule() {
+        let read = |value: Value| usize::from_value("size", &value);
+        for value in [
+            Value::Whole(-1),
+            Value::Real(1e20),
+            Value::Real(f32::NEG_INFINITY),
+        ] {
+            assert!(matches!(read(value), Err(SettingError::Invalid { .. })));
+        }
+        assert!(matches!(
+            read(Value::Real(1.0)),
+            Err(SettingError::WrongType { .. })
+        ));
+        assert_eq!(i32::from_value("offset", &Value::Whole(-3)), Ok(-3));
+        assert_eq!(i64::MIN.to_value(), Value::Whole(i64::MIN));
+        assert!(i32::from_value("offset", &Value::Whole(1 << 40)).is_err());
+    }
+
+    #[test]
+    fn test_step_limits_fit_the_reported_length() {
+        assert_eq!(check_max_steps(1), Ok(()));
+        assert_eq!(check_max_steps(u32::MAX as usize), Ok(()));
+        assert!(check_max_steps(0).is_err());
+        assert!(check_max_steps(usize::MAX).is_err());
     }
 }

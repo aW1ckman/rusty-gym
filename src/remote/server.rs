@@ -233,6 +233,7 @@ impl From<BatchSpecError> for Ending {
             }
             BatchSpecError::Environment(SettingError::Invalid { .. })
             | BatchSpecError::Batch(_) => RefusalCode::InvalidSettings,
+            BatchSpecError::TooLarge { .. } => RefusalCode::InvalidRequest,
         };
         Ending::refused(code, err.to_string())
     }
@@ -367,11 +368,11 @@ fn check_limits(
     config: &ServerConfig,
 ) -> Result<BatchShape, Ending> {
     match BatchShape::for_spaces(count, prepared.observation_space(), prepared.action_space()) {
-        Some(shape) if shape.largest_reply() <= config.max_message_len => Ok(shape),
+        Some(shape) if shape.largest_message() <= config.max_message_len => Ok(shape),
         _ => Err(Ending::refused(
             RefusalCode::BatchTooLarge,
             format!(
-                "replies for this batch could exceed {} bytes, the limit of this server; request fewer environments",
+                "messages for this batch could exceed {} bytes, the limit of this server; request fewer environments",
                 config.max_message_len
             ),
         )),
@@ -1390,6 +1391,85 @@ mod tests {
         fn build(&self) -> Result<Self::Env, SettingError> {
             Ok(ContinuousStubEnv::new(self.base_limit))
         }
+    }
+
+    settings! {
+        struct WideActionConfig {
+            pub width: usize = 5000,
+        }
+    }
+
+    struct WideActionEnv(usize);
+
+    impl Environment for WideActionEnv {
+        type Action = Continuous;
+        type Observation = Discrete;
+
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Continuous {
+                low: vec![-1.0; self.0],
+                high: vec![1.0; self.0],
+                labels: vec![],
+            }
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::single("state", Space::Discrete(2))
+        }
+
+        fn reset_into(&mut self, _seed: Option<u64>, state: &mut u32) {
+            *state = 0;
+        }
+
+        fn step_into(&mut self, _: &[f32], state: &mut u32) -> Result<StepOutcome, StepError> {
+            *state = 1;
+            Ok(StepOutcome {
+                reward: 0.0,
+                terminated: false,
+                truncated: false,
+            })
+        }
+    }
+
+    impl EnvConfig for WideActionConfig {
+        const NAME: &'static str = "WideAction";
+        const VERSION: u32 = 1;
+        type Env = WideActionEnv;
+
+        fn build(&self) -> Result<Self::Env, SettingError> {
+            Ok(WideActionEnv(self.width))
+        }
+    }
+
+    // Replies stay small here, so only the size of a request can pass the limit.
+    #[test]
+    fn test_wide_actions_count_towards_the_message_limit() {
+        let mut registry = Registry::new();
+        registry.add::<WideActionConfig>().unwrap();
+        let config = ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            timeout: TEST_TIMEOUT,
+            max_message_len: 100_000,
+            ..ServerConfig::default()
+        };
+        let addr = start_server_with(config, registry);
+        let remote = RemoteConfig {
+            address: addr.to_string(),
+            timeout: TEST_TIMEOUT,
+        };
+        let connect = |count| {
+            let spec = BatchSpec::named("WideAction", count);
+            let prepared = spec.prepare_remote().unwrap();
+            RemoteBatch::connect(&prepared, count, spec.autoreset, &remote)
+        };
+        assert!(connect(5).is_ok());
+        assert!(matches!(
+            connect(6).err(),
+            Some(ConnectionError::Refused {
+                code: RefusalCode::BatchTooLarge,
+                ..
+            })
+        ));
     }
 
     #[test]
