@@ -334,8 +334,9 @@ mod tests {
     use crate::remote::{
         client::{RemoteBatch, RemoteConfig},
         protocol::{
-            ANY_KIND, MAX_TEXT_MESSAGE, StepBuffers, VERSION, decode_failed, decode_observations,
-            decode_opened, decode_stepped, encode_open, encode_reset, encode_step,
+            ANY_KIND, HEADER_LEN, MAX_TEXT_MESSAGE, StepBuffers, VERSION, decode_failed,
+            decode_observations, decode_opened, decode_stepped, encode_open, encode_reset,
+            encode_step,
         },
     };
 
@@ -504,12 +505,13 @@ mod tests {
             assert_eq!(refusal.message, expected_message);
         }
 
-        // Step before Open.
+        // Step before Open. Like the next few requests, it is refused on its header. Sending more
+        // than that could reset the connection on some systems and lose the reply.
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
             encode_step(&[0, 1], &mut out);
-            conn.send(&out).unwrap();
+            conn.send(&out[..HEADER_LEN]).unwrap();
             expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidRequest);
         }
 
@@ -518,7 +520,7 @@ mod tests {
             let (mut conn, shape) = open_raw_cartpole(addr, 2);
             let mut out = Vec::new();
             encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut out);
-            conn.send(&out).unwrap();
+            conn.send(&out[..HEADER_LEN]).unwrap();
             expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::InvalidRequest);
         }
 

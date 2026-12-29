@@ -155,7 +155,7 @@ The server can answer any request with `Failed`, which holds a code and a readab
 
 The receiver checks the kind and length of each message before it reserves memory. `Open` and `Failed` may be at most 64 KiB. Both sides know the largest valid size of every other message from the count and the observation length. Flags and indices are checked before use.
 
-Each message is built in one buffer and sent with one write, and both ends turn on `TCP_NODELAY`. Without this, a message sent in two parts took 86 ms for each exchange in a test, compared with 38 µs.
+Each message is built in one buffer, and both ends turn on `TCP_NODELAY`. Without this, a message sent in two parts took 86 ms for each exchange in a test, compared with 38 µs. A message of up to 1 MiB is sent with one write. Longer ones take several, because Windows accepts a write of any size at once and the time limit would never apply.
 
 The format is written by hand and adds no dependency. The main alternative is gRPC, which would give other languages a ready-made client, but it brings in an asynchronous runtime and generated code. Python uses the Rust client, so nothing planned needs that. The cost is that each new environment or setting needs a few lines to encode and decode it.
 

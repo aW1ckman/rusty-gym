@@ -1,5 +1,7 @@
+import json
 import shutil
 import subprocess
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -17,8 +19,30 @@ CHANGED_SETTINGS = {
 }
 
 
-def cargo_run(*args: str) -> list[str]:
-    return [CARGO, "run", "--quiet", "--manifest-path", str(ROOT / "Cargo.toml"), *args]
+@cache
+def programs() -> dict[str, str]:
+    """Builds the server and the reference program, and returns the path of each by name.
+
+    They use the release profile, as the package does, because results are only sure to repeat
+    exactly within one build. Tests start them directly, because on Windows `cargo run` stays
+    between the test and the program, so killing it need not stop the program at once.
+    """
+    command = [CARGO, "build", "--quiet", "--release", "--message-format", "json"]
+    command += ["--manifest-path", str(ROOT / "Cargo.toml")]
+    command += ["--bin", "rusty-gym", "--example", "python_reference"]
+    output = subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+    messages = [json.loads(line) for line in output.splitlines()]
+    return {
+        message["target"]["name"]: message["executable"]
+        for message in messages
+        if message.get("executable")
+    }
+
+
+def run_reference_program(*args: str) -> bytes:
+    """Runs reference.rs with `args` and returns the bytes it prints."""
+    command = [programs()["python_reference"], *args]
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
 
 
 @pytest.fixture
@@ -27,7 +51,8 @@ def start_server():
     servers = []
 
     def start() -> tuple[subprocess.Popen[str], str]:
-        server = subprocess.Popen(cargo_run("--", "127.0.0.1:0"), stdout=subprocess.PIPE, text=True)
+        command = [programs()["rusty-gym"], "127.0.0.1:0"]
+        server = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
         servers.append(server)
         address = server.stdout.readline().split()[-1]
         return server, address

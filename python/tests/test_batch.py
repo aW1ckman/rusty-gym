@@ -1,11 +1,10 @@
 import socket
 import struct
-import subprocess
 import threading
 
 import numpy as np
 import pytest
-from conftest import CHANGED_SETTINGS, SETTINGS, cargo_run
+from conftest import CHANGED_SETTINGS, SETTINGS, run_reference_program
 from rusty_gym import Batch
 
 ENVS = list(SETTINGS)
@@ -79,11 +78,7 @@ def run_reference(batch, count):
 @pytest.mark.parametrize("env", ENVS)
 def test_results_match_rust(env, autoreset, address):
     count = 5
-    expected = subprocess.run(
-        cargo_run("--example", "python_reference", "--", env, autoreset),
-        check=True,
-        stdout=subprocess.PIPE,
-    ).stdout
+    expected = run_reference_program(env, autoreset)
     batch = Batch(env, count, address=address, autoreset=autoreset, **SETTINGS[env])
     actual, finished = run_reference(batch, count)
 
@@ -94,11 +89,7 @@ def test_results_match_rust(env, autoreset, address):
 @pytest.mark.parametrize("env", ENVS)
 def test_changed_setting_matches_rust(env, address):
     count = 5
-    expected = subprocess.run(
-        cargo_run("--example", "python_reference", "--", env, "same_step", "changed"),
-        check=True,
-        stdout=subprocess.PIPE,
-    ).stdout
+    expected = run_reference_program(env, "same_step", "changed")
     batch = Batch(env, count, address=address, **CHANGED_SETTINGS[env])
     actual, finished = run_reference(batch, count)
     default_actual, _ = run_reference(Batch(env, count, address=address), count)
