@@ -500,7 +500,7 @@ def test_lost_server_ends_the_batch(start_server):
 
 
 class StallingServer:
-    """Opens a CartPole batch and then never answers. The layout is in protocol.rs."""
+    """Opens a CartPole batch and then never answers. The layout is in protocol/mod.rs."""
 
     def __init__(self):
         self.listener = socket.create_server(("127.0.0.1", 0))

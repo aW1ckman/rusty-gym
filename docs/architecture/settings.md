@@ -27,7 +27,7 @@ flowchart LR
 | `PongConfig` and the other configs | The environment's own file | Hold the settings, their defaults and their checks |
 | `settings!`, `Value`, `SettingError` | `src/envs/setting.rs` | Declare settings, carry them by name, and say which one is wrong |
 | `EnvConfig`, `BatchSpec` | `src/envs/spec.rs` | Name the environment and carry its settings |
-| `Open` message | `src/remote/protocol.rs` | Sends every setting to the server |
+| `Open` message | `src/remote/protocol/description.rs` | Sends every setting to the server |
 | Keyword arguments | `python/src/arguments.rs` | Turn Python keywords into named values |
 
 ## In Rust

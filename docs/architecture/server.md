@@ -52,7 +52,7 @@ flowchart LR
 | `Registry`, `EnvInfo` | `src/envs/registry.rs` | Hold the environments that a server offers, by name |
 | `SettingError` | `src/envs/setting.rs` | Says which setting is wrong and what it must be |
 | `Location`, `OpenError`, `open`, `environments` | `src/open.rs` | Choose between in-process and remote |
-| Messages | `src/remote/protocol.rs` | Turn messages into bytes and back, private to the crate |
+| Messages | `src/remote/protocol/` | Turn messages into bytes and back, private to the crate |
 | `RemoteConfig` | `src/remote/client.rs` | Server address and time limit |
 | `RemoteBatch` | `src/remote/client.rs` | Implements `Batch` over a connection, private to the crate |
 | `Server`, `ServerConfig` | `src/remote/server.rs` | Accepts connections and runs one batch for each |
