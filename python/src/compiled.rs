@@ -8,16 +8,21 @@ use std::{
 };
 
 use pyo3::{
-    exceptions::PyValueError,
+    exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
     types::{PyBytes, PyDict},
 };
 use rand::RngExt;
-use rusty_gym::core::{
-    batch::{Autoreset, Batch, BatchCreateError, BatchEnv, BatchError, BatchStep, EnvDescription},
-    environment::{Environment, StepError, StepOutcome},
-    layout::{Actions, Dynamic, DynamicAction, DynamicRow, Observations, PartMut},
-    spaces::{ActionSpace, ObservationSpace, Space as RustSpace},
+use rusty_gym::{
+    core::{
+        batch::{
+            Autoreset, Batch, BatchCreateError, BatchEnv, BatchError, BatchStep, EnvDescription,
+        },
+        environment::{Environment, StepError, StepOutcome},
+        layout::{Actions, Dynamic, DynamicAction, DynamicRow, Observations, PartMut},
+        spaces::{ActionSpace, ObservationSpace, Space as RustSpace},
+    },
+    envs::check::{RuleError, check_built_environment},
 };
 
 use crate::{arguments, spaces, spaces::Space};
@@ -172,6 +177,29 @@ impl CompiledEnvironment {
                 _code: code,
             }),
         })
+    }
+
+    /// Tests the compiled functions against the rules that every batch relies on.
+    /// Returns the first broken rule with what happened, or None if there is none.
+    /// Fails with `RuntimeError` if a function raises an exception.
+    fn broken_rule(&self, py: Python<'_>) -> PyResult<Option<(&'static str, String)>> {
+        let failure = Arc::new(OnceLock::new());
+        let result = py.detach(|| {
+            check_built_environment(|| {
+                let (shared, failure) = (Arc::clone(&self.shared), Arc::clone(&failure));
+                Ok(CompiledEnv::new(shared, 0, failure, rand::rng().random()))
+            })
+        });
+        // An environment that failed ends its episodes early, so any broken rule is only an effect.
+        if let Some(Failure { function, .. }) = failure.get() {
+            return Err(PyRuntimeError::new_err(format!(
+                "the {function} function of {:?} raised an exception, which Python printed above",
+                self.shared.env.name
+            )));
+        }
+        Ok(result
+            .err()
+            .map(|RuleError { rule, detail }| (rule, detail)))
     }
 }
 

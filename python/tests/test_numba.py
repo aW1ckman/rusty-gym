@@ -19,7 +19,15 @@ from numba import njit
 from numba.core.dispatcher import Dispatcher
 from rusty_gym import Batch, Space
 from rusty_gym.gymnasium import VectorEnv
-from rusty_gym.numba import Environment, _next_u64, integers, normal, uniform
+from rusty_gym.numba import (
+    Environment,
+    RuleError,
+    _next_u64,
+    check_environment,
+    integers,
+    normal,
+    uniform,
+)
 
 
 @contextlib.contextmanager
@@ -1468,6 +1476,95 @@ def test_rng_helpers_reject_bad_bounds():
                 Batch(env, 1)
         assert len(captured) == 1
         assert expected_msg in str(captured[0].exc_value)
+
+
+# --- Shared rules ---
+
+
+@dataclass
+class CheckedSettings:
+    size: int = 3
+    fault: int = 0
+
+
+def checked_environment(continuous=False):
+    """Returns an environment that breaks one rule for each value of `fault` except 0."""
+
+    def reset(state, rng, settings, observation):
+        state.start = integers(rng, 0, settings.size)
+        observation.place[0] = state.start
+        observation.values[:] = 0.5
+
+    def step(state, rng, settings, action, observation):
+        state.steps += 1
+        observation.place[0] = (state.start + state.steps) % settings.size
+        if settings.fault == 1:
+            observation.place[0] = np.random.randint(0, settings.size)
+        if settings.fault == 2 and state.steps == 2:
+            observation.values[0] = 1.5
+        elif settings.fault == 3:
+            # Leaves the second value unwritten.
+            observation.values[0] = 0.25
+            if state.steps > 1:
+                return 0.0, False, state.steps >= 5
+        else:
+            observation.values[:] = 0.25
+        if settings.fault == 4:
+            return np.nan, False, state.steps >= 5
+        if settings.fault == 5 and state.steps == 3:
+            raise ValueError("the author's message")
+        return 1.0, False, state.steps >= 5
+
+    return Environment(
+        "Checked",
+        settings=CheckedSettings,
+        state=[("start", np.int64), ("steps", np.int64)],
+        observation_space=lambda settings: {
+            "place": Space.discrete(settings.size),
+            "values": Space.real((2,), 0.0, 1.0),
+        },
+        action_space=Space.real((2,), -1.0, 1.0) if continuous else Space.discrete(3),
+        reset=reset,
+        step=step,
+    )
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+def test_sound_environments_pass_the_check(continuous):
+    check_environment(checked_environment(continuous))
+    check_environment(checked_environment(continuous), size=7)
+    check_environment(load_gem_grid_from_docs(), size=6)
+
+
+@pytest.mark.parametrize(
+    ("fault", "rule", "detail"),
+    [
+        (1, "repeat an episode", "place"),
+        (2, "stays within its space", "1.5"),
+        (3, "repeat an episode", "every call writes every value"),
+        (4, "every reward is finite", "NaN"),
+    ],
+)
+def test_broken_rules_are_reported(fault, rule, detail):
+    environment = checked_environment()
+    with pytest.raises(RuleError) as caught:
+        check_environment(environment, fault=fault)
+    assert rule in caught.value.rule
+    assert detail in caught.value.detail
+    assert isinstance(caught.value, AssertionError)
+    assert caught.value.rule in str(caught.value) and caught.value.detail in str(caught.value)
+
+
+def test_check_reports_exceptions_and_wrong_arguments():
+    environment = checked_environment()
+    with capture_unraisable() as captured:
+        with pytest.raises(RuntimeError, match='step function of "Checked" raised'):
+            check_environment(environment, fault=5)
+    assert [str(record.exc_value) for record in captured] == ["the author's message"]
+    with pytest.raises(TypeError, match='no setting "sise"; use size, fault'):
+        check_environment(environment, sise=4)
+    with pytest.raises(TypeError, match="pass a rusty_gym.numba.Environment"):
+        check_environment("CartPole")
 
 
 def test_rusty_gym_works_without_numba():

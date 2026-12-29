@@ -28,7 +28,7 @@ except ImportError as err:
         "rusty_gym.numba needs Numba; install rusty-gym with the numba extra"
     ) from err
 
-__all__ = ["Environment", "integers", "normal", "uniform"]
+__all__ = ["Environment", "RuleError", "check_environment", "integers", "normal", "uniform"]
 
 # `Batch` and `VectorEnv` take settings beside these arguments.
 _RESERVED_NAMES = {"env", "count", "num_envs", "address", "timeout", "autoreset"}
@@ -841,3 +841,27 @@ class Environment:
             return reset_cfunc, step_cfunc
         finally:
             numba.config.BOUNDSCHECK = old_boundscheck
+
+
+class RuleError(AssertionError):
+    """A rule that an environment breaks, and what happened."""
+
+    def __init__(self, rule: str, detail: str) -> None:
+        super().__init__(f"broken rule: {rule}. {detail}")
+        self.rule = rule
+        self.detail = detail
+
+
+def check_environment(environment: Environment, /, **settings: Any) -> None:
+    """Tests `environment` with these settings against the rules that every batch relies on.
+
+    Meant for an author's own tests. It plays several seeded episodes with fixed actions, and stops
+    each after 10,000 steps. Raises RuleError for the first rule that is broken, RuntimeError if
+    `reset` or `step` raises an exception, and the errors of `Batch` for a wrong setting or code
+    that does not compile.
+    """
+    if not isinstance(environment, Environment):
+        raise TypeError("environment has the wrong type; pass a rusty_gym.numba.Environment")
+    broken = environment._compile(settings).broken_rule()
+    if broken is not None:
+        raise RuleError(*broken)

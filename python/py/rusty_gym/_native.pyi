@@ -61,6 +61,7 @@ class CompiledEnvironment:
         action_space: Space,
         code: object,
     ) -> Self: ...
+    def broken_rule(self) -> tuple[str, str] | None: ...
 
 @final
 class EnvInfo:
