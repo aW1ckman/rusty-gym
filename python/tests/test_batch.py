@@ -991,7 +991,14 @@ def test_continuous_episode_totals_match_running_sums(autoreset, custom_address)
 
 def test_environments_lists_builtins(address):
     listed = environments(address=address)
-    assert list(listed) == ["CartPole", "GridWorld", "Pong"]
+    assert list(listed) == [
+        "CartPole",
+        "GridWorld",
+        "MiniGridDoorKey",
+        "MiniGridEmpty",
+        "Pendulum",
+        "Pong",
+    ]
     for name, info in listed.items():
         assert isinstance(info, EnvInfo)
         assert info.name == name

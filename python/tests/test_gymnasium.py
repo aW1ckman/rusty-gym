@@ -416,3 +416,21 @@ def test_continuous_vector_env_with_normalize_observation(custom_address):
     assert observations.shape == (3, 2)
     assert np.isfinite(observations).all()
     env.close()
+
+
+def test_mixed_final_observations_reach_their_environments(address):
+    # Every environment ends on the third step, each with its own view.
+    settings = {"random_start": True, "max_steps": 3, "autoreset": "same_step", "address": address}
+    vector_env = VectorEnv("MiniGridEmpty", 16, **settings)
+    batch = Batch("MiniGridEmpty", 16, **settings)
+    vector_env.reset(seed=4)
+    batch.reset(seed=4)
+    for _ in range(3):
+        *_, infos = vector_env.step(np.zeros(16, dtype=np.int64))
+        expected = batch.step(np.zeros(16, dtype=np.int64)).final_observations
+
+    assert len(np.unique(expected["direction"])) > 1
+    for index, final in enumerate(infos["final_obs"]):
+        assert final in vector_env.single_observation_space
+        np.testing.assert_array_equal(final["image"], expected["image"][index])
+        assert final["direction"] == expected["direction"][index]
