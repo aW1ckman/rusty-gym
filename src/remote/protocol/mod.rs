@@ -79,11 +79,11 @@ pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
 pub(super) const MAX_OPEN_MESSAGE: usize = 64 * 1024;
 pub(crate) const MAX_LISTING_MESSAGE: usize = 1024 * 1024;
 pub(super) const MAX_OPENED_MESSAGE: usize = 16 * 1024 * 1024;
-pub(super) const MAX_CLIENT_REPLY: usize = 1024 * 1024 * 1024;
 
 pub(super) const MAX_PARTS: usize = 32;
 pub(super) const MAX_DIMS: usize = 8;
 pub(crate) const MAX_SETTINGS: usize = 256;
+pub(crate) const MAX_VALUES: usize = 16 * 1024;
 pub(super) const MAX_LISTING_ENVS: usize = 1_024;
 pub(crate) const MAX_NAME_LEN: usize = 256;
 pub(crate) const MAX_TEXT_LEN: usize = 4 * 1024;

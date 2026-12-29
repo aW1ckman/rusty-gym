@@ -266,19 +266,21 @@ fn serve_batch(
     registry: &Registry,
     batches: &Arc<Slots>,
 ) -> Result<Infallible, Ending> {
+    let open_deadline = conn.deadline();
     let mut open_body = Vec::new();
     let mut pre_open_out = Vec::new();
     let req = loop {
-        match conn.receive(
+        match conn.receive_by(
             &[MessageKind::List, MessageKind::Open],
             None,
             &mut open_body,
+            &open_deadline,
         )? {
             MessageKind::List => {
                 decode_list(&open_body)?;
                 let envs = registry.environments();
                 encode_listing(&envs, &mut pre_open_out)?;
-                conn.send(&pre_open_out)?;
+                conn.send_by(&pre_open_out, &open_deadline)?;
             }
             MessageKind::Open => {
                 break decode_open(&open_body)?;
@@ -504,8 +506,8 @@ mod tests {
         let spec = BatchSpec::new(CartPoleConfig::default(), count);
         let remote_spec = spec.prepare_remote().unwrap();
         let config = RemoteConfig {
-            address: addr.to_string(),
             timeout: TEST_TIMEOUT,
+            ..RemoteConfig::new(addr.to_string())
         };
         RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &config)
     }
@@ -766,8 +768,8 @@ mod tests {
         // Fill the single batch slot to prove List takes no batch slot.
         let _occupied = connect_remote_cartpole(addr, 2).unwrap();
         let listed = list_environments(&RemoteConfig {
-            address: addr.to_string(),
             timeout: TEST_TIMEOUT,
+            ..RemoteConfig::new(addr.to_string())
         })
         .unwrap();
         assert_eq!(listed, expected);
@@ -1165,8 +1167,8 @@ mod tests {
             1,
             Autoreset::SameStep,
             &RemoteConfig {
-                address: addr.to_string(),
                 timeout: TEST_TIMEOUT,
+                ..RemoteConfig::new(addr.to_string())
             },
         )
         .unwrap();
@@ -1454,8 +1456,8 @@ mod tests {
         };
         let addr = start_server_with(config, registry);
         let remote = RemoteConfig {
-            address: addr.to_string(),
             timeout: TEST_TIMEOUT,
+            ..RemoteConfig::new(addr.to_string())
         };
         let connect = |count| {
             let spec = BatchSpec::named("WideAction", count);
@@ -1503,8 +1505,8 @@ mod tests {
                 spec.count,
                 spec.autoreset,
                 &RemoteConfig {
-                    address: addr.to_string(),
                     timeout: TEST_TIMEOUT,
+                    ..RemoteConfig::new(addr.to_string())
                 },
             )
             .unwrap();
@@ -1561,8 +1563,8 @@ mod tests {
                 spec.count,
                 spec.autoreset,
                 &RemoteConfig {
-                    address: addr.to_string(),
                     timeout: TEST_TIMEOUT,
+                    ..RemoteConfig::new(addr.to_string())
                 },
             )
             .unwrap();
@@ -1716,5 +1718,65 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn test_repeated_list_closes_at_open_deadline() {
+        const TIMEOUT: Duration = Duration::from_millis(400);
+        let addr = start_server(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            timeout: TIMEOUT,
+            ..ServerConfig::default()
+        });
+
+        // List followed at once by Open succeeds.
+        {
+            let mut conn = raw_connect(addr);
+            let mut out = Vec::new();
+            let mut body = Vec::new();
+            encode_list(&mut out);
+            conn.send(&out).unwrap();
+            assert_eq!(
+                conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::Listing
+            );
+            encode_open(&cartpole_open_req(2), &mut out).unwrap();
+            conn.send(&out).unwrap();
+            assert_eq!(
+                conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::Opened
+            );
+        }
+
+        // Repeating List well inside the limit still hits the one deadline from connecting.
+        let start = Instant::now();
+        let mut conn = raw_connect(addr);
+        let mut out = Vec::new();
+        let mut body = Vec::new();
+        encode_list(&mut out);
+        let mut listings = 0usize;
+        loop {
+            if conn.send(&out).is_err() {
+                break;
+            }
+            match conn.receive(ANY_KIND, None, &mut body) {
+                Ok(MessageKind::Listing) => {
+                    listings += 1;
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(ReceiveError::Connection(ConnectionError::Lost(_))) => break,
+                other => panic!("expected Listing or closed connection, got {other:?}"),
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "server never closed a connection repeating List"
+            );
+        }
+        assert!(listings >= 1, "expected at least one Listing before close");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "connection stayed open too long: {:?}",
+            start.elapsed()
+        );
     }
 }

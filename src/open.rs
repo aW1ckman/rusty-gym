@@ -136,8 +136,8 @@ mod tests {
 
         let addr = start_server();
         let remote_loc = Location::Remote(RemoteConfig {
-            address: addr.to_string(),
             timeout: Duration::from_secs(5),
+            ..RemoteConfig::new(addr.to_string())
         });
 
         let base_specs = [
@@ -259,8 +259,8 @@ mod tests {
     fn test_environments_lists_in_process_and_remote() {
         let addr = start_server();
         let remote_loc = Location::Remote(RemoteConfig {
-            address: addr.to_string(),
             timeout: Duration::from_secs(5),
+            ..RemoteConfig::new(addr.to_string())
         });
         let local = environments(&Location::InProcess).unwrap();
         let remote = environments(&remote_loc).unwrap();
@@ -283,8 +283,8 @@ mod tests {
     fn test_bad_specs_fail_the_same_way() {
         let (_guard, refused_addr) = refused_socket();
         let remote_loc = Location::Remote(RemoteConfig {
-            address: refused_addr.to_string(),
             timeout: Duration::from_secs(5),
+            ..RemoteConfig::new(refused_addr.to_string())
         });
 
         let zero = BatchSpec::new(CartPoleConfig::default(), 0);
@@ -324,8 +324,8 @@ mod tests {
         let spec = BatchSpec::new(CartPoleConfig::default(), 2);
 
         let refused_loc = Location::Remote(RemoteConfig {
-            address: refused_addr.to_string(),
             timeout: Duration::from_secs(5),
+            ..RemoteConfig::new(refused_addr.to_string())
         });
         assert_eq!(
             open(&spec, &refused_loc).err(),
@@ -335,8 +335,8 @@ mod tests {
         );
 
         let missing_port = Location::Remote(RemoteConfig {
-            address: "127.0.0.1".to_string(),
             timeout: Duration::from_secs(5),
+            ..RemoteConfig::new("127.0.0.1")
         });
         assert_eq!(
             open(&spec, &missing_port).err(),

@@ -12,7 +12,8 @@ use crate::envs::{
 };
 use crate::open::OpenError;
 use crate::remote::protocol::{
-    MAX_LIST_DEPTH, MAX_LIST_LEN, MAX_NAME_LEN, MAX_SETTINGS, MAX_TEXT_LEN, encode_listing,
+    MAX_LIST_DEPTH, MAX_LIST_LEN, MAX_NAME_LEN, MAX_SETTINGS, MAX_TEXT_LEN, MAX_VALUES,
+    encode_listing,
 };
 
 /// Description of one setting of a registered environment.
@@ -118,7 +119,18 @@ pub(crate) fn message_problem(env: &EnvInfo) -> Option<String> {
         Ok(())
     }
 
-    fn check_value(setting: &str, value: &Value, depth: usize) -> Result<(), String> {
+    fn check_value(
+        setting: &str,
+        value: &Value,
+        depth: usize,
+        values: &mut usize,
+    ) -> Result<(), String> {
+        if *values >= MAX_VALUES {
+            return Err(format!(
+                "the settings hold more than {MAX_VALUES} values; use at most {MAX_VALUES}"
+            ));
+        }
+        *values += 1;
         match value {
             Value::Text(text) => {
                 let what = format!("the value of setting {setting}");
@@ -133,7 +145,7 @@ pub(crate) fn message_problem(env: &EnvInfo) -> Option<String> {
             )),
             Value::List(items) => items
                 .iter()
-                .try_for_each(|item| check_value(setting, item, depth + 1)),
+                .try_for_each(|item| check_value(setting, item, depth + 1, values)),
             _ => Ok(()),
         }
     }
@@ -146,6 +158,7 @@ pub(crate) fn message_problem(env: &EnvInfo) -> Option<String> {
             ));
         }
         length("the name", env.name.len(), MAX_NAME_LEN)?;
+        let mut values = 0;
         for SettingInfo {
             name,
             default,
@@ -153,7 +166,7 @@ pub(crate) fn message_problem(env: &EnvInfo) -> Option<String> {
         } in &env.settings
         {
             length("a setting name", name.len(), MAX_NAME_LEN)?;
-            check_value(name, default, 0)?;
+            check_value(name, default, 0, &mut values)?;
             let what = format!("the description of setting {name}");
             length(&what, description.len(), MAX_TEXT_LEN)?;
         }
@@ -597,6 +610,55 @@ mod tests {
         ] {
             assert!(message_problem(&too_large).is_some(), "{too_large:?}");
         }
+
+        // Exact MAX_VALUES passes; one more fails and names the settings and the limit.
+        let env_with_values = |mut remaining: usize| {
+            let leaf = Value::List(vec![Value::None; MAX_LIST_LEN]);
+            let two_level = Value::List(vec![leaf.clone(); MAX_LIST_LEN]);
+            let two_level_values = 1 + MAX_LIST_LEN * (1 + MAX_LIST_LEN);
+            let one_level_values = 1 + MAX_LIST_LEN;
+            let mut settings = Vec::new();
+            while remaining >= two_level_values {
+                settings.push(SettingInfo {
+                    name: format!("s{}", settings.len()),
+                    default: two_level.clone(),
+                    description: String::new(),
+                });
+                remaining -= two_level_values;
+            }
+            while remaining >= one_level_values {
+                settings.push(SettingInfo {
+                    name: format!("s{}", settings.len()),
+                    default: leaf.clone(),
+                    description: String::new(),
+                });
+                remaining -= one_level_values;
+            }
+            if remaining >= 2 {
+                settings.push(SettingInfo {
+                    name: format!("s{}", settings.len()),
+                    default: Value::List(vec![Value::None; remaining - 1]),
+                    description: String::new(),
+                });
+                remaining = 0;
+            }
+            if remaining == 1 {
+                settings.push(SettingInfo {
+                    name: format!("s{}", settings.len()),
+                    default: Value::None,
+                    description: String::new(),
+                });
+            }
+            EnvInfo {
+                name: "Env".to_string(),
+                version: 1,
+                settings,
+            }
+        };
+        assert_eq!(message_problem(&env_with_values(MAX_VALUES)), None);
+        let problem = message_problem(&env_with_values(MAX_VALUES + 1)).unwrap();
+        assert!(problem.contains("settings"), "{problem}");
+        assert!(problem.contains(&MAX_VALUES.to_string()), "{problem}");
     }
 
     #[test]
@@ -642,8 +704,8 @@ mod tests {
         std::thread::spawn(move || server.run());
 
         let listed = environments(&Location::Remote(RemoteConfig {
-            address,
             timeout: Duration::from_secs(10),
+            ..RemoteConfig::new(address)
         }))
         .unwrap();
         assert_eq!(listed[0].settings.len(), 255);

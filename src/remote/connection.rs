@@ -10,6 +10,8 @@ use crate::remote::protocol::{BatchShape, HEADER_LEN, Header, MessageError, Mess
 // Windows accepts a write of any size at once, however slowly the other end reads. Smaller writes
 // keep the time limit in force there, and limit what the system has to hold.
 const MAX_WRITE_LEN: usize = 1024 * 1024;
+// First piece read when a receive buffer has to grow, so a large header alone cannot reserve more.
+const INITIAL_READ_LEN: usize = 1024 * 1024;
 
 /// Deadline derived from a timeout, treating overflows as no limit.
 pub(super) enum Deadline {
@@ -72,11 +74,27 @@ impl Connection {
         Ok(Connection { stream, timeout })
     }
 
+    /// Creates a fresh deadline from this connection's timeout.
+    pub(super) fn deadline(&self) -> Deadline {
+        Deadline::from_timeout(self.timeout)
+    }
+
     /// Sends `message` within one deadline across every write call.
     /// Fails with [`ConnectionError::TimedOut`] if the deadline runs out or
     /// [`ConnectionError::Lost`] on any other socket error.
     pub(super) fn send(&mut self, message: &[u8]) -> Result<(), ConnectionError> {
-        let deadline = Deadline::from_timeout(self.timeout);
+        let deadline = self.deadline();
+        self.send_by(message, &deadline)
+    }
+
+    /// Sends `message` by `deadline` across every write call.
+    /// Fails with [`ConnectionError::TimedOut`] if `deadline` runs out or
+    /// [`ConnectionError::Lost`] on any other socket error.
+    pub(super) fn send_by(
+        &mut self,
+        message: &[u8],
+        deadline: &Deadline,
+    ) -> Result<(), ConnectionError> {
         if message.is_empty() {
             deadline.remaining()?;
             return Ok(());
@@ -116,17 +134,34 @@ impl Connection {
     /// Receives one message within a single deadline. Checks that its kind is one of `allowed` and
     /// that its length is possible before making room for it in `body`.
     /// Reuses `body`'s allocation across calls. Fails with [`ReceiveError::Connection`] on socket
-    /// or timeout errors and [`ReceiveError::Message`] on an invalid header, a kind that is not allowed or an
-    /// impossible length.
+    /// or timeout errors and [`ReceiveError::Message`] on an invalid header, a kind that is not
+    /// allowed or an impossible length.
     pub(super) fn receive(
         &mut self,
         allowed: &[MessageKind],
         shape: Option<&BatchShape>,
         body: &mut Vec<u8>,
     ) -> Result<MessageKind, ReceiveError> {
-        let deadline = Deadline::from_timeout(self.timeout);
+        let deadline = self.deadline();
+        self.receive_by(allowed, shape, body, &deadline)
+    }
+
+    /// Receives one message by `deadline`. Checks that its kind is one of `allowed` and that its
+    /// length is possible before making room for it in `body`.
+    /// Reuses `body`'s allocation when it already fits; otherwise grows `body` as bytes arrive so
+    /// an unfulfilled header cannot reserve more than has been sent.
+    /// Fails with [`ReceiveError::Connection`] on socket or timeout errors and
+    /// [`ReceiveError::Message`] on an invalid header, a kind that is not allowed or an impossible
+    /// length.
+    pub(super) fn receive_by(
+        &mut self,
+        allowed: &[MessageKind],
+        shape: Option<&BatchShape>,
+        body: &mut Vec<u8>,
+        deadline: &Deadline,
+    ) -> Result<MessageKind, ReceiveError> {
         let mut header_bytes = [0u8; HEADER_LEN];
-        self.read_exact_deadline(&mut header_bytes, &deadline)
+        self.read_exact_deadline(&mut header_bytes, deadline)
             .map_err(ReceiveError::Connection)?;
 
         let header = Header::decode(&header_bytes).map_err(ReceiveError::Message)?;
@@ -137,9 +172,23 @@ impl Connection {
         }
         header.check_length(shape).map_err(ReceiveError::Message)?;
 
-        body.resize(header.len, 0);
-        self.read_exact_deadline(body, &deadline)
-            .map_err(ReceiveError::Connection)?;
+        if body.capacity() >= header.len {
+            body.resize(header.len, 0);
+            self.read_exact_deadline(body, deadline)
+                .map_err(ReceiveError::Connection)?;
+        } else {
+            body.clear();
+            let mut read = 0;
+            while read < header.len {
+                let piece = if read == 0 { INITIAL_READ_LEN } else { read };
+                let target = header.len.min(read.saturating_add(piece));
+                body.reserve_exact(target - body.len());
+                body.resize(target, 0);
+                self.read_exact_deadline(&mut body[read..target], deadline)
+                    .map_err(ReceiveError::Connection)?;
+                read = target;
+            }
+        }
 
         Ok(header.kind)
     }
@@ -167,9 +216,10 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::TcpListener, thread};
+    use std::{net::TcpListener, sync::mpsc, thread};
 
     use super::*;
+    use crate::core::spaces::{ActionSpace, ObservationSpace, Space};
 
     fn connected_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -203,5 +253,103 @@ mod tests {
         let result = conn.send(&vec![0; 64 * 1024 * 1024]);
         assert_eq!(result, Err(ConnectionError::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn test_large_header_with_silence_keeps_buffer_small() {
+        const CLAIMED_LEN: usize = 32 * 1024 * 1024;
+        let shape = BatchShape::for_spaces(
+            32,
+            &ObservationSpace::single(
+                "img",
+                Space::Byte {
+                    shape: vec![1024, 1024],
+                    low: vec![0],
+                    high: vec![255],
+                },
+            ),
+            &ActionSpace::Discrete(2),
+        )
+        .unwrap();
+
+        let (near, mut far) = connected_pair();
+        let (done_tx, done_rx) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            let mut header = [0u8; HEADER_LEN];
+            header[0..4].copy_from_slice(&(CLAIMED_LEN as u32).to_le_bytes());
+            header[4] = MessageKind::Observations as u8;
+            far.write_all(&header).unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let mut conn = Connection::new(near, Duration::from_millis(200)).unwrap();
+        let mut body = Vec::new();
+        let err = conn
+            .receive(&[MessageKind::Observations], Some(&shape), &mut body)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ReceiveError::Connection(ConnectionError::TimedOut)
+        ));
+        assert!(
+            body.capacity() <= INITIAL_READ_LEN,
+            "buffer grew to {} bytes without arriving data",
+            body.capacity()
+        );
+
+        let _ = done_tx.send(());
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn test_multi_mib_body_grows_to_exact_length_and_reuses_buffer() {
+        const BODY_LEN: usize = 5 * 1024 * 1024 + 123;
+        let shape = BatchShape::for_spaces(
+            1,
+            &ObservationSpace::single(
+                "img",
+                Space::Byte {
+                    shape: vec![BODY_LEN],
+                    low: vec![0],
+                    high: vec![255],
+                },
+            ),
+            &ActionSpace::Discrete(2),
+        )
+        .unwrap();
+
+        let (near, mut far) = connected_pair();
+        let sender = thread::spawn(move || {
+            let mut header = [0u8; HEADER_LEN];
+            header[0..4].copy_from_slice(&(BODY_LEN as u32).to_le_bytes());
+            header[4] = MessageKind::Observations as u8;
+            for fill in [0x5au8, 0xa5u8] {
+                far.write_all(&header).unwrap();
+                far.write_all(&vec![fill; BODY_LEN]).unwrap();
+            }
+        });
+
+        let mut conn = Connection::new(near, Duration::from_secs(5)).unwrap();
+        let mut body = Vec::new();
+
+        assert_eq!(
+            conn.receive(&[MessageKind::Observations], Some(&shape), &mut body)
+                .unwrap(),
+            MessageKind::Observations
+        );
+        assert_eq!(body.len(), BODY_LEN);
+        assert!(body.iter().all(|&b| b == 0x5a));
+        assert_eq!(body.capacity(), BODY_LEN);
+
+        assert_eq!(
+            conn.receive(&[MessageKind::Observations], Some(&shape), &mut body)
+                .unwrap(),
+            MessageKind::Observations
+        );
+        assert_eq!(body.len(), BODY_LEN);
+        assert!(body.iter().all(|&b| b == 0xa5));
+        assert_eq!(body.capacity(), BODY_LEN);
+
+        sender.join().unwrap();
     }
 }

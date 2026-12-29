@@ -236,8 +236,8 @@ fn test_custom_environment_matches_across_all_four_paths_and_lists_info() {
     thread::spawn(move || server.run());
 
     let remote_loc = Location::Remote(RemoteConfig {
-        address: addr.to_string(),
         timeout: Duration::from_secs(5),
+        ..RemoteConfig::new(addr.to_string())
     });
 
     // Listing from the server includes built-ins and MiniMaze with resolved defaults and docs.
