@@ -24,11 +24,11 @@ flowchart LR
 
 | Part | File | Purpose |
 |---|---|---|
-| `PongConfig`, `CartPoleConfig`, `GridWorldConfig` | The environment's own file | Hold the settings, their defaults and their checks |
-| `SettingError` | `src/envs/setting.rs` | Says which setting is wrong and what it must be |
-| `EnvSpec`, `BatchSpec` | `src/envs/spec.rs` | Name the environment and carry its settings |
+| `PongConfig` and the other configs | The environment's own file | Hold the settings, their defaults and their checks |
+| `settings!`, `Value`, `SettingError` | `src/envs/setting.rs` | Declare settings, carry them by name, and say which one is wrong |
+| `EnvConfig`, `BatchSpec` | `src/envs/spec.rs` | Name the environment and carry its settings |
 | `Open` message | `src/remote/protocol.rs` | Sends every setting to the server |
-| Keyword arguments | `python/src/arguments.rs` | Turn Python keywords into the same types |
+| Keyword arguments | `python/src/arguments.rs` | Turn Python keywords into named values |
 
 ## In Rust
 
@@ -44,29 +44,9 @@ To change a setting, name it and leave the rest to the defaults.
 let spec = BatchSpec::new(PongConfig { hit_reward: 0.0, ..Default::default() }, 1024);
 ```
 
-Each environment has a plain struct with public fields. `PongConfig`, `CartPoleConfig` and `GridWorldConfig` all work the same way.
+Each environment has a plain struct with public fields, declared with `settings!`. [The environments design](environments.md) shows how, and how a config leads to its environment.
 
-```rust
-impl PongConfig {
-    pub fn validate(&self) -> Result<(), SettingError>;
-}
-
-impl Pong {
-    pub fn new(config: PongConfig) -> Result<Self, SettingError>;
-}
-
-pub enum EnvSpec {
-    GridWorld(GridWorldConfig),
-    CartPole(CartPoleConfig),
-    Pong(PongConfig),
-}
-
-impl BatchSpec {
-    pub fn new(env: impl Into<EnvSpec>, count: usize) -> Self;
-}
-```
-
-Each struct converts into an `EnvSpec`, and `BatchSpec::new` restarts finished environments within the same step. `Pong::default()` gives a single environment. `EnvSpec` and `BatchSpec` can still be copied and compared, but they lose `Eq` because `f32` does not have it.
+`Pong::default()` gives a single environment, and `Pong::new(config)` checks the settings first. `BatchSpec::new` restarts finished environments within the same step.
 
 ## In Python
 
@@ -117,6 +97,25 @@ batch.settings  # every value in use, including the defaults
 
 The defaults of `paddle_height` and `opponent_error` are rounded in this table. Together, `paddle_margin`, `paddle_width` and `ball_size` must be below 0.5, so that the serve starts between the paddles.
 
+| MiniGridEmpty and MiniGridDoorKey | Default | Allowed |
+|---|---|---|
+| `size` | 8 | 4 to 32, or 5 to 32 for DoorKey |
+| `max_steps` | 4 or 10 times the square of `size` | At least 1 |
+| `view_size` | 7 | Odd, 3 to 15 |
+| `goal_reward` | 1 | Any finite number |
+| `step_penalty` | 0.9 | At least 0 |
+| `random_start`, for Empty only | No | Yes or no |
+
+| Pendulum | Default | Allowed |
+|---|---|---|
+| `max_steps` | 200 | At least 1 |
+| `gravity` | 10 | 0 to 100 |
+| `mass`, `length` | 1, 1 | 0.001 to 1,000, 0.01 to 100 |
+| `timestep` | 0.05 | 0.0001 to 1 |
+| `max_torque`, `max_speed` | 2, 8 | Above 0, at most 1,000 |
+| `start_angle`, `start_speed` | Pi, 1 | 0 to pi, 0 to 1,000 |
+| `angle_cost`, `speed_cost`, `torque_cost` | 1, 0.1, 0.001 | 0 to 1,000 |
+
 ## Settings that depend on each other
 
 Changing one setting should rarely force a caller to change another, so these values follow the ones they depend on.
@@ -124,9 +123,11 @@ Changing one setting should rarely force a caller to change another, so these va
 - `goal_pos` is the far corner of whatever grid is chosen. A fixed default of (4, 4) would lie outside a smaller grid.
 - `opponent_error` is a share of the furthest offset at which the opponent's paddle still touches the ball. A fixed distance would leave the opponent standing still once the paddles were made shorter. From 1 upwards it lets reachable balls pass, which makes a weaker opponent.
 - Pong's vertical speeds are multiples of `ball_speed`, and a serve is never steeper than `max_vertical_ratio` allows.
+- MiniGrid's step limit follows its size, and its reward falls by `step_penalty` over the whole of that limit.
+- Pendulum never starts faster than `max_speed`.
 - CartPole never starts beyond `position_limit` or `angle_limit_degrees`, so a low limit narrows its starting range.
 
-The spaces follow the settings as well. CartPole's bounds are twice its limits, and Pong's come from its speeds. With unusual physics, the last step of a CartPole episode can pass those bounds, so its observation is clamped to them.
+The spaces follow the settings as well. MiniGrid's image has the shape of its `view_size`. CartPole's bounds are twice its limits, and Pong's come from its speeds. With unusual physics, the last step of a CartPole episode can pass those bounds, so its observation is clamped to them.
 
 By default the ball moves exactly one paddle width in a step. A faster ball could jump over a paddle between two steps, so Pong also checks the path between them.
 
@@ -138,21 +139,19 @@ In Python, a value out of range raises `ValueError`. An unknown setting or a wro
 
 ## Messages
 
-`Open` carries every setting of the environment in a fixed order, with whole numbers as `u64` and the rest as `f32`. A flag before `goal_pos` says whether it was given. The defaults are sent too, so the server never fills in a value of its own. The message version becomes 4.
-
-Sending each setting with its name would let clients and servers of different versions talk to each other. While both must have the same version, names add checks and gain nothing. Reconsider this together with the exact version match, once there are ready-built Python packages.
+`Open` carries settings by name. A config sends all of them, so the server never fills in a value of its own. A caller that opens by name sends only what it was given, and the server returns every setting in use, which `batch.settings` shows. The server refuses a name that it does not know.
 
 ## Adding a setting
 
-A new setting touches the environment's file, the messages and the Python arguments, plus the tests, and it raises the message version. The code that sends and reads settings names every field of the struct, so a forgotten one stops the build. A single shared list of settings would need only one edit, but it needs more machinery than this many settings justify.
+A new setting is one line in the environment's `settings!`, and a check. Messages and Python need no change. Raise the environment's version, and add the setting to the tables here and to the tests.
 
 ## Room for later changes
 
-- Different settings within one batch, for training on varied environments. This already works in-process through `BatchEnv::new`. `BatchSpec` and `Open` would need a list of settings or a range to draw from.
+- Different settings within one batch, for training on varied environments. This already works in-process through `BatchEnv::new`. `BatchSpec` and `Open` would need a list of values for a setting, or a range to draw from.
 - Limits or fixed values set by whoever runs the server. The server's own check is the place for them. A client would then need to learn why its value was refused, or which value replaced it.
 
 Settings do not change while a batch is open, because the same seed and actions would no longer repeat an episode. Open a new batch instead.
 
 ## Cost
 
-An environment now reads its numbers from its settings instead of from constants. With 4,096 environments in the release build on one Linux machine (WSL2), a CartPole step went from about 14.4 to 15.8 ns, as the median of three runs. GridWorld stayed near 12 ns and Pong near 24.5 ns, with no difference larger than the variation between runs.
+An environment reads its numbers from its settings and not from constants. With 4,096 environments in the release build on one Linux machine (WSL2), a CartPole step went from about 14.4 to 15.8 ns, as the median of three runs. GridWorld stayed near 12 ns and Pong near 24.5 ns, with no difference larger than the variation between runs.

@@ -2,11 +2,13 @@
 
 rusty-gym steps large batches of reinforcement learning environments, for people training agents. Training code in Rust or Python uses the same interface whether the environments run inside its own process or on a server. The project is at an early stage, and its interface may still change.
 
-It includes three environments.
+It includes these environments, and you can add your own.
 
 - GridWorld, where the agent walks a grid to a goal
 - CartPole, where it balances a pole on a cart
 - Pong, against a scripted opponent
+- Pendulum, where it swings a pole upright with continuous actions
+- MiniGridEmpty and MiniGridDoorKey, where it sees only the part of a grid in front of it
 
 ## Step a batch from Rust
 
@@ -41,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Observations are one flat slice with a row for each environment. A finished environment restarts within the same step, so `observations` already holds the start of its next episode. The last observation of the old episode is in `final_observations`, and `final_indices` says which environments finished. Use `final_observations` to estimate the value of an episode that was cut off by its step limit. An episode can also end by the rules on its last allowed step. Both `terminated` and `truncated` may then be true, and the episode was not cut off, so check `terminated` first.
+Observations are flat slices with a row for each environment. `step.observations.f32("state")` returns the one that CartPole has, and MiniGrid has one for its image and one for its direction. A finished environment restarts within the same step, so `observations` already holds the start of its next episode. The last observation of the old episode is in `final_observations`, and `final_indices` says which environments finished. Use `final_observations` to estimate the value of an episode that was cut off by its step limit. An episode can also end by the rules on its last allowed step. Both `terminated` and `truncated` may then be true, and the episode was not cut off, so check `terminated` first. `final_returns` and `final_lengths` hold the total reward and the number of steps of each finished episode.
 
 If you set `spec.autoreset` to `Autoreset::NextStep`, a finished environment waits and restarts on the next step instead. [Restart modes](#restart-modes) explains what that means for training.
 
@@ -70,6 +72,20 @@ for _ in range(500):
     total_reward += step.rewards.sum()
     observations = step.observations
 print("total reward:", total_reward)
+```
+
+An environment with several kinds of observation returns a dictionary of arrays. `environments` lists what there is, with every setting and its default.
+
+```python
+import numpy as np
+from rusty_gym import Batch, environments
+
+print(list(environments()))
+batch = Batch("MiniGridDoorKey", 256, size=6)
+observations = batch.reset(seed=1)
+print(observations["image"].shape)  # (256, 7, 7, 3)
+step = batch.step(np.full(256, 2))  # every agent moves forward
+print(step.final_returns, step.final_lengths)  # one value for each finished episode
 ```
 
 `VectorEnv` offers the same environments to code written for Gymnasium, including its wrappers.
@@ -116,6 +132,110 @@ let spec = BatchSpec::new(
 
 The settings apply to every environment in the batch and stay the same while it is open. They work the same way on a server. A value that cannot work is refused with a message that says what is allowed. [The settings design](docs/architecture/settings.md) lists every setting with its default and range.
 
+## Add your own environment
+
+An environment is a Rust struct with its settings. This one asks the agent to repeat the number that it sees.
+
+```rust
+use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
+use rusty_gym::core::environment::{Environment, StepError, StepOutcome};
+use rusty_gym::core::layout::Discrete;
+use rusty_gym::core::spaces::{ActionSpace, ObservationSpace, Space};
+use rusty_gym::envs::check::check_environment;
+use rusty_gym::envs::setting::{SettingError, check};
+use rusty_gym::envs::spec::{BatchSpec, EnvConfig};
+use rusty_gym::open::{Location, open};
+
+rusty_gym::settings! {
+    /// Settings for [`Repeat`].
+    #[derive(Copy)]
+    pub struct RepeatConfig {
+        /// How many numbers there are. Must be at least 2.
+        pub numbers: u32 = 4,
+        /// Steps in each episode. Must be at least 1.
+        pub max_steps: u32 = 10,
+    }
+}
+
+impl EnvConfig for RepeatConfig {
+    const NAME: &'static str = "Repeat";
+    const VERSION: u32 = 1; // raise it when the spaces, defaults or behaviour change
+    type Env = Repeat;
+
+    fn build(&self) -> Result<Repeat, SettingError> {
+        check(self.numbers >= 2, "numbers", "at least 2")?;
+        check(self.max_steps >= 1, "max_steps", "at least 1")?;
+        Ok(Repeat { config: *self, shown: 0, steps: 0, rng: rand::make_rng() })
+    }
+}
+
+pub struct Repeat {
+    config: RepeatConfig,
+    shown: u32,
+    steps: u32,
+    rng: Xoshiro256PlusPlus,
+}
+
+impl Environment for Repeat {
+    type Action = Discrete;
+    type Observation = Discrete;
+
+    fn action_space(&self) -> ActionSpace {
+        ActionSpace::Discrete(self.config.numbers)
+    }
+
+    fn observation_space(&self) -> ObservationSpace {
+        ObservationSpace::single("number", Space::Discrete(self.config.numbers))
+    }
+
+    fn reset_into(&mut self, seed: Option<u64>, number: &mut u32) {
+        if let Some(seed) = seed {
+            self.rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        }
+        self.steps = 0;
+        self.shown = self.rng.random_range(0..self.config.numbers);
+        *number = self.shown;
+    }
+
+    fn step_into(&mut self, action: u32, number: &mut u32) -> Result<StepOutcome, StepError> {
+        if self.steps >= self.config.max_steps {
+            return Err(StepError::EpisodeEnded);
+        }
+        if action >= self.config.numbers {
+            return Err(StepError::InvalidAction);
+        }
+        let reward = if action == self.shown { 1.0 } else { 0.0 };
+        self.steps += 1;
+        self.shown = self.rng.random_range(0..self.config.numbers);
+        *number = self.shown;
+        let truncated = self.steps >= self.config.max_steps;
+        Ok(StepOutcome { reward, terminated: false, truncated })
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    check_environment(&RepeatConfig::default())?; // better placed in a test
+    let spec = BatchSpec::new(RepeatConfig { numbers: 6, ..Default::default() }, 1024);
+    let mut batch = open(&spec, &Location::InProcess)?;
+    batch.reset(Some(42))?;
+    Ok(())
+}
+```
+
+`check_environment` plays a few episodes and reports the first rule that the environment breaks, such as a seed that does not repeat an episode.
+
+To let others use it, add it to a registry and serve that.
+
+```rust,ignore
+let mut registry = Registry::with_builtins();
+registry.add::<RepeatConfig>()?;
+Server::bind(ServerConfig::default(), registry)?.run()
+```
+
+Clients open it by name and need none of its code, as in `Batch("Repeat", 1024, address="127.0.0.1:7450", numbers=6)`. From Python, a custom environment always runs on a server, which can be on the same machine.
+
+[examples/maze.rs](examples/maze.rs) is a larger example that also serves itself. Try it with `cargo run --example maze -- serve 127.0.0.1:7450`. [The environments design](docs/architecture/environments.md) explains the choices behind this, and covers images, continuous actions and mixed observations.
+
 ## Restart modes
 
 A batch restarts each finished environment by itself, in one of two ways.
@@ -155,7 +275,7 @@ for _ in range(100):
 uv run python/examples/train.py CartPole
 ```
 
-The other names are `GridWorld` and `Pong`. The script trains one agent for each of five seeds, and compares them with random play over 1,000 new episodes. It also reports how the training time was divided. With `--address 127.0.0.1:7450` it trains on a server, and `--help` lists the other options.
+The other names are `GridWorld` and `Pong`. The script handles discrete actions and observations with one part, so it does not train on Pendulum or MiniGrid. The script trains one agent for each of five seeds, and compares them with random play over 1,000 new episodes. It also reports how the training time was divided. With `--address 127.0.0.1:7450` it trains on a server, and `--help` lists the other options.
 
 These are the results with the default settings, as the mean and standard deviation over the five seeds.
 
@@ -208,7 +328,7 @@ To accept other machines, give an address.
 cargo run --release -- 0.0.0.0:7450
 ```
 
-The server has no login or encryption, so do this only on a network you trust. Build the client and server from the same version, because the server refuses a client whose message version differs.
+The server has no login or encryption, so do this only on a network you trust. Build the client and server from the same version of rusty-gym, because the server refuses a client whose message version differs.
 
 If the connection fails, the batch ends and every later call returns the same error, which is a `ConnectionError` in Python. Open a new batch to carry on.
 

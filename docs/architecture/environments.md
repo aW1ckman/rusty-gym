@@ -1,6 +1,6 @@
 # Custom environments and spaces
 
-Status: approved, being built.
+Status: built.
 
 A user can write an environment in Rust, use it directly in their own program, or serve it to Rust and Python clients that do not have its code. Environments gain continuous actions and observations made of images, whole numbers and real numbers. Every batch reports the return and length of each finished episode.
 
@@ -134,7 +134,7 @@ rusty_gym.environments(address="127.0.0.1:7450")  # names, versions, settings an
 batch = Batch("Maze", 1024, address="127.0.0.1:7450", size=12)
 ```
 
-`check_environment(&MazeConfig::default())` runs the rules that the built-in environments are tested against. It checks that a seed repeats an episode, that observations stay within their bounds and match the described spaces, and that a failed step changes nothing. These tests are private today.
+`check_environment(&MazeConfig::default())` runs the rules that the built-in environments are tested against. It checks that a seed repeats an episode, that observations stay within their bounds and match the described spaces, and that a failed step changes nothing. The built-in environments are tested with the same function.
 
 ## Actions and observations
 
@@ -185,7 +185,7 @@ In next-step mode, the step that only restarts an environment counts towards nei
 
 ## Settings
 
-`settings!` takes the struct with a default next to each field. It writes the struct, its `Default`, and the functions that list and change settings by name. The comments on the fields become the descriptions that Python shows. Messages and Python arguments work from those names, so a new setting is one line in the environment's own file. Today it is written by hand in the environment, twice in the messages and twice in the Python arguments.
+`settings!` takes the struct with a default next to each field. It writes the struct, its `Default`, and the functions that list and change settings by name. The comments on the fields become the descriptions that Python shows. Messages and Python arguments work from those names, so a new setting is one line in the environment's own file. Before this design, each one was written by hand in five places.
 
 A setting can be a whole number, an `f32`, a boolean, text, a pair or an `Option`. An `Option` lets a default follow another setting, as `goal_pos` does today. MiniGrid's step limit does the same, because it depends on the size.
 
@@ -224,8 +224,6 @@ A client now sizes its memory from what the server describes. It therefore check
 
 ## Changes to the other designs
 
-These follow once this design is approved.
-
 - [Server](server.md) no longer leaves out custom environments, and its messages, versions and `Server::bind` change as above.
 - [Settings](settings.md) replaces its fixed order of values with names. That decision was left open until something needed it. The defaults and ranges of today's settings stay as they are.
 - [Python](python.md) gains `environments`, `final_returns`, `final_lengths` and `env_version`. `observation_space` and `action_space` replace `observation_len`, `action_count`, `observation_low`, `observation_high` and `observation_labels`.
@@ -240,31 +238,22 @@ GridWorld, CartPole and Pong give exactly the same episodes as before.
 | `MiniGridDoorKey` | 7 discrete | The same | MiniGrid's DoorKey |
 | `Pendulum` | 1 continuous, from -2 to 2 | 3 real numbers | Gymnasium's Pendulum-v1 |
 
-They follow the rules and defaults of the originals. Tests replay recorded steps of the originals from the same starting layout, and compare every observation and reward. A seed gives a different layout from the original, because the random generators differ. MiniGrid also returns its task as text, which never changes in these two environments, so it is left out.
+MiniGrid's size stops at 32, because a server's clients choose it and it decides how much memory a batch takes. All three follow the rules and defaults of the originals. Tests replay recorded steps of the originals from the same starting layout, and compare every observation and reward. A seed gives a different layout from the original, because the random generators differ. MiniGrid also returns its task as text, which never changes in these two environments, so it is left out.
 
 ## Measured cost
 
-A prototype stepped CartPole in the release build on one Linux machine (WSL2). These are nanoseconds for each environment step, with episode totals.
+These are nanoseconds for each environment step in the release build on one Linux machine (WSL2), with 4,096 environments and episode totals. Each is a median.
 
-| Environments | Layout as a type | Types at run time |
+| Environment | Before this design | Now |
 |---|---|---|
-| 256 | 14.7 | 16.0 |
-| 4,096 | 14.4 | 15.1 |
-| 32,768 | 14.3 | 16.4 |
+| GridWorld | 7.9 | 8.4 |
+| CartPole | 14.9 | 14.7 |
+| Pong | 21.6 | 22.8 |
+| Pendulum | | 21 |
+| MiniGridEmpty | | 164 |
+| MiniGridDoorKey | | 230 |
 
-Today's code, without totals, took between 13.4 and 15.9 ns in most runs of an earlier comparison, so no slowdown is expected. The prototype gave the same episodes as today over 3,000 steps of 64 CartPoles. The final figures will be measured again.
-
-## Building it
-
-Each step leaves every test passing.
-
-1. Typed spaces, `Layout`, the generic `BatchEnv` and episode totals, with the three present environments moved over
-2. `settings!`, `EnvConfig` and `Registry`, with named settings and the new messages
-3. The Python package
-4. Pendulum, then MiniGrid, through the same interface that users have
-5. `check_environment`, an example of a custom server, and the documents
-
-The main risk is step 2, because both ends must check descriptions that arrive from the other. It gets tests with damaged messages, as the present messages have.
+An earlier prototype compared a layout as a type with types known only at run time. At 32,768 CartPoles they took 14.3 and 16.4 ns.
 
 ## Room for later changes
 
