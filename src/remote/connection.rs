@@ -7,6 +7,10 @@ use std::{
 use crate::core::batch::ConnectionError;
 use crate::remote::protocol::{BatchShape, HEADER_LEN, Header, MessageError, MessageKind};
 
+// Windows accepts a write of any size at once, however slowly the other end reads. Smaller writes
+// keep the time limit in force there, and limit what the system has to hold.
+const MAX_WRITE_LEN: usize = 1024 * 1024;
+
 /// Deadline derived from a timeout, treating overflows as no limit.
 pub(super) enum Deadline {
     None,
@@ -83,7 +87,8 @@ impl Connection {
             self.stream
                 .set_write_timeout(remaining)
                 .map_err(map_io_error)?;
-            match self.stream.write(&message[written..]) {
+            let end = message.len().min(written + MAX_WRITE_LEN);
+            match self.stream.write(&message[written..end]) {
                 Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::WriteZero)),
                 Ok(n) => written += n,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,

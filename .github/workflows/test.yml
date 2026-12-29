@@ -1,0 +1,59 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The oldest version that the package supports.
+  UV_PYTHON: "3.11"
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      # A fault on one system should not hide the results of the others.
+      fail-fast: false
+      matrix:
+        # GitHub is often short of macOS machines, so a pull request uses one only if it has the
+        # "macos" label. Every other run includes macOS.
+        os: >-
+          ${{ fromJSON(
+          github.event_name == 'pull_request' &&
+          !contains(github.event.pull_request.labels.*.name, 'macos') &&
+          '["ubuntu-latest", "windows-latest"]' ||
+          '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: cargo test
+      # Runs even if the Rust tests fail, so that one run shows every problem.
+      - run: uv run pytest
+        if: ${{ !cancelled() }}
+
+  lint:
+    name: Lint and formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # As above, a failed check does not stop the next one.
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo fmt --all -- --check
+        if: ${{ !cancelled() }}
+      - run: uvx ruff format --check --line-length 100 python
+        if: ${{ !cancelled() }}

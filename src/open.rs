@@ -60,7 +60,7 @@ mod tests {
     use std::{
         error::Error,
         io,
-        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener},
         thread,
         time::Duration,
     };
@@ -90,12 +90,18 @@ mod tests {
         addr
     }
 
-    fn refused_socket() -> (Socket, SocketAddr) {
+    // Returns an address that refuses connections while the sockets are kept. The port belongs to
+    // the near end of a connection, because macOS ignores attempts to reach one that is only bound.
+    fn refused_socket() -> ((Socket, TcpListener), SocketAddr) {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
         let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
         socket.bind(&addr.into()).unwrap();
         let bound = socket.local_addr().unwrap().as_socket().unwrap();
-        (socket, bound)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket
+            .connect(&listener.local_addr().unwrap().into())
+            .unwrap();
+        ((socket, listener), bound)
     }
 
     #[test]
