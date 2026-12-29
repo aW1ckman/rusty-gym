@@ -265,7 +265,17 @@ mod tests {
         let remote = environments(&remote_loc).unwrap();
         assert_eq!(local, remote);
         let names: Vec<&str> = local.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["CartPole", "GridWorld", "Pong"]);
+        assert_eq!(
+            names,
+            vec![
+                "CartPole",
+                "GridWorld",
+                "MiniGridDoorKey",
+                "MiniGridEmpty",
+                "Pendulum",
+                "Pong"
+            ]
+        );
     }
 
     #[test]

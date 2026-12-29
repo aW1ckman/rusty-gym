@@ -362,6 +362,11 @@ mod tests {
     use crate::envs::{
         cartpole::{CartPole, CartPoleConfig},
         gridworld::{GridWorld, GridWorldAction, GridWorldConfig},
+        minigrid::{
+            door_key::{MiniGridDoorKey, MiniGridDoorKeyConfig},
+            empty::{MiniGridEmpty, MiniGridEmptyConfig},
+        },
+        pendulum::{Pendulum, PendulumConfig},
         pong::{Pong, PongConfig},
     };
 
@@ -437,22 +442,40 @@ mod tests {
         assert!(from_spec.env().is_some());
         assert!(by_hand.env().is_none());
 
-        let &ActionSpace::Discrete(num_actions) = from_spec.action_space() else {
-            panic!("expected discrete action space");
-        };
-
         assert_eq!(
             from_spec.reset(Some(SEED)).unwrap(),
             by_hand.reset(Some(SEED)).unwrap()
         );
 
         let mut any_finished = false;
+        let action_space = from_spec.action_space().clone();
         for step_idx in 0..STEPS {
-            let actions: Vec<u32> = (0..COUNT)
-                .map(|env_idx| (((step_idx % 2) * 3 + env_idx + step_idx) as u32) % num_actions)
-                .collect();
-            let step_spec = from_spec.step(Actions::Discrete(&actions)).unwrap();
-            let step_hand = by_hand.step(Actions::Discrete(&actions)).unwrap();
+            let (step_spec, step_hand) = match &action_space {
+                ActionSpace::Discrete(num_actions) => {
+                    let actions: Vec<u32> = (0..COUNT)
+                        .map(|env_idx| {
+                            (((step_idx % 2) * 3 + env_idx + step_idx) as u32) % *num_actions
+                        })
+                        .collect();
+                    (
+                        from_spec.step(Actions::Discrete(&actions)).unwrap(),
+                        by_hand.step(Actions::Discrete(&actions)).unwrap(),
+                    )
+                }
+                ActionSpace::Continuous { low, high, .. } => {
+                    let mut actions = Vec::with_capacity(COUNT * low.len());
+                    for env_idx in 0..COUNT {
+                        let t = ((step_idx + env_idx) % 5) as f32 / 4.0;
+                        for (&lo, &hi) in low.iter().zip(high) {
+                            actions.push(lo + (hi - lo) * t);
+                        }
+                    }
+                    (
+                        from_spec.step(Actions::Continuous(&actions)).unwrap(),
+                        by_hand.step(Actions::Continuous(&actions)).unwrap(),
+                    )
+                }
+            };
             assert_eq!(step_spec, step_hand);
             if !step_spec.final_indices.is_empty() {
                 any_finished = true;
@@ -479,10 +502,34 @@ mod tests {
             hit_reward: 0.0,
             ..Default::default()
         };
+        let pendulum_cfg = PendulumConfig {
+            max_steps: 40,
+            ..Default::default()
+        };
+        let empty_cfg = MiniGridEmptyConfig {
+            size: 5,
+            max_steps: Some(30),
+            random_start: true,
+            ..Default::default()
+        };
+        let doorkey_cfg = MiniGridDoorKeyConfig {
+            size: 5,
+            max_steps: Some(30),
+            ..Default::default()
+        };
         for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
             check_spec_matches_hand(grid_cfg, autoreset, || GridWorld::new(grid_cfg).unwrap());
             check_spec_matches_hand(cart_cfg, autoreset, || CartPole::new(cart_cfg).unwrap());
             check_spec_matches_hand(pong_cfg, autoreset, || Pong::new(pong_cfg).unwrap());
+            check_spec_matches_hand(pendulum_cfg, autoreset, || {
+                Pendulum::new(pendulum_cfg).unwrap()
+            });
+            check_spec_matches_hand(empty_cfg, autoreset, || {
+                MiniGridEmpty::new(empty_cfg).unwrap()
+            });
+            check_spec_matches_hand(doorkey_cfg, autoreset, || {
+                MiniGridDoorKey::new(doorkey_cfg).unwrap()
+            });
         }
     }
 
@@ -570,6 +617,9 @@ mod tests {
                 known: vec![
                     "CartPole".to_string(),
                     "GridWorld".to_string(),
+                    "MiniGridDoorKey".to_string(),
+                    "MiniGridEmpty".to_string(),
+                    "Pendulum".to_string(),
                     "Pong".to_string(),
                 ],
             })
@@ -606,6 +656,12 @@ mod tests {
         assert_eq!(CartPoleConfig::VERSION, 1);
         assert_eq!(PongConfig::NAME, "Pong");
         assert_eq!(PongConfig::VERSION, 1);
+        assert_eq!(PendulumConfig::NAME, "Pendulum");
+        assert_eq!(PendulumConfig::VERSION, 1);
+        assert_eq!(MiniGridEmptyConfig::NAME, "MiniGridEmpty");
+        assert_eq!(MiniGridEmptyConfig::VERSION, 1);
+        assert_eq!(MiniGridDoorKeyConfig::NAME, "MiniGridDoorKey");
+        assert_eq!(MiniGridDoorKeyConfig::VERSION, 1);
 
         assert_eq!(
             GridWorldConfig::default(),
@@ -655,6 +711,44 @@ mod tests {
                 opponent_paddle_speed: 0.02,
                 opponent_reaction: 0.4,
                 opponent_error: 0.83478254,
+            }
+        );
+        assert_eq!(
+            PendulumConfig::default(),
+            PendulumConfig {
+                max_steps: 200,
+                gravity: 10.0,
+                mass: 1.0,
+                length: 1.0,
+                timestep: 0.05,
+                max_torque: 2.0,
+                max_speed: 8.0,
+                start_angle: std::f32::consts::PI,
+                start_speed: 1.0,
+                angle_cost: 1.0,
+                speed_cost: 0.1,
+                torque_cost: 0.001,
+            }
+        );
+        assert_eq!(
+            MiniGridEmptyConfig::default(),
+            MiniGridEmptyConfig {
+                size: 8,
+                max_steps: None,
+                view_size: 7,
+                random_start: false,
+                goal_reward: 1.0,
+                step_penalty: 0.9,
+            }
+        );
+        assert_eq!(
+            MiniGridDoorKeyConfig::default(),
+            MiniGridDoorKeyConfig {
+                size: 8,
+                max_steps: None,
+                view_size: 7,
+                goal_reward: 1.0,
+                step_penalty: 0.9,
             }
         );
     }

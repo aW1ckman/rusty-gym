@@ -4,6 +4,8 @@ use crate::core::batch::Batch;
 use crate::envs::{
     cartpole::CartPoleConfig,
     gridworld::GridWorldConfig,
+    minigrid::{door_key::MiniGridDoorKeyConfig, empty::MiniGridEmptyConfig},
+    pendulum::PendulumConfig,
     pong::PongConfig,
     setting::Value,
     spec::{BatchSpec, BatchSpecError, EnvConfig, PreparedBatch, prepare_config},
@@ -138,6 +140,15 @@ impl Registry {
         registry
             .add::<GridWorldConfig>()
             .expect("built-in GridWorld name is unique and non-empty");
+        registry
+            .add::<MiniGridDoorKeyConfig>()
+            .expect("built-in MiniGridDoorKey name is unique and non-empty");
+        registry
+            .add::<MiniGridEmptyConfig>()
+            .expect("built-in MiniGridEmpty name is unique and non-empty");
+        registry
+            .add::<PendulumConfig>()
+            .expect("built-in Pendulum name is unique and non-empty");
         registry
             .add::<PongConfig>()
             .expect("built-in Pong name is unique and non-empty");
@@ -282,13 +293,39 @@ mod tests {
         let registry = Registry::with_builtins();
         let envs = registry.environments();
         let names: Vec<&str> = envs.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["CartPole", "GridWorld", "Pong"]);
+        assert_eq!(
+            names,
+            vec![
+                "CartPole",
+                "GridWorld",
+                "MiniGridDoorKey",
+                "MiniGridEmpty",
+                "Pendulum",
+                "Pong",
+            ]
+        );
         assert!(envs.iter().all(|e| e.version == 1));
 
         let grid = envs.iter().find(|e| e.name == "GridWorld").unwrap();
         let goal = grid.settings.iter().find(|s| s.name == "goal_pos").unwrap();
         assert_eq!(goal.default, Value::from((4i32, 4i32)));
         assert!(goal.description.contains("far corner"));
+
+        let empty = envs.iter().find(|e| e.name == "MiniGridEmpty").unwrap();
+        let empty_steps = empty
+            .settings
+            .iter()
+            .find(|s| s.name == "max_steps")
+            .unwrap();
+        assert_eq!(empty_steps.default, Value::Whole(256));
+
+        let doorkey = envs.iter().find(|e| e.name == "MiniGridDoorKey").unwrap();
+        let doorkey_steps = doorkey
+            .settings
+            .iter()
+            .find(|s| s.name == "max_steps")
+            .unwrap();
+        assert_eq!(doorkey_steps.default, Value::Whole(640));
     }
 
     #[test]
