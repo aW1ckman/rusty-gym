@@ -238,7 +238,7 @@ Clients open it by name and need none of its code, as in `Batch("Repeat", 1024, 
 
 ## Add your own environment in Python
 
-[Numba](https://numba.pydata.org) compiles an environment written in Python, so it runs at about 70 to 80% of the speed of a built-in one. Install it with the package.
+[Numba](https://numba.pydata.org) compiles an environment written in Python, so it runs at about 60% of the speed of a built-in one. Install it with the package.
 
 ```bash
 pip install "rusty-gym[numba] @ git+https://github.com/aW1ckman/rusty-gym"

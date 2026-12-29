@@ -21,6 +21,7 @@ from ._native import MAX_OBSERVATION_PARTS, CompiledEnvironment, Space
 try:
     import numba
     from numba import carray, cfunc, njit, types
+    from numba.core.caching import NullCache
     from numba.core.compiler_lock import global_compiler_lock
     from numba.core.dispatcher import Dispatcher
 except ImportError as err:
@@ -572,7 +573,10 @@ def _compile_error(
             f'cannot compile {fn_name} of "{env_name}": '
             f"state has no field {missing!r}; available fields are {fields}"
         )
-    return TypeError(f'cannot compile {fn_name} of "{env_name}": {err}')
+    hint = (
+        "return the reward, terminated and truncated from every path. " if fn_name == "step" else ""
+    )
+    return TypeError(f'cannot compile {fn_name} of "{env_name}": {hint}{err}')
 
 
 class Environment:
@@ -760,25 +764,26 @@ class Environment:
         else:
             action_expr = f"carray(action_ptr, ({act_space.shape[0]},), np.float32)"
 
+        # These must stay functions of their own. Numba cannot print or call Python from code that is
+        # inlined into a `cfunc`, and ends the process.
+        user_reset = self._reset if isinstance(self._reset, Dispatcher) else njit(self._reset)
+        user_step = self._step if isinstance(self._step, Dispatcher) else njit(self._step)
+        helpers = _reachable_dispatchers([user_reset, user_step])
+
+        # Numba reads its environment variables again when it compiles, if one has changed, which would
+        # undo the setting below. Doing it first leaves nothing to change.
+        numba.config.reload_config()
         old_boundscheck = numba.config.BOUNDSCHECK
+        old_caches = [(helper, helper._cache) for helper in helpers]
         try:
             numba.config.BOUNDSCHECK = 1
-            helpers = _reachable_dispatchers([self._reset, self._step])
+            # Numba's cache on disk may hold a helper that was compiled without bounds checks.
+            for helper in helpers:
+                helper._cache = NullCache()
             for helper in helpers:
                 if not _checked_signatures.get(helper, set()).issuperset(helper.signatures):
                     helper.recompile()
                     _checked_signatures[helper] = set(helper.signatures)
-
-            user_reset = (
-                self._reset
-                if isinstance(self._reset, Dispatcher)
-                else njit(inline="always")(self._reset)
-            )
-            user_step = (
-                self._step
-                if isinstance(self._step, Dispatcher)
-                else njit(inline="always")(self._step)
-            )
 
             namespace: dict[str, Any] = {
                 "np": np,
@@ -841,6 +846,8 @@ class Environment:
             return reset_cfunc, step_cfunc
         finally:
             numba.config.BOUNDSCHECK = old_boundscheck
+            for helper, cache in old_caches:
+                helper._cache = cache
 
 
 class RuleError(AssertionError):

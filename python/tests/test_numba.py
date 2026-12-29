@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib
 import re
 import subprocess
 import sys
@@ -883,7 +884,9 @@ def test_exception_on_second_thread():
         observation[0] = 0.0
 
     def step(state, rng, settings, action, observation):
-        raise ValueError("thread boom")
+        if action == 0:
+            raise ValueError("thread boom")
+        return 0.0, False, False
 
     env = Environment(
         "ThreadFail",
@@ -1062,6 +1065,131 @@ def test_helpers_are_compiled_again_only_when_needed(monkeypatch):
     total(np.zeros(3, dtype=np.int16))
     Batch(env, 1, size=4)
     assert recompiled == [total, total]
+
+
+def test_helpers_cached_on_disk_get_bounds_checks(tmp_path, monkeypatch):
+    (tmp_path / "cached_helper.py").write_text(
+        "import numba\n"
+        "import numpy as np\n"
+        "\n"
+        "@numba.njit(cache=True)\n"
+        "def read(values, index):\n"
+        "    return values[index]\n"
+        "\n"
+        "@numba.njit\n"
+        "def call(records, index):\n"
+        "    return read(records[0].values, index)\n"
+        "\n"
+        "def fill():\n"
+        "    call(np.zeros(1, dtype=[('values', np.float32, (3,))]), 0)\n"
+        "    return sum(read.stats.cache_hits.values())\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    # Another program fills the cache on disk without bounds checks. The second one shows that a
+    # new process would use it.
+    command = [sys.executable, "-c", "import cached_helper; print(cached_helper.fill())"]
+    hits = [subprocess.check_output(command, cwd=tmp_path, text=True).strip() for _ in range(2)]
+    assert hits == ["0", "1"]
+
+    read = importlib.import_module("cached_helper").read
+
+    def reset(state, rng, settings, observation):
+        observation[0] = 0.0
+
+    def step(state, rng, settings, action, observation):
+        observation[0] = read(state.values, action + 3)
+        return 0.0, False, False
+
+    env = Environment(
+        "Cached",
+        state=[("values", np.float32, (3,))],
+        observation_space=Space.real((1,), 0.0, 1.0),
+        action_space=Space.discrete(1),
+        reset=reset,
+        step=step,
+    )
+    with Batch(env, 1) as batch:
+        with capture_unraisable() as captured:
+            with pytest.raises(RuntimeError):
+                batch.step(np.zeros(1, dtype=np.int64))
+        assert isinstance(captured[0].exc_value, IndexError)
+
+
+def test_changed_numba_variables_leave_bounds_checks_on(monkeypatch):
+    def reset(state, rng, settings, observation):
+        observation[0] = 0.0
+
+    def step(state, rng, settings, action, observation):
+        observation[0] = state.values[action + 3]
+        return 0.0, False, False
+
+    env = Environment(
+        "Changed",
+        state=[("values", np.float32, (3,))],
+        observation_space=Space.real((1,), 0.0, 1.0),
+        action_space=Space.discrete(1),
+        reset=reset,
+        step=step,
+    )
+    monkeypatch.setenv("NUMBA_BOUNDSCHECK", "0")
+    with Batch(env, 1) as batch:
+        with capture_unraisable() as captured:
+            with pytest.raises(RuntimeError):
+                batch.step(np.zeros(1, dtype=np.int64))
+        assert isinstance(captured[0].exc_value, IndexError)
+
+
+def test_author_can_print_and_call_python(capfd):
+    def reset(state, rng, settings, observation):
+        print("reset", state.count)
+        observation[0] = 0.0
+
+    def step(state, rng, settings, action, observation):
+        state.count += 1
+        print("step", state.count)
+        with numba.objmode(value="float64"):
+            value = float(len("four"))
+        observation[0] = value
+        return 0.0, False, False
+
+    env = Environment(
+        "Talks",
+        state=[("count", np.int32)],
+        observation_space=Space.real((1,), 0.0, 9.0),
+        action_space=Space.discrete(1),
+        reset=reset,
+        step=step,
+    )
+    with Batch(env, 1) as batch:
+        batch.step(np.zeros(1, dtype=np.int64))
+        step = batch.step(np.zeros(1, dtype=np.int64))
+    assert step.observations.tolist() == [[4.0]]
+    assert capfd.readouterr().out.split("\n")[:3] == ["reset 0", "step 1", "step 2"]
+
+
+def test_author_can_change_the_action():
+    def reset(state, rng, settings, observation):
+        observation[0] = 0.0
+
+    def step(state, rng, settings, action, observation):
+        action[0] *= 0.5
+        observation[0] = action[0]
+        return 0.0, False, False
+
+    env = Environment(
+        "Halves",
+        state=[("unused", np.int32)],
+        observation_space=Space.real((1,), -1.0, 1.0),
+        action_space=Space.real((1,), -1.0, 1.0),
+        reset=reset,
+        step=step,
+    )
+    actions = np.array([[1.0], [-0.5]], dtype=np.float32)
+    with Batch(env, 2) as batch:
+        assert batch.step(actions).observations.tolist() == [[0.5], [-0.25]]
+    assert actions.tolist() == [[1.0], [-0.5]]
+    check_environment(env)
 
 
 def test_batch_keeps_working_after_environment_is_deleted():
