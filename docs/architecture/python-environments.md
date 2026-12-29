@@ -159,7 +159,7 @@ The compiled functions receive these arguments.
 - `rng` is the environment's own random generator, for `uniform`, `integers` and `normal`. The first two draw from `low` up to but not including `high`.
 - `settings` has the values in use. Writing to one is an error when the code compiles.
 - `action` is a whole number, or an array of real numbers for a continuous space.
-- `observation` is an array to write into, or has one array for each part by name. A discrete part is an array of one value. There can be 16 parts.
+- `observation` is an array to write into, or has one array for each part by name. A discrete part is an array of one value. There can be 16 parts. A dictionary with one part still gives `observation` that part by name, but `Batch` returns a plain array, as it does for every environment with one part.
 
 `step` returns the reward, `terminated` and `truncated`.
 
@@ -169,7 +169,7 @@ The main alternative is a class with `reset` and `step` methods, as in Gymnasium
 
 ### Settings
 
-A field can be an `int`, `float`, `bool` or a tuple of them, with `None` allowed for a value that follows another setting. The annotation decides the type. A field cannot have the name of an argument of `Batch` or `VectorEnv`, such as `count` or `timeout`. A misspelt name or a wrong type raises `TypeError`, as it does for a built-in environment, before the dataclass is created. `__post_init__` checks the values and fills in what follows from others, so it does the work of `check` and `resolved` in Rust. Real numbers become `float32`, as they are in Rust, and `batch.settings` shows every value in use.
+A field can be an `int`, `float`, `bool` or a tuple of them, with `None` allowed for a value that follows another setting. The annotation decides the type. A field cannot have the name of an argument of `Batch` or `VectorEnv`, such as `count` or `timeout`. A misspelt name or a wrong type raises `TypeError`, as it does for a built-in environment, before the dataclass is created. `__post_init__` checks the values and fills in what follows from others, so it does the work of `check` and `resolved` in Rust. Real numbers are rounded to `float32`, as they are in Rust, before `__post_init__` and the functions of the settings see them, so 0.1 arrives there as 0.10000000149. `batch.settings` shows every value in use.
 
 ## What the library does for the author
 
@@ -205,7 +205,7 @@ The main alternative compiles the whole loop with Numba and leaves Rust out. It 
 
 An exception cannot pass from compiled code through Rust. Numba prints it instead, with the author's message and line, and returns early. Rust sees that the function did not finish and stops the loop. The batch then raises `RuntimeError`, which names the environment and points to the message above it, and every later call raises the same error. In Rust this is the `EnvironmentFailed` case of `BatchError`. A built-in environment that fails panics instead, which suits a fault in the library and not one in a user's script.
 
-Bounds checks cannot be switched off. They cost little in the measurements, and without them a wrong index damages memory without an error. A helper with its own `@njit`, such as `observe`, would not have them by default. The library therefore switches them on for everything that Numba compiles while a batch opens, and compiles again any helper that was compiled before that, in this process or in Numba's cache on disk. It finds helpers by the names that `reset` and `step` use, including those in a module and those that a helper uses itself.
+Bounds checks cannot be switched off. They cost little in the measurements, and without them a wrong index damages memory without an error. A helper with its own `@njit`, such as `observe`, would not have them by default. The library therefore switches them on for everything that Numba compiles while a batch opens, and compiles again any helper that was compiled before that, in this process or in Numba's cache on disk. It catches each one when Numba compiles a call to it, so it does not matter how the author's code refers to it. A helper made with `@cfunc` is the exception, and keeps whatever it was compiled with.
 
 A value too large for a byte wraps round without an error, so 300 becomes 44. The checker cannot see this when the result lies within the space.
 

@@ -187,7 +187,11 @@ impl CompiledEnvironment {
         let result = py.detach(|| {
             check_built_environment(|| {
                 let (shared, failure) = (Arc::clone(&self.shared), Arc::clone(&failure));
-                Ok(CompiledEnv::new(shared, 0, failure, rand::rng().random()))
+                let mut env = CompiledEnv::new(shared, 0, failure, rand::rng().random());
+                // A batch never steps an environment before its first reset, and the rules expect
+                // one that is ready to step.
+                env.reset(None);
+                Ok(env)
             })
         });
         // An environment that failed ends its episodes early, so any broken rule is only an effect.

@@ -6,13 +6,15 @@ Needs Numba installed (install rusty-gym with the numba extra).
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import keyword
 import math
 import types as py_types
 import typing
 import weakref
-from typing import Any, Callable, Literal
+from collections.abc import Callable, Iterator
+from typing import Any, Literal
 
 import numpy as np
 
@@ -32,7 +34,7 @@ except ImportError as err:
 __all__ = ["Environment", "RuleError", "check_environment", "integers", "normal", "uniform"]
 
 # `Batch` and `VectorEnv` take settings beside these arguments.
-_RESERVED_NAMES = {"env", "count", "num_envs", "address", "timeout", "autoreset"}
+_RESERVED_NAMES = {"self", "env", "count", "num_envs", "address", "timeout", "autoreset"}
 _U32_MAX = 2**32 - 1
 _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
@@ -92,14 +94,17 @@ def _next_u64(rng: np.ndarray) -> np.uint64:
 def uniform(rng: np.ndarray, low: float, high: float) -> float:
     """Draws a real number from `low` up to but not including `high`, or `low` if they are equal.
 
-    Raises ValueError if `low` is above `high` or either is NaN.
+    Raises ValueError if `low` is above `high`, or if either or their difference is not finite.
     """
     low_f = np.float64(low)
     high_f = np.float64(high)
     if not (low_f <= high_f):
         raise ValueError("low must be at most high")
+    span = high_f - low_f
+    if not np.isfinite(span):
+        raise ValueError("low and high must be finite and not too far apart")
     u = np.float64(_next_u64(rng) >> np.uint64(11)) * (1.0 / 9007199254740992.0)
-    value = low_f + u * (high_f - low_f)
+    value = low_f + u * span
     # Rounding can reach `high`.
     if value >= high_f:
         value = np.nextafter(high_f, low_f)
@@ -128,12 +133,12 @@ def integers(rng: np.ndarray, low: int, high: int) -> int:
 def normal(rng: np.ndarray, mean: float = 0.0, deviation: float = 1.0) -> float:
     """Draws a float64 from a normal distribution with `mean` and `deviation`.
 
-    Raises ValueError if `deviation` is negative or NaN.
+    Raises ValueError if `deviation` is negative or either is not finite.
     """
     mean_f = np.float64(mean)
     dev_f = np.float64(deviation)
-    if not (dev_f >= 0.0):
-        raise ValueError("deviation must be at least 0")
+    if not (np.isfinite(mean_f) and np.isfinite(dev_f) and dev_f >= 0.0):
+        raise ValueError("mean and deviation must be finite, and deviation must be at least 0")
     while True:
         u1 = np.float64(_next_u64(rng) >> np.uint64(11)) * (2.0 / 9007199254740992.0) - 1.0
         u2 = np.float64(_next_u64(rng) >> np.uint64(11)) * (2.0 / 9007199254740992.0) - 1.0
@@ -305,7 +310,8 @@ def _validate_scalar(name: str, kind: _ScalarKind, value: Any, expected: str) ->
         raise ValueError(
             f"{name} is {value}, which overflows float32; use a number within float32 range"
         )
-    return as_float
+    # Compiled code holds `float32`, so the dataclass and the functions of the settings see the same.
+    return float(np.float32(as_float))
 
 
 def _validate_setting_value(spec: _SettingSpec, value: Any, *, allow_none: bool) -> Any:
@@ -400,6 +406,9 @@ def _validate_state_dtype(fields: Any) -> np.dtype[Any]:
         ) from err
     if not dtype.names or dtype.fields is None:
         raise ValueError("state must be a structured dtype with at least one field")
+    # NumPy leaves an existing dtype as it is, even with `align`.
+    dtype = np.dtype([(name, dtype.fields[name][0]) for name in dtype.names], align=True)
+    assert dtype.names is not None and dtype.fields is not None
     for name in dtype.names:
         field_dtype = dtype.fields[name][0]
         if field_dtype.subdtype is not None:
@@ -467,65 +476,46 @@ def _validate_action_space(raw: Any) -> Space:
     )
 
 
-def _code_names(code: py_types.CodeType) -> set[str]:
-    names = set(code.co_names)
-    for const in code.co_consts:
-        if isinstance(const, py_types.CodeType):
-            names.update(_code_names(const))
-    return names
-
-
-def _reachable_dispatchers(roots: list[Any]) -> list[Dispatcher]:
-    """Finds Numba dispatchers reachable from `roots`, ordered innermost first."""
-    visited: set[int] = set()
-    post_order: list[Dispatcher] = []
-
-    def walk(fn: Any) -> None:
-        fn_id = id(fn)
-        if fn_id in visited:
-            return
-        visited.add(fn_id)
-        py_func = fn.py_func if isinstance(fn, Dispatcher) else fn
-        code = getattr(py_func, "__code__", None)
-        if isinstance(code, py_types.CodeType):
-            names = _code_names(code)
-            candidates: list[Any] = []
-            globals_dict = getattr(py_func, "__globals__", None)
-            if isinstance(globals_dict, dict):
-                for name in names:
-                    if name in globals_dict:
-                        candidates.append(globals_dict[name])
-            closure = getattr(py_func, "__closure__", None)
-            if closure:
-                for cell in closure:
-                    try:
-                        candidates.append(cell.cell_contents)
-                    except ValueError:
-                        pass
-            seen_modules: set[int] = set()
-            while candidates:
-                obj = candidates.pop()
-                if isinstance(obj, Dispatcher):
-                    walk(obj)
-                elif isinstance(obj, py_types.ModuleType):
-                    if id(obj) in seen_modules:
-                        continue
-                    seen_modules.add(id(obj))
-                    for name in names:
-                        attr = getattr(obj, name, None)
-                        if isinstance(attr, (Dispatcher, py_types.ModuleType)):
-                            candidates.append(attr)
-        if isinstance(fn, Dispatcher):
-            post_order.append(fn)
-
-    for root in roots:
-        walk(root)
-    return post_order
-
-
 # The signatures of each helper that were compiled with bounds checks, so that opening another shape
 # does not compile them again. Used only while holding the compiler lock.
 _checked_signatures: weakref.WeakKeyDictionary[Dispatcher, set[Any]] = weakref.WeakKeyDictionary()
+
+
+@contextlib.contextmanager
+def _bounds_checks() -> Iterator[None]:
+    """Gives bounds checks to all that Numba compiles inside, with every helper that it calls.
+
+    Hold the compiler lock. A helper with its own `@njit` may have been compiled without checks
+    before, in this process or in Numba's cache on disk, so each is caught when a call to it is
+    compiled. Numba's own functions check their arguments themselves.
+    """
+    # Numba reads its environment variables again when it compiles, if one has changed, which would
+    # undo the setting below. Doing it first leaves nothing to change.
+    numba.config.reload_config()
+    old_boundscheck = numba.config.BOUNDSCHECK
+    old_caches: dict[Dispatcher, Any] = {}
+    get_call_template = Dispatcher.get_call_template
+
+    def get_checked_template(helper: Dispatcher, args: Any, kws: Any) -> Any:
+        module = helper.py_func.__module__ or ""
+        if helper not in old_caches and not module.startswith("numba."):
+            old_caches[helper] = helper._cache
+            helper._cache = NullCache()
+            if not _checked_signatures.get(helper, set()).issuperset(helper.signatures):
+                helper.recompile()
+        return get_call_template(helper, args, kws)
+
+    try:
+        numba.config.BOUNDSCHECK = 1
+        Dispatcher.get_call_template = get_checked_template
+        yield
+        for helper in old_caches:
+            _checked_signatures[helper] = set(helper.signatures)
+    finally:
+        Dispatcher.get_call_template = get_call_template
+        numba.config.BOUNDSCHECK = old_boundscheck
+        for helper, cache in old_caches.items():
+            helper._cache = cache
 
 
 def _format_settings_expr(field_map: list[tuple[str, tuple[int, ...] | int]]) -> str:
@@ -573,9 +563,9 @@ def _compile_error(
             f'cannot compile {fn_name} of "{env_name}": '
             f"state has no field {missing!r}; available fields are {fields}"
         )
-    hint = (
-        "return the reward, terminated and truncated from every path. " if fn_name == "step" else ""
-    )
+    # The wrapper unpacks what `step` returns.
+    wrong_return = "to unpack" in str(err) or "wrong tuple length" in str(err)
+    hint = "return the reward, terminated and truncated from every path. " if wrong_return else ""
     return TypeError(f'cannot compile {fn_name} of "{env_name}": {hint}{err}')
 
 
@@ -652,16 +642,28 @@ class Environment:
         if self._settings_cls is None:
             return None, {}
 
-        validated_given = {
-            key: _validate_setting_value(self._specs_by_name[key], value, allow_none=True)
-            for key, value in given.items()
+        # The defaults go through the same checks and rounding as the values given.
+        values = {
+            field.name: field.default
+            if field.default is not dataclasses.MISSING
+            else field.default_factory()
+            for field in dataclasses.fields(self._settings_cls)
         }
-        instance = self._settings_cls(**validated_given)
+        values.update(given)
+        instance = self._settings_cls(
+            **{
+                name: _validate_setting_value(self._specs_by_name[name], value, allow_none=True)
+                for name, value in values.items()
+            }
+        )
 
         resolved: dict[str, Any] = {}
         for spec in self._setting_specs:
             value = getattr(instance, spec.name)
             resolved[spec.name] = _validate_setting_value(spec, value, allow_none=False)
+            # `__post_init__` may have set a value that is rounded here. A frozen class refuses
+            # ordinary assignment.
+            object.__setattr__(instance, spec.name, resolved[spec.name])
         return instance, resolved
 
     def _compile(self, given: dict[str, Any]) -> CompiledEnvironment:
@@ -768,69 +770,54 @@ class Environment:
         # inlined into a `cfunc`, and ends the process.
         user_reset = self._reset if isinstance(self._reset, Dispatcher) else njit(self._reset)
         user_step = self._step if isinstance(self._step, Dispatcher) else njit(self._step)
-        helpers = _reachable_dispatchers([user_reset, user_step])
 
-        # Numba reads its environment variables again when it compiles, if one has changed, which would
-        # undo the setting below. Doing it first leaves nothing to change.
-        numba.config.reload_config()
-        old_boundscheck = numba.config.BOUNDSCHECK
-        old_caches = [(helper, helper._cache) for helper in helpers]
-        try:
-            numba.config.BOUNDSCHECK = 1
-            # Numba's cache on disk may hold a helper that was compiled without bounds checks.
-            for helper in helpers:
-                helper._cache = NullCache()
-            for helper in helpers:
-                if not _checked_signatures.get(helper, set()).issuperset(helper.signatures):
-                    helper.recompile()
-                    _checked_signatures[helper] = set(helper.signatures)
+        namespace: dict[str, Any] = {
+            "np": np,
+            "carray": carray,
+            "SettingsTuple": settings_tuple_cls,
+            "ObservationTuple": obs_tuple_cls,
+            "user_reset": user_reset,
+            "user_step": user_step,
+        }
+        reset_source = (
+            "def reset_wrapper(state_ptr, settings_ptr, parts, outcome_ptr):\n"
+            "    record = carray(state_ptr, 1)[0]\n"
+            "    raw_settings = carray(settings_ptr, 1)[0]\n"
+            f"    settings = {settings_expr}\n"
+            f"    observation = {obs_expr}\n"
+            "    user_reset(record.user, record.rng, settings, observation)\n"
+            "    out = carray(outcome_ptr, 1)[0]\n"
+            "    out.finished = np.uint8(1)\n"
+        )
+        step_source = (
+            "def step_wrapper(state_ptr, settings_ptr, action_ptr, parts, outcome_ptr):\n"
+            "    record = carray(state_ptr, 1)[0]\n"
+            "    raw_settings = carray(settings_ptr, 1)[0]\n"
+            f"    settings = {settings_expr}\n"
+            f"    action = {action_expr}\n"
+            f"    observation = {obs_expr}\n"
+            "    reward, terminated, truncated = user_step(\n"
+            "        record.user, record.rng, settings, action, observation\n"
+            "    )\n"
+            "    out = carray(outcome_ptr, 1)[0]\n"
+            "    out.reward = np.float32(reward)\n"
+            "    out.terminated = np.uint8(1 if terminated else 0)\n"
+            "    out.truncated = np.uint8(1 if truncated else 0)\n"
+            "    out.finished = np.uint8(1)\n"
+        )
+        exec(reset_source, namespace)
+        exec(step_source, namespace)
 
-            namespace: dict[str, Any] = {
-                "np": np,
-                "carray": carray,
-                "SettingsTuple": settings_tuple_cls,
-                "ObservationTuple": obs_tuple_cls,
-                "user_reset": user_reset,
-                "user_step": user_step,
-            }
-            reset_source = (
-                "def reset_wrapper(state_ptr, settings_ptr, parts, outcome_ptr):\n"
-                "    record = carray(state_ptr, 1)[0]\n"
-                "    raw_settings = carray(settings_ptr, 1)[0]\n"
-                f"    settings = {settings_expr}\n"
-                f"    observation = {obs_expr}\n"
-                "    user_reset(record.user, record.rng, settings, observation)\n"
-                "    out = carray(outcome_ptr, 1)[0]\n"
-                "    out.finished = np.uint8(1)\n"
-            )
-            step_source = (
-                "def step_wrapper(state_ptr, settings_ptr, action_ptr, parts, outcome_ptr):\n"
-                "    record = carray(state_ptr, 1)[0]\n"
-                "    raw_settings = carray(settings_ptr, 1)[0]\n"
-                f"    settings = {settings_expr}\n"
-                f"    action = {action_expr}\n"
-                f"    observation = {obs_expr}\n"
-                "    reward, terminated, truncated = user_step(\n"
-                "        record.user, record.rng, settings, action, observation\n"
-                "    )\n"
-                "    out = carray(outcome_ptr, 1)[0]\n"
-                "    out.reward = np.float32(reward)\n"
-                "    out.terminated = np.uint8(1 if terminated else 0)\n"
-                "    out.truncated = np.uint8(1 if truncated else 0)\n"
-                "    out.finished = np.uint8(1)\n"
-            )
-            exec(reset_source, namespace)
-            exec(step_source, namespace)
+        reset_sig = types.void(state_ptr_ty, settings_ptr_ty, parts_ptr_ty, outcome_ptr_ty)
+        step_sig = types.void(
+            state_ptr_ty,
+            settings_ptr_ty,
+            action_ptr_ty,
+            parts_ptr_ty,
+            outcome_ptr_ty,
+        )
 
-            reset_sig = types.void(state_ptr_ty, settings_ptr_ty, parts_ptr_ty, outcome_ptr_ty)
-            step_sig = types.void(
-                state_ptr_ty,
-                settings_ptr_ty,
-                action_ptr_ty,
-                parts_ptr_ty,
-                outcome_ptr_ty,
-            )
-
+        with _bounds_checks():
             try:
                 reset_cfunc = cfunc(reset_sig)(namespace["reset_wrapper"])
             except Exception as err:
@@ -840,14 +827,7 @@ class Environment:
                 step_cfunc = cfunc(step_sig)(namespace["step_wrapper"])
             except Exception as err:
                 raise _compile_error(self._name, "step", state_dtype, err) from err
-
-            for helper in helpers:
-                _checked_signatures[helper] = set(helper.signatures)
-            return reset_cfunc, step_cfunc
-        finally:
-            numba.config.BOUNDSCHECK = old_boundscheck
-            for helper, cache in old_caches:
-                helper._cache = cache
+        return reset_cfunc, step_cfunc
 
 
 class RuleError(AssertionError):

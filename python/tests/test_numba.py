@@ -453,12 +453,6 @@ def test_rng_matches_rust_xoshiro256plusplus():
         9409668163368526339,
     ]
 
-    def reset(state, rng, settings, observation):
-        for i in range(4):
-            val = _next_u64(rng)
-            observation[2 * i] = np.uint32(val & np.uint64(0xFFFF_FFFF))
-            observation[2 * i + 1] = np.uint32(val >> np.uint64(32))
-
     def step(state, rng, settings, action, observation):
         return 0.0, False, False
 
@@ -619,25 +613,16 @@ def test_exception_in_step_and_later_calls_keep_error():
 
 @pytest.mark.parametrize("autoreset", ["same_step", "next_step"])
 def test_exception_in_reset_during_autoreset(autoreset):
-    @dataclass
-    class FailResetSettings:
-        fail_on_reset: bool = False
-
-    def reset(state, rng, settings, observation):
-        if settings.fail_on_reset and uniform(rng, 0.0, 1.0) >= 0.0:
-            raise ValueError("reset failed on restart")
-        observation[0] = 0.0
-
-    # Fail only on a specific seed draw after the initial open, using a deterministic trigger:
-    # count resets via RNG state — fail when reset is called on a finished episode!
+    # Fails for one number, which a restart draws. The range is so large that the random seeds of a
+    # new batch never draw it.
     def reset_second(state, rng, settings, observation):
-        draw = integers(rng, 0, 1000)
+        draw = integers(rng, 0, 2**32 - 1)
         if draw == settings.trigger:
             raise ValueError("restart boom")
-        observation[0] = np.float32(draw)
+        observation[0] = draw
 
     def step_second(state, rng, settings, action, observation):
-        observation[0] = 1.0
+        observation[0] = 1
         return 1.0, action == 1, False
 
     @dataclass
@@ -649,7 +634,7 @@ def test_exception_in_reset_during_autoreset(autoreset):
         "RestartFail",
         settings=TriggerSettings,
         state=[("x", np.int32)],
-        observation_space=Space.real((1,), 0.0, 1000.0),
+        observation_space=Space.discrete(2**32 - 1),
         action_space=Space.discrete(2),
         reset=reset_second,
         step=step_second,
@@ -659,7 +644,7 @@ def test_exception_in_reset_during_autoreset(autoreset):
         step = probe.step(np.array([0, 1, 0], dtype=np.int64))
         if autoreset == "next_step":
             step = probe.step(np.array([0, 0, 0], dtype=np.int64))
-        trigger_val = int(step.observations[1, 0])
+        trigger_val = int(step.observations[1])
 
     with Batch(probe_env, 3, autoreset=autoreset, trigger=trigger_val) as batch:
         batch.reset(seed=5)
@@ -690,10 +675,10 @@ def test_exception_in_reset_on_explicit_batch_reset():
         bad_draw: int = -1
 
     def reset(state, rng, settings, observation):
-        draw = integers(rng, 0, 10000)
+        draw = integers(rng, 0, 2**32 - 1)
         if draw == settings.bad_draw:
             raise ValueError("explicit reset boom")
-        observation[0] = np.float32(draw)
+        observation[0] = draw
 
     def step(state, rng, settings, action, observation):
         return 0.0, False, False
@@ -702,13 +687,13 @@ def test_exception_in_reset_on_explicit_batch_reset():
         "ResetBoom",
         settings=SeedFailSettings,
         state=[("x", np.int32)],
-        observation_space=Space.real((1,), 0.0, 10000.0),
+        observation_space=Space.discrete(2**32 - 1),
         action_space=Space.discrete(1),
         reset=reset,
         step=step,
     )
     with Batch(env, 2) as probe:
-        bad_draw = int(probe.reset(seed=77)[1, 0])
+        bad_draw = int(probe.reset(seed=77)[1])
 
     with Batch(env, 2, bad_draw=bad_draw) as batch:
         with capture_unraisable() as captured:
@@ -766,7 +751,9 @@ def test_out_of_bounds_in_reset_and_step():
         assert isinstance(captured[0].exc_value, IndexError)
 
 
-def test_bounds_check_in_helpers_new_precompiled_nested_recursive_closure_and_module():
+# Numba warns about functions in a tuple.
+@pytest.mark.filterwarnings("ignore:First-class function type")
+def test_every_helper_gets_bounds_checks():
     old_boundscheck = numba.config.BOUNDSCHECK
 
     # 1. Fresh @njit helper (never called before Batch opens).
@@ -823,7 +810,28 @@ def test_bounds_check_in_helpers_new_precompiled_nested_recursive_closure_and_mo
 
         return step
 
-    # 6. Precompiled @njit step function itself.
+    # 6. Helpers in a tuple and as a default argument.
+    @njit
+    def tuple_helper(arr, idx):
+        return arr[idx]
+
+    @njit
+    def default_helper(arr, idx):
+        return arr[idx]
+
+    tuple_helper(sample, 0)
+    default_helper(sample, 0)
+    in_tuple = (tuple_helper,)
+
+    def step_tuple(state, rng, settings, action, observation):
+        observation[0] = np.float32(in_tuple[0](state.buf, 5))
+        return 0.0, False, False
+
+    def step_default(state, rng, settings, action, observation, helper=default_helper):
+        observation[0] = np.float32(helper(state.buf, 5))
+        return 0.0, False, False
+
+    # 7. Precompiled @njit step function itself.
     @njit
     def njit_reset(state, rng, settings, observation):
         observation[0] = 0.0
@@ -854,6 +862,8 @@ def test_bounds_check_in_helpers_new_precompiled_nested_recursive_closure_and_mo
 
     cases = [
         ("FreshHelper", ok_reset, step_fresh),
+        ("TupleHelper", ok_reset, step_tuple),
+        ("DefaultHelper", ok_reset, step_default),
         ("PrecompiledHelper", ok_reset, step_precompiled),
         ("RecursiveHelper", ok_reset, step_recursive),
         ("ModuleHelper", ok_reset, step_module),
@@ -1021,6 +1031,66 @@ def test_compilation_cache_reuses_same_shapes_and_recompiles_new_shapes():
     # Different shape -> compiles a new entry.
     with Batch(gem_grid, 4, size=6):
         assert len(gem_grid._compiled) == 2
+
+
+@pytest.mark.parametrize("compiles", [True, False])
+def test_opening_a_batch_leaves_numba_as_it_was(compiles, monkeypatch):
+    @njit(cache=True)
+    def helper(value):
+        return value + 1
+
+    def reset(state, rng, settings, observation):
+        observation[0] = helper(state.count)
+
+    def step(state, rng, settings, action, observation):
+        observation[0] = helper(state.count)
+        return 0.0, False, False
+
+    def step_that_fails(state, rng, settings, action, observation):
+        return state.missing, False, False
+
+    monkeypatch.setattr(numba.config, "BOUNDSCHECK", None)
+    get_call_template, cache = Dispatcher.get_call_template, helper._cache
+    env = Environment(
+        "Tidy",
+        state=[("count", np.int64)],
+        observation_space=Space.real((1,), 0.0, 9.0),
+        action_space=Space.discrete(1),
+        reset=reset,
+        step=step if compiles else step_that_fails,
+    )
+    if compiles:
+        Batch(env, 1)
+    else:
+        with pytest.raises(TypeError, match="missing"):
+            Batch(env, 1)
+    assert helper.signatures
+    assert numba.config.BOUNDSCHECK is None
+    assert Dispatcher.get_call_template is get_call_template
+    assert helper._cache is cache
+
+
+def test_wrong_return_value_is_explained():
+    def reset(state, rng, settings, observation):
+        observation[0] = 0.0
+
+    def two_values(state, rng, settings, action, observation):
+        return 0.0, False
+
+    def nothing(state, rng, settings, action, observation):
+        observation[0] = 0.0
+
+    for step in (two_values, nothing):
+        env = Environment(
+            "Short",
+            state=[("unused", np.int8)],
+            observation_space=Space.real((1,), 0.0, 1.0),
+            action_space=Space.discrete(1),
+            reset=reset,
+            step=step,
+        )
+        with pytest.raises(TypeError, match="return the reward, terminated and truncated"):
+            Batch(env, 1)
 
 
 def test_helpers_are_compiled_again_only_when_needed(monkeypatch):
@@ -1311,6 +1381,80 @@ def test_settings_types_round_trip_and_errors():
         Batch(env, 1, limit=0)
 
 
+@pytest.mark.parametrize("frozen", [False, True])
+def test_python_and_compiled_code_see_the_same_real_settings(frozen):
+    seen = []
+
+    @dataclass(frozen=frozen)
+    class RealSettings:
+        given: float = 0.1
+        default: float = 0.1
+        follows: float | None = None
+
+        def __post_init__(self):
+            seen.append((self.given, self.default))
+            if self.given <= 0:
+                raise ValueError("given must be above 0")
+            if self.follows is None:
+                object.__setattr__(self, "follows", self.given / 3)
+
+    def state(settings):
+        seen.append((settings.given, settings.default, settings.follows))
+        return [("unused", np.int8)]
+
+    def reset(state, rng, settings, observation):
+        observation[0] = settings.given
+        observation[1] = settings.default
+        observation[2] = settings.follows
+
+    def step(state, rng, settings, action, observation):
+        return 0.0, False, False
+
+    env = Environment(
+        "Real",
+        settings=RealSettings,
+        state=state,
+        observation_space=Space.real((3,), 0.0, 1.0),
+        action_space=Space.discrete(1),
+        reset=reset,
+        step=step,
+    )
+    batch = Batch(env, 1, given=0.7)
+    compiled = batch.reset()[0].tolist()
+    assert seen == [tuple(compiled[:2]), tuple(compiled)]
+    assert compiled[0] == float(np.float32(0.7)) != 0.7
+    copy = Batch(env, 1, **batch.settings)
+    assert copy.settings == batch.settings
+    assert copy.reset()[0].tolist() == compiled
+    # Rounds to 0, so the check must see 0.
+    with pytest.raises(ValueError, match="given must be above 0"):
+        Batch(env, 1, given=1e-50)
+
+
+def test_one_part_in_a_dictionary_keeps_its_name_for_the_author():
+    def reset(state, rng, settings, observation):
+        observation.only[0] = state.b
+
+    def step(state, rng, settings, action, observation):
+        state.b += 0.5
+        observation.only[0] = state.b
+        return 0.0, False, False
+
+    env = Environment(
+        "OnePart",
+        # NumPy packs these fields without gaps, which leaves the second one unaligned.
+        state=np.dtype([("a", np.int8), ("b", np.float64)]),
+        observation_space={"only": Space.real((1,), 0.0, 9.0)},
+        action_space=Space.discrete(1),
+        reset=reset,
+        step=step,
+    )
+    batch = Batch(env, 2)
+    assert batch.step(np.zeros(2, dtype=np.int64)).observations.tolist() == [[0.5], [0.5]]
+    ((state_dtype, *_),) = env._compiled
+    assert state_dtype.isalignedstruct
+
+
 def test_settings_none_empty_and_post_init_recheck():
     def reset(state, rng, settings, observation):
         observation[0] = 1.0
@@ -1448,6 +1592,13 @@ def test_environment_init_and_batch_argument_errors():
     with pytest.raises(ValueError, match="'timeout' is an argument of Batch"):
         Environment("TN", settings=TakenName, **base)
 
+    @dataclass
+    class NamedSelf:
+        self: int = 1
+
+    with pytest.raises(ValueError, match="'self' is an argument of Batch"):
+        Environment("NS", settings=NamedSelf, **base)
+
     env = Environment("Props", **base)
     with pytest.raises(AttributeError):
         env.name = "Other"  # type: ignore[misc]
@@ -1577,6 +1728,12 @@ def test_rng_helpers_reject_bad_bounds():
     def bad_uniform_reset(state, rng, settings, observation):
         observation[0] = np.float32(uniform(rng, 2.0, 1.0))
 
+    def wide_uniform_reset(state, rng, settings, observation):
+        observation[0] = np.float32(uniform(rng, -1e308, 1e308))
+
+    def wide_normal_reset(state, rng, settings, observation):
+        observation[0] = np.float32(normal(rng, 0.0, np.inf))
+
     def bad_integers_reset(state, rng, settings, observation):
         observation[0] = np.float32(integers(rng, 5, 5))
 
@@ -1588,6 +1745,8 @@ def test_rng_helpers_reject_bad_bounds():
 
     for name, fn, expected_msg in [
         ("BadUniform", bad_uniform_reset, "low must be at most high"),
+        ("WideUniform", wide_uniform_reset, "not too far apart"),
+        ("WideNormal", wide_normal_reset, "must be finite"),
         ("BadIntegers", bad_integers_reset, "low must be less than high"),
         ("BadNormal", bad_normal_reset, "deviation must be at least 0"),
     ]:
@@ -1681,6 +1840,27 @@ def test_broken_rules_are_reported(fault, rule, detail):
     assert detail in caught.value.detail
     assert isinstance(caught.value, AssertionError)
     assert caught.value.rule in str(caught.value) and caught.value.detail in str(caught.value)
+
+
+def test_check_never_steps_before_the_first_reset():
+    def reset(state, rng, settings, observation):
+        state.health = 10
+        observation[0] = state.health
+
+    def step(state, rng, settings, action, observation):
+        state.health -= 1
+        observation[0] = state.health
+        return 1.0 / (state.health + 1), state.health == 1, False
+
+    environment = Environment(
+        "Health",
+        state=[("health", np.int64)],
+        observation_space=Space.real((1,), 1.0, 10.0),
+        action_space=Space.discrete(2),
+        reset=reset,
+        step=step,
+    )
+    check_environment(environment)
 
 
 def test_check_reports_exceptions_and_wrong_arguments():
