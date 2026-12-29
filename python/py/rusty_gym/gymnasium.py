@@ -1,11 +1,14 @@
 """Presents a batch as a Gymnasium vector environment. Needs Gymnasium installed."""
 
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from . import Batch, BatchStep, Space
+
+if TYPE_CHECKING:
+    from .numba import Environment as NumbaEnvironment
 
 try:
     from gymnasium import spaces, vector
@@ -42,12 +45,14 @@ def _to_gymnasium_space(space: Space | dict[str, Space]) -> spaces.Space[Any]:
 class VectorEnv(vector.VectorEnv[Observation, ArrayLike, NDArray[Any]]):
     """Steps many copies of one environment through Gymnasium's vector interface.
 
-    The arguments and errors are those of `Batch`, except that `autoreset` defaults to
-    "next_step", as in Gymnasium's own vector environments. Every environment setting is optional
-    and passed by keyword, `settings` shows them all with their values, and
-    `VectorEnv(env, num_envs, **other.settings)` opens a batch like another one. A finished
-    environment then returns its last observation, and restarts on the following step. That step
-    ignores the action and gives a reward of 0 and no flags, so training must skip its row.
+    `env` may be a built-in or served environment name, or a `rusty_gym.numba.Environment`
+    (which runs in this process only, with `address=None`). The arguments and errors are those of
+    `Batch`, except that `autoreset` defaults to "next_step", as in Gymnasium's own vector
+    environments. Every environment setting is optional and passed by keyword, `settings` shows
+    them all with their values, and `VectorEnv(env, num_envs, **other.settings)` opens a batch
+    like another one. A finished environment then returns its last observation, and restarts on
+    the following step. That step ignores the action and gives a reward of 0 and no flags, so
+    training must skip its row.
 
     When an episode ends, in both modes, `infos` holds `episode_return` (float32) and
     `episode_length` (int64) with a value for each environment, 0 where none ended, and the masks
@@ -60,7 +65,7 @@ class VectorEnv(vector.VectorEnv[Observation, ArrayLike, NDArray[Any]]):
 
     def __init__(
         self,
-        env: str,
+        env: "str | NumbaEnvironment",
         num_envs: int,
         *,
         address: str | None = None,

@@ -87,6 +87,19 @@ pub(crate) fn batch_spec(
     Ok(spec)
 }
 
+/// Converts a Python dictionary of settings into `(name, Value)` pairs in order.
+/// Fails with `ValueError` if a number or nesting depth is out of range, and with `TypeError` if
+/// a setting has an unsupported Python type.
+pub(crate) fn settings_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<Vec<(String, Value)>> {
+    let mut result = Vec::with_capacity(dict.len());
+    for (key, value) in dict.iter() {
+        let name: String = key.extract()?;
+        let converted = python_to_value(&value, &name, 0)?;
+        result.push((name, converted));
+    }
+    Ok(result)
+}
+
 /// Returns a new Python dictionary holding every setting in `settings` by name.
 pub(crate) fn settings_dict<'py>(
     py: Python<'py>,

@@ -2,18 +2,22 @@
 //! Rust observations and NumPy arrays.
 
 use numpy::{
-    Element, IntoPyArray, PyArray1, PyArrayDescr, PyArrayDyn, ToPyArray,
+    Element, IntoPyArray, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayDyn,
+    PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods, ToPyArray,
     ndarray::{ArrayD, ArrayViewD, IxDyn},
 };
 use pyo3::{
-    exceptions::{PyNotImplementedError, PyRuntimeError},
+    exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError},
+    intern,
     prelude::*,
     types::{PyDict, PyTuple},
 };
 use rusty_gym::core::{
     layout::{Observations, PartData},
-    spaces::{ActionSpace, ObservationSpace, Space as RustSpace},
+    spaces::{ActionSpace, ObservationSpace, Part, Space as RustSpace},
 };
+
+use crate::arguments;
 
 /// Describes one part of an observation or an action space.
 ///
@@ -22,7 +26,7 @@ use rusty_gym::core::{
 /// `n` is the limit for a discrete space and None otherwise. `low` and `high` are new NumPy arrays
 /// of `shape` for real and byte spaces, and None for a discrete space. `labels` names each value,
 /// or is empty if there are none.
-#[pyclass(frozen, eq, module = "rusty_gym")]
+#[pyclass(frozen, eq, from_py_object, module = "rusty_gym")]
 #[derive(Clone)]
 pub(crate) struct Space {
     data: SpaceData,
@@ -141,10 +145,148 @@ impl Space {
         };
         Ok(Space { data })
     }
+
+    /// Converts this Python `Space` into a Rust observation part space.
+    pub(crate) fn to_rust(&self) -> RustSpace {
+        match &self.data {
+            SpaceData::Real {
+                shape,
+                low,
+                high,
+                labels,
+            } => RustSpace::Real {
+                shape: shape.clone(),
+                low: low.clone(),
+                high: high.clone(),
+                labels: labels.clone(),
+            },
+            SpaceData::Byte { shape, low, high } => RustSpace::Byte {
+                shape: shape.clone(),
+                low: low.clone(),
+                high: high.clone(),
+            },
+            SpaceData::Discrete { n } => RustSpace::Discrete(*n),
+        }
+    }
+
+    /// Converts this Python `Space` into a validated Rust [`ActionSpace`].
+    /// Fails with `ValueError` unless this space is discrete, or real with one dimension.
+    pub(crate) fn to_action_space(&self) -> PyResult<ActionSpace> {
+        let action_space = match &self.data {
+            SpaceData::Discrete { n } => ActionSpace::Discrete(*n),
+            SpaceData::Real {
+                shape,
+                low,
+                high,
+                labels,
+            } => {
+                let &[dim] = shape.as_slice() else {
+                    return Err(PyValueError::new_err(
+                        "action space must be discrete or one-dimensional real; pass Space.discrete(...) or Space.real((n,), ...)",
+                    ));
+                };
+                let low = if low.len() == 1 {
+                    vec![low[0]; dim]
+                } else {
+                    low.clone()
+                };
+                let high = if high.len() == 1 {
+                    vec![high[0]; dim]
+                } else {
+                    high.clone()
+                };
+                ActionSpace::Continuous {
+                    low,
+                    high,
+                    labels: labels.clone(),
+                }
+            }
+            SpaceData::Byte { .. } => {
+                return Err(PyValueError::new_err(
+                    "action space must be discrete or one-dimensional real; pass Space.discrete(...) or Space.real((n,), ...)",
+                ));
+            }
+        };
+        action_space
+            .validate()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(action_space)
+    }
 }
 
 #[pymethods]
 impl Space {
+    /// Creates a real-valued space of `shape` with float32 bounds `low` and `high`.
+    ///
+    /// `low` and `high` may each be a single number or an array of `shape`. `labels` may be
+    /// empty or hold one name for each value. A one-dimensional real space can also be used for
+    /// continuous actions.
+    #[staticmethod]
+    #[pyo3(signature = (shape, low, high, *, labels=Vec::new()))]
+    fn real(
+        shape: &Bound<'_, PyAny>,
+        low: &Bound<'_, PyAny>,
+        high: &Bound<'_, PyAny>,
+        labels: Vec<String>,
+    ) -> PyResult<Self> {
+        let shape = read_shape(shape)?;
+        let (low, high) = same_length(
+            read_real_bounds(low, &shape, "low")?,
+            read_real_bounds(high, &shape, "high")?,
+        );
+        let space = RustSpace::Real {
+            shape,
+            low,
+            high,
+            labels,
+        };
+        space
+            .validate("space")
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Space::from_observation(&space, "space")
+    }
+
+    /// Creates a byte space of `shape` with uint8 bounds `low` and `high`, defaulting to 0 and
+    /// 255.
+    ///
+    /// `low` and `high` may each be a whole number from 0 to 255 or an array of `shape`.
+    #[staticmethod]
+    #[pyo3(signature = (shape, low=None, high=None), text_signature = "(shape, low=0, high=255)")]
+    fn byte(
+        shape: &Bound<'_, PyAny>,
+        low: Option<&Bound<'_, PyAny>>,
+        high: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let shape = read_shape(shape)?;
+        let bounds = |given: Option<&Bound<'_, PyAny>>, default, name| match given {
+            Some(value) => read_byte_bounds(value, &shape, name),
+            None => Ok(vec![default]),
+        };
+        let (low, high) = same_length(bounds(low, 0, "low")?, bounds(high, 255, "high")?);
+        let space = RustSpace::Byte { shape, low, high };
+        space
+            .validate("space")
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Space::from_observation(&space, "space")
+    }
+
+    /// Creates a discrete space holding whole numbers from 0 to `n - 1`.
+    #[staticmethod]
+    fn discrete(n: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let limit: u64 = arguments::whole_numbers(n, "n")?;
+        let limit = u32::try_from(limit).map_err(|_| {
+            PyValueError::new_err(format!(
+                "n is {limit}, which is out of range; use at most {}",
+                u32::MAX
+            ))
+        })?;
+        let space = RustSpace::Discrete(limit);
+        space
+            .validate("space")
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Space::from_observation(&space, "space")
+    }
+
     /// "real", "byte" or "discrete".
     #[getter]
     fn kind(&self) -> &'static str {
@@ -221,6 +363,24 @@ impl Space {
             SpaceData::Byte { .. } | SpaceData::Discrete { .. } => Vec::new(),
         }
     }
+}
+
+/// Builds and validates a Rust [`ObservationSpace`] from `(name, Space)` pairs in order.
+/// Fails with `ValueError` if any rule of [`ObservationSpace::validate`] is broken.
+pub(crate) fn observation_space_from_py(parts: &[(String, Space)]) -> PyResult<ObservationSpace> {
+    let space = ObservationSpace {
+        parts: parts
+            .iter()
+            .map(|(name, space)| Part {
+                name: name.clone(),
+                space: space.to_rust(),
+            })
+            .collect(),
+    };
+    space
+        .validate()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok(space)
 }
 
 /// Converts every part of `observation_space` into `(name, Space)` pairs in order.
@@ -335,4 +495,100 @@ fn unsupported(env: &str) -> PyErr {
     PyNotImplementedError::new_err(format!(
         "{env} has spaces that the Python bindings do not support; upgrade rusty_gym or use it from Rust"
     ))
+}
+
+/// Gives both bounds one value for each position if either has that, as the Rust spaces expect.
+fn same_length<T: Copy>(mut low: Vec<T>, mut high: Vec<T>) -> (Vec<T>, Vec<T>) {
+    if low.len() == 1 {
+        low = vec![low[0]; high.len()];
+    } else if high.len() == 1 {
+        high = vec![high[0]; low.len()];
+    }
+    (low, high)
+}
+
+fn read_shape(shape: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+    let tuple = shape.cast::<PyTuple>().map_err(|_| {
+        PyTypeError::new_err("shape has the wrong type; pass a tuple of whole numbers")
+    })?;
+    tuple
+        .iter()
+        .map(|size| arguments::whole_numbers(&size, "shape"))
+        .collect()
+}
+
+/// Reads one bound, or one for each value of `shape`, as an array of `T`.
+/// Fails with `TypeError` unless NumPy gives the values one of `kinds`, and with `ValueError` if
+/// they have another shape.
+fn read_bounds<T: Element + Copy>(
+    value: &Bound<'_, PyAny>,
+    shape: &[usize],
+    name: &str,
+    kinds: &[u8],
+    expected: &str,
+) -> PyResult<Vec<T>> {
+    let py = value.py();
+    let wrong_shape = || {
+        PyValueError::new_err(format!(
+            "{name} has the wrong shape; pass one bound or an array of shape {}",
+            format_shape(shape)
+        ))
+    };
+    // NumPy refuses nested lists of uneven lengths.
+    let array = py
+        .import(intern!(py, "numpy"))?
+        .call_method1(intern!(py, "asarray"), (value,))
+        .map_err(|_| wrong_shape())?;
+    let array = array.cast::<PyUntypedArray>()?;
+    if !kinds.contains(&array.dtype().kind()) {
+        return Err(PyTypeError::new_err(format!(
+            "{name} has the wrong type; pass {expected} or an array of them"
+        )));
+    }
+    if array.ndim() != 0 && array.shape() != shape {
+        return Err(wrong_shape());
+    }
+    let array = array.call_method1(intern!(py, "astype"), (T::get_dtype(py),))?;
+    let array = array.extract::<PyReadonlyArrayDyn<'_, T>>()?;
+    Ok(array.as_array().iter().copied().collect())
+}
+
+fn read_real_bounds(value: &Bound<'_, PyAny>, shape: &[usize], name: &str) -> PyResult<Vec<f32>> {
+    read_bounds::<f64>(value, shape, name, b"fiu", "a number")?
+        .into_iter()
+        .map(|wide| {
+            let bound = wide as f32;
+            if wide.is_finite() && bound.is_infinite() {
+                return Err(PyValueError::new_err(format!(
+                    "{name} is {wide:e}, which overflows float32; use a smaller number or infinity"
+                )));
+            }
+            Ok(bound)
+        })
+        .collect()
+}
+
+fn read_byte_bounds(value: &Bound<'_, PyAny>, shape: &[usize], name: &str) -> PyResult<Vec<u8>> {
+    read_bounds::<i64>(value, shape, name, b"iu", "a whole number from 0 to 255")?
+        .into_iter()
+        .map(|wide| {
+            u8::try_from(wide).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "{name} is out of range; use whole numbers from 0 to 255"
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Writes a shape as Python does.
+pub(crate) fn format_shape(shape: &[usize]) -> String {
+    match shape {
+        [] => "()".to_string(),
+        [only] => format!("({only},)"),
+        dims => {
+            let parts: Vec<String> = dims.iter().map(usize::to_string).collect();
+            format!("({})", parts.join(", "))
+        }
+    }
 }
