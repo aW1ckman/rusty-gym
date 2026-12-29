@@ -58,7 +58,7 @@ flowchart LR
 class Batch:
     def __init__(
         self,
-        env: str,                       # "CartPole", "Pong" or "GridWorld"
+        env: str,                       # a name from environments()
         count: int,
         *,
         address: str | None = None,     # None runs in-process
@@ -69,26 +69,41 @@ class Batch:
 
     # Read-only
     env_count: int
-    observation_len: int
-    action_count: int
+    env: str                            # name and version of the environment
+    env_version: int
     autoreset: str                      # "same_step" or "next_step"
     settings: dict                      # every setting in use, as a new dictionary
-    observation_low: np.ndarray         # one value for each part of an observation
-    observation_high: np.ndarray
-    observation_labels: list[str]
+    observation_space: Space | dict[str, Space]
+    action_space: Space
 
-    def reset(self, seed: int | None = None) -> np.ndarray: ...
+    def reset(self, seed: int | None = None) -> Observations: ...
     def step(self, actions: np.ndarray) -> BatchStep: ...
     def close(self) -> None: ...        # also called at the end of a `with` block
 
 
 class BatchStep:
-    observations: np.ndarray            # float32, (env_count, observation_len)
+    observations: Observations          # one array, or a dictionary with one for each part
     rewards: np.ndarray                 # float32, (env_count,)
     terminated: np.ndarray              # bool, (env_count,)
     truncated: np.ndarray               # bool, (env_count,)
     final_indices: np.ndarray           # int64, (finished,)
-    final_observations: np.ndarray      # float32, (finished, observation_len)
+    final_observations: Observations    # the same, with a row for each finished episode
+    final_returns: np.ndarray           # float32, (finished,)
+    final_lengths: np.ndarray           # int64, (finished,)
+
+
+class Space:                            # one part of an observation, or an action
+    kind: str                           # "real", "byte" or "discrete"
+    shape: tuple[int, ...]
+    dtype: np.dtype                     # float32, uint8 or int64
+    n: int | None                       # the limit of a discrete space
+    low: np.ndarray | None
+    high: np.ndarray | None
+    labels: list[str]
+
+
+def environments(*, address: str | None = None, timeout: float = 30.0) -> dict[str, EnvInfo]: ...
+# EnvInfo holds the name, version, default settings and their descriptions
 
 
 # In rusty_gym.gymnasium
@@ -105,7 +120,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
     ) -> None: ...
 ```
 
-`Batch` follows the Rust interface name for name. `VectorEnv` follows Gymnasium, and its `reset` rejects any `options`. Every setting has a default, and a misspelt one raises `TypeError` with a list of the right names. `settings` also exists on `VectorEnv`. [The settings design](settings.md) lists them all. Code that is handed a `Batch` can read `autoreset` to find out which mode it uses. `VectorEnv` reports its mode in `metadata["autoreset_mode"]`, where Gymnasium expects it.
+`Batch` follows the Rust interface name for name. An observation with one part is an array of shape `(env_count, *shape)`, and one with several is a dictionary of them. [The environments design](environments.md) describes the parts. `VectorEnv` follows Gymnasium, and its `reset` rejects any `options`. Every setting has a default, and a misspelt one raises `TypeError` with a list of the right names. `settings` also exists on `VectorEnv`. [The settings design](settings.md) lists them all. Code that is handed a `Batch` can read `autoreset` to find out which mode it uses. `VectorEnv` reports its mode in `metadata["autoreset_mode"]`, where Gymnasium expects it.
 
 Both classes are public. Offering only `VectorEnv` would leave one interface to document, but it would make every user install Gymnasium. It would also lose the compact `final_observations`, because Gymnasium puts the last observations in an array of Python objects. Reconsider if nobody uses `Batch` directly.
 
@@ -120,14 +135,14 @@ pub enum Autoreset {
 }
 
 pub struct BatchSpec {
-    pub env: EnvSpec,
     pub count: usize,
     pub autoreset: Autoreset,
+    // and the environment
 }
 
-impl BatchEnv {
+impl<E: Environment> BatchEnv<E> {
     pub fn new(
-        envs: Vec<Box<dyn Environment>>,
+        envs: Vec<E>,
         autoreset: Autoreset,
     ) -> Result<Self, BatchCreateError>;
 }
@@ -162,7 +177,7 @@ The docstring of `Batch.step`, the comment on `Autoreset::NextStep` and the READ
 
 Every call returns new arrays, which the caller owns and may keep. Returning views of Rust's buffers would save up to about 10 µs a step at 4,096 environments, but a stored observation would change on the next step without an error.
 
-`step` accepts a one-dimensional array of any integer type. Booleans and floats raise `TypeError`. A wrong length, a negative number or an action that is too large raises `ValueError`, and the batch does not change.
+For discrete actions, `step` accepts a one-dimensional array of any integer type. Booleans and floats raise `TypeError`. A wrong length, a negative number or an action that is too large raises `ValueError`. For continuous actions, it accepts an array of shape `(env_count, k)` of floats or integers. A wrong shape or a value that is not finite raises `ValueError`, and a finite value out of bounds is moved to the bound. A refused call does not change the batch.
 
 ## Threads
 

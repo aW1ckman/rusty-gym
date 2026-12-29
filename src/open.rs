@@ -1,8 +1,11 @@
 use std::fmt;
 
 use crate::core::batch::{Batch, ConnectionError};
-use crate::envs::spec::{BatchSpec, BatchSpecError};
-use crate::remote::client::{RemoteBatch, RemoteConfig};
+use crate::envs::{
+    registry::{EnvInfo, Registry},
+    spec::{BatchSpec, BatchSpecError},
+};
+use crate::remote::client::{RemoteBatch, RemoteConfig, check_request, list_environments};
 
 /// Where a batch opened with [`open`] runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,21 +40,37 @@ impl std::error::Error for OpenError {
 }
 
 /// Opens a [`Batch`] described by `spec`, either in-process or on a remote server.
-/// Validates `spec` before connecting so invalid settings fail the same way in both locations.
+/// In-process, a named spec uses the built-in environments; a spec made from a config needs no
+/// registry. For a typed spec, validates `spec` before connecting so invalid settings fail the
+/// same way in both locations.
 /// Fails with [`OpenError::Spec`] if `spec` is invalid or [`OpenError::Connection`] if a remote
 /// connection cannot be opened.
 pub fn open(spec: &BatchSpec, location: &Location) -> Result<Box<dyn Batch>, OpenError> {
-    let first = spec.validate().map_err(OpenError::Spec)?;
     match location {
         Location::InProcess => {
-            let batch = spec.build_from(first).map_err(OpenError::Spec)?;
-            Ok(Box::new(batch))
+            let prepared = spec.prepare_in_process(None).map_err(OpenError::Spec)?;
+            prepared
+                .build(spec.count, spec.autoreset)
+                .map_err(OpenError::Spec)
         }
         Location::Remote(config) => {
-            let batch = RemoteBatch::connect(spec, first.as_ref(), config)
+            let remote_spec = spec.prepare_remote().map_err(OpenError::Spec)?;
+            check_request(&remote_spec, spec.count, spec.autoreset).map_err(OpenError::Spec)?;
+            let batch = RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, config)
                 .map_err(OpenError::Connection)?;
             Ok(Box::new(batch))
         }
+    }
+}
+
+/// Lists the built-in environments for [`Location::InProcess`], or the environments registered on
+/// the server at [`Location::Remote`].
+/// Fails with [`ConnectionError`] if talking to the server fails or the server sends an invalid
+/// reply.
+pub fn environments(location: &Location) -> Result<Vec<EnvInfo>, ConnectionError> {
+    match location {
+        Location::InProcess => Ok(Registry::with_builtins().environments()),
+        Location::Remote(config) => list_environments(config),
     }
 }
 
@@ -70,20 +89,24 @@ mod tests {
     use super::*;
     use crate::core::{
         batch::{Autoreset, BatchCreateError, BatchError, RefusalCode},
-        spaces::Space,
+        layout::Actions,
+        spaces::ActionSpace,
     };
     use crate::envs::{
         cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig,
-        setting::SettingError, spec::EnvSpec,
+        setting::SettingError,
     };
     use crate::remote::server::{Server, ServerConfig};
 
     fn start_server() -> SocketAddr {
-        let server = Server::bind(ServerConfig {
-            address: "127.0.0.1:0".to_string(),
-            timeout: Duration::from_secs(5),
-            ..ServerConfig::default()
-        })
+        let server = Server::bind(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                timeout: Duration::from_secs(5),
+                ..ServerConfig::default()
+            },
+            Registry::with_builtins(),
+        )
         .unwrap();
         let addr = server.local_addr().unwrap();
         thread::spawn(move || server.run());
@@ -117,111 +140,143 @@ mod tests {
             timeout: Duration::from_secs(5),
         });
 
-        let env_specs = [
-            EnvSpec::from(GridWorldConfig {
-                grid_size: (4, 5),
-                start_pos: (0, 0),
-                goal_pos: Some((3, 4)),
-                max_steps: 20,
-                goal_reward: 2.5,
-                timeout_reward: -0.5,
-                step_reward: -0.05,
-            }),
-            EnvSpec::from(CartPoleConfig {
-                max_steps: 120,
-                gravity: 12.0,
-                force_magnitude: 15.0,
-                angle_limit_degrees: 15.0,
-                step_reward: 2.0,
-                fall_reward: -1.0,
-                ..Default::default()
-            }),
-            EnvSpec::from(PongConfig {
-                max_steps: 200,
-                hit_reward: 0.25,
-                score_reward: 2.0,
-                concede_reward: -2.0,
-                ball_speed: 0.04,
-                paddle_height: 0.15,
-                opponent_reaction: 0.8,
-                opponent_error: 0.3,
-                ..Default::default()
-            }),
+        let base_specs = [
+            BatchSpec::new(
+                GridWorldConfig {
+                    grid_size: (4, 5),
+                    start_pos: (0, 0),
+                    goal_pos: Some((3, 4)),
+                    max_steps: 20,
+                    goal_reward: 2.5,
+                    timeout_reward: -0.5,
+                    step_reward: -0.05,
+                },
+                COUNT,
+            ),
+            BatchSpec::new(
+                CartPoleConfig {
+                    max_steps: 120,
+                    gravity: 12.0,
+                    force_magnitude: 15.0,
+                    angle_limit_degrees: 15.0,
+                    step_reward: 2.0,
+                    fall_reward: -1.0,
+                    ..Default::default()
+                },
+                COUNT,
+            ),
+            BatchSpec::new(
+                PongConfig {
+                    max_steps: 200,
+                    hit_reward: 0.25,
+                    score_reward: 2.0,
+                    concede_reward: -2.0,
+                    ball_speed: 0.04,
+                    paddle_height: 0.15,
+                    opponent_reaction: 0.8,
+                    opponent_error: 0.3,
+                    ..Default::default()
+                },
+                COUNT,
+            ),
+            BatchSpec::named("GridWorld", COUNT)
+                .set("grid_size", (4, 5))
+                .set("max_steps", 20),
         ];
 
-        let specs = env_specs.into_iter().flat_map(|env| {
-            [Autoreset::SameStep, Autoreset::NextStep].map(|autoreset| BatchSpec {
-                env,
-                count: COUNT,
-                autoreset,
-            })
-        });
-        for spec in specs {
-            let mut local = open(&spec, &Location::InProcess).unwrap();
-            let mut remote = open(&spec, &remote_loc).unwrap();
+        for base in base_specs {
+            for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+                let mut spec = base.clone();
+                spec.autoreset = autoreset;
+                let mut local = open(&spec, &Location::InProcess).unwrap();
+                let mut remote = open(&spec, &remote_loc).unwrap();
 
-            assert_eq!(local.env_count(), remote.env_count());
-            assert_eq!(local.observation_len(), remote.observation_len());
-            assert_eq!(local.observation_bounds(), remote.observation_bounds());
-            assert_eq!(local.action_space(), remote.action_space());
+                assert_eq!(local.env_count(), remote.env_count());
+                assert_eq!(local.observation_space(), remote.observation_space());
+                assert_eq!(local.action_space(), remote.action_space());
+                assert_eq!(local.env(), remote.env());
+                assert!(local.env().is_some());
 
-            let Space::Discrete(num_actions) = local.action_space() else {
-                panic!("expected discrete action space");
-            };
+                let &ActionSpace::Discrete(num_actions) = local.action_space() else {
+                    panic!("expected discrete action space");
+                };
 
-            assert_eq!(
-                local.reset(Some(SEED)).unwrap(),
-                remote.reset(Some(SEED)).unwrap()
-            );
+                assert_eq!(
+                    local.reset(Some(SEED)).unwrap(),
+                    remote.reset(Some(SEED)).unwrap()
+                );
 
-            let mut any_finished = false;
-            for step_idx in 0..STEPS {
-                if step_idx == HALFWAY {
-                    let short_actions = [0usize; COUNT - 1];
-                    let local_short = local.step(&short_actions);
-                    let remote_short = remote.step(&short_actions);
-                    assert_eq!(
-                        local_short,
-                        Err(BatchError::WrongActionCount {
-                            expected: COUNT,
-                            got: COUNT - 1,
+                let mut any_finished = false;
+                for step_idx in 0..STEPS {
+                    if step_idx == HALFWAY {
+                        let short_actions = [0u32; COUNT - 1];
+                        let local_short = local.step(Actions::Discrete(&short_actions));
+                        let remote_short = remote.step(Actions::Discrete(&short_actions));
+                        assert_eq!(
+                            local_short,
+                            Err(BatchError::WrongActionCount {
+                                expected: COUNT,
+                                got: COUNT - 1,
+                            })
+                        );
+                        assert_eq!(local_short, remote_short);
+
+                        let mut invalid_actions = [0u32; COUNT];
+                        invalid_actions[COUNT - 1] = num_actions;
+                        let local_invalid = local.step(Actions::Discrete(&invalid_actions));
+                        let remote_invalid = remote.step(Actions::Discrete(&invalid_actions));
+                        assert_eq!(
+                            local_invalid,
+                            Err(BatchError::InvalidAction {
+                                index: COUNT - 1,
+                                action: num_actions,
+                            })
+                        );
+                        assert_eq!(local_invalid, remote_invalid);
+                    }
+
+                    let actions: Vec<u32> = (0..COUNT)
+                        .map(|env_idx| {
+                            (((step_idx % 3) * 2 + env_idx + step_idx) as u32) % num_actions
                         })
-                    );
-                    assert_eq!(local_short, remote_short);
+                        .collect();
+                    let local_step = local.step(Actions::Discrete(&actions)).unwrap();
+                    let remote_step = remote.step(Actions::Discrete(&actions)).unwrap();
+                    assert_eq!(local_step, remote_step);
 
-                    let mut invalid_actions = [0usize; COUNT];
-                    invalid_actions[COUNT - 1] = num_actions;
-                    let local_invalid = local.step(&invalid_actions);
-                    let remote_invalid = remote.step(&invalid_actions);
-                    assert_eq!(
-                        local_invalid,
-                        Err(BatchError::InvalidAction {
-                            index: COUNT - 1,
-                            action: num_actions,
-                        })
-                    );
-                    assert_eq!(local_invalid, remote_invalid);
+                    if !local_step.final_indices.is_empty() {
+                        any_finished = true;
+                    }
                 }
 
-                let actions: Vec<usize> = (0..COUNT)
-                    .map(|env_idx| ((step_idx % 3) * 2 + env_idx + step_idx) % num_actions)
-                    .collect();
-                let local_step = local.step(&actions).unwrap();
-                let remote_step = remote.step(&actions).unwrap();
-                assert_eq!(local_step, remote_step);
-
-                if !local_step.final_indices.is_empty() {
-                    any_finished = true;
-                }
+                assert!(any_finished, "expected at least one episode to finish");
+                assert_eq!(local.reset(None).unwrap(), remote.reset(None).unwrap());
             }
-
-            assert!(
-                any_finished,
-                "expected at least one episode to finish for {}",
-                spec.env.name()
-            );
-            assert_eq!(local.reset(None).unwrap(), remote.reset(None).unwrap());
         }
+    }
+
+    #[test]
+    fn test_environments_lists_in_process_and_remote() {
+        let addr = start_server();
+        let remote_loc = Location::Remote(RemoteConfig {
+            address: addr.to_string(),
+            timeout: Duration::from_secs(5),
+        });
+        let local = environments(&Location::InProcess).unwrap();
+        let remote = environments(&remote_loc).unwrap();
+        assert_eq!(local, remote);
+        let names: Vec<&str> = local.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "CartPole",
+                "GridWorld",
+                "MiniGridDoorKey",
+                "MiniGridEmpty",
+                "Pendulum",
+                "Pong"
+            ]
+        );
     }
 
     #[test]
@@ -255,9 +310,9 @@ mod tests {
         let remote_grid = open(&bad_grid, &remote_loc).err().unwrap();
         assert_eq!(
             local_grid,
-            OpenError::Spec(BatchSpecError::Environment(SettingError {
-                setting: "goal_pos",
-                rule: "different from start_pos",
+            OpenError::Spec(BatchSpecError::Environment(SettingError::Invalid {
+                setting: "goal_pos".to_string(),
+                rule: "different from start_pos".to_string(),
             }))
         );
         assert_eq!(local_grid, remote_grid);
@@ -293,11 +348,11 @@ mod tests {
 
     #[test]
     fn test_open_error_displays_inner_error() {
-        let spec_err = BatchSpecError::Environment(SettingError {
-            setting: "goal_pos",
-            rule: "different from start_pos",
+        let spec_err = BatchSpecError::Environment(SettingError::Invalid {
+            setting: "goal_pos".to_string(),
+            rule: "different from start_pos".to_string(),
         });
-        let open_spec = OpenError::Spec(spec_err);
+        let open_spec = OpenError::Spec(spec_err.clone());
         assert_eq!(open_spec.to_string(), spec_err.to_string());
         assert!(open_spec.source().is_none());
 
@@ -315,5 +370,19 @@ mod tests {
             assert_eq!(open_conn.to_string(), conn_err.to_string());
             assert!(open_conn.source().is_none());
         }
+    }
+
+    #[test]
+    fn test_settings_too_large_to_send_fail_before_connecting() {
+        // Nothing listens here, so an attempt to connect would give another error.
+        let (_guard, refused_addr) = refused_socket();
+        let location = Location::Remote(RemoteConfig::new(refused_addr.to_string()));
+        let spec = BatchSpec::named("CartPole", 2).set("gravity", "g".repeat(5000));
+        let err = open(&spec, &location).err().unwrap();
+        assert!(
+            matches!(err, OpenError::Spec(BatchSpecError::TooLarge { .. })),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("refused"), "{err}");
     }
 }

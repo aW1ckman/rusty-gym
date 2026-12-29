@@ -12,20 +12,20 @@ use std::{
 
 use socket2::{SockRef, TcpKeepalive};
 
-use crate::core::{
-    batch::{Batch, BatchEnv, BatchError, ConnectionError, RefusalCode},
-    environment::Environment,
+use crate::core::batch::{BatchCreateError, BatchError, ConnectionError, RefusalCode};
+use crate::envs::{
+    registry::Registry,
+    setting::SettingError,
+    spec::{BatchSpecError, PreparedBatch},
 };
-use crate::envs::spec::{BatchSpec, BatchSpecError};
 use crate::remote::{
     connection::{Connection, ReceiveError},
     protocol::{
-        BatchShape, MessageError, MessageKind, Refusal, decode_open, decode_reset, decode_step,
-        encode_failed, encode_observations, encode_opened, encode_stepped,
+        ActionBuffer, BatchShape, MessageError, MessageKind, OpenedReply, Refusal, decode_list,
+        decode_open, decode_reset, decode_step, encode_failed, encode_listing, encode_observations,
+        encode_opened, encode_stepped,
     },
 };
-
-type BatchBuilder = fn(&BatchSpec, Box<dyn Environment>) -> Result<BatchEnv, BatchSpecError>;
 
 /// Settings and resource limits for a [`Server`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,20 +97,21 @@ impl Drop for SlotGuard {
     }
 }
 
-/// TCP server that runs one [`BatchEnv`] per client connection.
+/// TCP server that runs one batch per client connection from a [`Registry`].
 pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
+    registry: Arc<Registry>,
     connections: Arc<Slots>,
     batches: Arc<Slots>,
-    build_batch: BatchBuilder,
 }
 
 impl Server {
-    /// Binds a server to `config.address` without starting to accept connections.
+    /// Binds a server to `config.address` serving the environments in `registry`, without
+    /// starting to accept connections.
     /// Fails with [`io::ErrorKind::InvalidInput`] if `config.timeout` is zero, or with any error
     /// from binding the TCP listener.
-    pub fn bind(config: ServerConfig) -> io::Result<Self> {
+    pub fn bind(config: ServerConfig, registry: Registry) -> io::Result<Self> {
         if config.timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -125,9 +126,9 @@ impl Server {
         Ok(Server {
             listener,
             config: Arc::new(config),
+            registry: Arc::new(registry),
             connections,
             batches,
-            build_batch: BatchSpec::build_from,
         })
     }
 
@@ -156,14 +157,14 @@ impl Server {
             };
 
             let config = Arc::clone(&self.config);
+            let registry = Arc::clone(&self.registry);
             let batches = Arc::clone(&self.batches);
-            let build_batch = self.build_batch;
 
             let _ = thread::Builder::new()
                 .name("rusty-gym-conn".to_string())
                 .spawn(move || {
                     let _conn_slot = conn_slot;
-                    serve_connection(stream, &config, &batches, build_batch);
+                    serve_connection(stream, &config, &registry, &batches);
                 });
         }
     }
@@ -222,15 +223,27 @@ impl From<BatchError> for Ending {
 
 impl From<BatchSpecError> for Ending {
     fn from(err: BatchSpecError) -> Self {
-        Ending::refused(RefusalCode::InvalidSettings, err.to_string())
+        let code = match &err {
+            BatchSpecError::UnknownEnvironment { .. } => RefusalCode::UnknownEnvironment,
+            BatchSpecError::Environment(SettingError::Unknown { .. }) => {
+                RefusalCode::UnknownSetting
+            }
+            BatchSpecError::Environment(SettingError::WrongType { .. }) => {
+                RefusalCode::WrongSettingType
+            }
+            BatchSpecError::Environment(SettingError::Invalid { .. })
+            | BatchSpecError::Batch(_) => RefusalCode::InvalidSettings,
+            BatchSpecError::TooLarge { .. } => RefusalCode::InvalidRequest,
+        };
+        Ending::refused(code, err.to_string())
     }
 }
 
 fn serve_connection(
     stream: TcpStream,
     config: &ServerConfig,
+    registry: &Registry,
     batches: &Arc<Slots>,
-    build_batch: BatchBuilder,
 ) {
     if enable_keepalive(&stream).is_err() {
         return;
@@ -238,7 +251,7 @@ fn serve_connection(
     let Ok(mut conn) = Connection::new(stream, config.timeout) else {
         return;
     };
-    let Err(ending) = serve_batch(&mut conn, config, batches, build_batch);
+    let Err(ending) = serve_batch(&mut conn, config, registry, batches);
     if let Ending::Refused(refusal) = ending {
         let mut wire_out = Vec::new();
         encode_failed(&refusal, &mut wire_out);
@@ -250,13 +263,64 @@ fn serve_connection(
 fn serve_batch(
     conn: &mut Connection,
     config: &ServerConfig,
+    registry: &Registry,
     batches: &Arc<Slots>,
-    build_batch: BatchBuilder,
 ) -> Result<Infallible, Ending> {
     let mut open_body = Vec::new();
-    conn.receive(&[MessageKind::Open], None, &mut open_body)?;
-    let spec = decode_open(&open_body)?;
-    let (first, shape) = check_limits(&spec, config)?;
+    let mut pre_open_out = Vec::new();
+    let req = loop {
+        match conn.receive(
+            &[MessageKind::List, MessageKind::Open],
+            None,
+            &mut open_body,
+        )? {
+            MessageKind::List => {
+                decode_list(&open_body)?;
+                let envs = registry.environments();
+                encode_listing(&envs, &mut pre_open_out)?;
+                conn.send(&pre_open_out)?;
+            }
+            MessageKind::Open => {
+                break decode_open(&open_body)?;
+            }
+            _ => unreachable!("receive only returns allowed kinds"),
+        }
+    };
+    drop(open_body);
+    drop(pre_open_out);
+
+    let env_version = registry.version_of(&req.name)?;
+    if let Some(expected) = req.env_version
+        && expected != env_version
+    {
+        return Err(Ending::refused(
+            RefusalCode::WrongEnvironmentVersion,
+            format!(
+                "environment {:?} has version {env_version}, expected version {expected}; use a matching client and server",
+                req.name
+            ),
+        ));
+    }
+
+    if req.count == 0 {
+        return Err(Ending::refused(
+            RefusalCode::InvalidSettings,
+            BatchCreateError::Empty.to_string(),
+        ));
+    }
+    if req.count > config.max_envs_per_batch {
+        return Err(Ending::refused(
+            RefusalCode::BatchTooLarge,
+            format!(
+                "batch has {} environments; request at most {}, the limit of this server",
+                req.count, config.max_envs_per_batch
+            ),
+        ));
+    }
+
+    let prepared = registry.prepare_named(&req.name, &req.settings)?;
+    let shape = check_limits(&*prepared, req.count, config)?;
+
     let Some(_batch_slot) = batches.try_claim() else {
         return Err(Ending::refused(
             RefusalCode::ServerFull,
@@ -268,14 +332,21 @@ fn serve_batch(
     };
     // Everything whose size depends on the batch is declared after `_batch_slot`, so that its
     // memory is freed before the place is given back, including while unwinding from a panic.
-    let mut batch = build_batch(&spec, first)?;
+    let desc = prepared.env_description().clone();
+    let mut batch = prepared.build(req.count, req.autoreset)?;
     let mut wire_in = Vec::new();
     let mut wire_out = Vec::new();
 
-    encode_opened(&shape, &mut wire_out);
+    let opened = OpenedReply {
+        env_version: desc.version,
+        observation_space: batch.observation_space().clone(),
+        action_space: batch.action_space().clone(),
+        settings: desc.settings,
+    };
+    encode_opened(&opened, &mut wire_out)?;
     conn.send(&wire_out)?;
 
-    let mut actions = Vec::with_capacity(shape.env_count());
+    let mut actions = ActionBuffer::new(&shape);
     loop {
         conn.wait_for_message()?;
         let allowed = [MessageKind::Reset, MessageKind::Step];
@@ -284,33 +355,24 @@ fn serve_batch(
             encode_observations(batch.reset(seed)?, &mut wire_out);
         } else {
             decode_step(&wire_in, &shape, &mut actions)?;
-            encode_stepped(&batch.step(&actions)?, &mut wire_out);
+            encode_stepped(&batch.step(actions.as_actions())?, &mut wire_out);
         }
         conn.send(&wire_out)?;
     }
 }
 
-// Builds only one environment, so that a batch beyond a limit costs almost nothing to refuse.
+// Checks message size limits from one prepared environment before building the rest of the batch.
 fn check_limits(
-    spec: &BatchSpec,
+    prepared: &dyn PreparedBatch,
+    count: usize,
     config: &ServerConfig,
-) -> Result<(Box<dyn Environment>, BatchShape), Ending> {
-    if spec.count > config.max_envs_per_batch {
-        return Err(Ending::refused(
-            RefusalCode::BatchTooLarge,
-            format!(
-                "batch has {} environments; request at most {}, the limit of this server",
-                spec.count, config.max_envs_per_batch
-            ),
-        ));
-    }
-    let first = spec.validate()?;
-    match BatchShape::for_batch(spec.count, first.as_ref()) {
-        Some(shape) if shape.largest_reply() <= config.max_message_len => Ok((first, shape)),
+) -> Result<BatchShape, Ending> {
+    match BatchShape::for_spaces(count, prepared.observation_space(), prepared.action_space()) {
+        Some(shape) if shape.largest_message() <= config.max_message_len => Ok(shape),
         _ => Err(Ending::refused(
             RefusalCode::BatchTooLarge,
             format!(
-                "replies for this batch could exceed {} bytes, the limit of this server; request fewer environments",
+                "messages for this batch could exceed {} bytes, the limit of this server; request fewer environments",
                 config.max_message_len
             ),
         )),
@@ -321,29 +383,41 @@ fn check_limits(
 mod tests {
     use std::{
         io::Write,
+        sync::atomic::AtomicBool,
         time::{Duration, Instant},
     };
 
     use super::*;
     use crate::core::{
-        batch::Autoreset,
-        environment::{StepError, StepOutcome},
-        spaces::Space,
+        batch::{Autoreset, Batch, BatchEnv},
+        environment::{Environment, StepError, StepOutcome},
+        layout::{Actions, Array, Continuous, Discrete, Observations},
+        spaces::{ActionSpace, ObservationSpace, Space},
     };
-    use crate::envs::{cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig};
+    use crate::envs::{
+        cartpole::CartPoleConfig,
+        gridworld::GridWorldConfig,
+        setting::{Settings, Value},
+        spec::{BatchSpec, EnvConfig},
+    };
     use crate::remote::{
-        client::{RemoteBatch, RemoteConfig},
+        client::{RemoteBatch, RemoteConfig, list_environments},
         protocol::{
-            ANY_KIND, HEADER_LEN, MAX_TEXT_MESSAGE, StepBuffers, VERSION, decode_failed,
-            decode_observations, decode_opened, decode_stepped, encode_open, encode_reset,
-            encode_step,
+            ANY_KIND, HEADER_LEN, MAX_OPEN_MESSAGE, OpenRequest, PartBuffers, StepBuffers, VERSION,
+            decode_failed, decode_listing, decode_observations, decode_opened, decode_stepped,
+            encode_list, encode_open, encode_reset, encode_step,
         },
     };
+    use crate::settings;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     fn start_server(config: ServerConfig) -> SocketAddr {
-        let server = Server::bind(config).unwrap();
+        start_server_with(config, Registry::with_builtins())
+    }
+
+    fn start_server_with(config: ServerConfig, registry: Registry) -> SocketAddr {
+        let server = Server::bind(config, registry).unwrap();
         let addr = server.local_addr().unwrap();
         thread::spawn(move || server.run());
         addr
@@ -354,18 +428,33 @@ mod tests {
         Connection::new(stream, TEST_TIMEOUT).unwrap()
     }
 
+    fn cartpole_open_req(count: usize) -> OpenRequest {
+        OpenRequest {
+            name: "CartPole".to_string(),
+            env_version: Some(1),
+            settings: CartPoleConfig::default()
+                .list()
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            count,
+            autoreset: Autoreset::SameStep,
+        }
+    }
+
     fn open_raw_cartpole(addr: SocketAddr, count: usize) -> (Connection, BatchShape) {
         let mut conn = raw_connect(addr);
-        let spec = BatchSpec::new(CartPoleConfig::default(), count);
         let mut out = Vec::new();
         let mut body = Vec::new();
-        encode_open(&spec, &mut out);
+        encode_open(&cartpole_open_req(count), &mut out).unwrap();
         conn.send(&out).unwrap();
         assert_eq!(
             conn.receive(ANY_KIND, None, &mut body).unwrap(),
             MessageKind::Opened
         );
-        let shape = decode_opened(&body, count).unwrap();
+        let opened = decode_opened(&body).unwrap();
+        let shape =
+            BatchShape::for_spaces(count, &opened.observation_space, &opened.action_space).unwrap();
         (conn, shape)
     }
 
@@ -413,12 +502,12 @@ mod tests {
         count: usize,
     ) -> Result<RemoteBatch, ConnectionError> {
         let spec = BatchSpec::new(CartPoleConfig::default(), count);
-        let first = spec.validate().unwrap();
+        let remote_spec = spec.prepare_remote().unwrap();
         let config = RemoteConfig {
             address: addr.to_string(),
             timeout: TEST_TIMEOUT,
         };
-        RemoteBatch::connect(&spec, first.as_ref(), &config)
+        RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &config)
     }
 
     #[test]
@@ -432,11 +521,22 @@ mod tests {
         let mut healthy = connect_remote_cartpole(addr, 2).unwrap();
         healthy.reset(Some(1)).unwrap();
 
-        // Another version.
+        // Wrong protocol version on Open.
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut out);
+            encode_open(&cartpole_open_req(2), &mut out).unwrap();
+            let bad_version = VERSION + 1;
+            out[9..13].copy_from_slice(&bad_version.to_le_bytes());
+            conn.send(&out).unwrap();
+            expect_refusal_and_close(&mut conn, None, RefusalCode::WrongVersion);
+        }
+
+        // Wrong protocol version on List.
+        {
+            let mut conn = raw_connect(addr);
+            let mut out = Vec::new();
+            encode_list(&mut out);
             let bad_version = VERSION + 1;
             out[9..13].copy_from_slice(&bad_version.to_le_bytes());
             conn.send(&out).unwrap();
@@ -446,71 +546,148 @@ mod tests {
         // Unknown environment.
         {
             let mut conn = raw_connect(addr);
-            let mut body = Vec::new();
-            body.extend_from_slice(b"RGYM");
-            body.extend_from_slice(&VERSION.to_le_bytes());
-            body.extend_from_slice(&7u32.to_le_bytes());
-            body.extend_from_slice(b"Mystery");
-            body.extend_from_slice(&1u32.to_le_bytes());
-            let mut msg = Vec::new();
-            msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            msg.push(MessageKind::Open as u8);
-            msg.extend_from_slice(&body);
-            conn.send(&msg).unwrap();
+            let mut out = Vec::new();
+            encode_open(
+                &OpenRequest {
+                    name: "Mystery".to_string(),
+                    env_version: None,
+                    settings: vec![],
+                    count: 1,
+                    autoreset: Autoreset::SameStep,
+                },
+                &mut out,
+            )
+            .unwrap();
+            conn.send(&out).unwrap();
             expect_refusal_and_close(&mut conn, None, RefusalCode::UnknownEnvironment);
         }
 
+        // Wrong environment version.
+        for version in [0, 2] {
+            let mut conn = raw_connect(addr);
+            let mut out = Vec::new();
+            encode_open(
+                &OpenRequest {
+                    name: "CartPole".to_string(),
+                    env_version: Some(version),
+                    settings: vec![],
+                    count: 2,
+                    autoreset: Autoreset::SameStep,
+                },
+                &mut out,
+            )
+            .unwrap();
+            conn.send(&out).unwrap();
+            expect_refusal_and_close(&mut conn, None, RefusalCode::WrongEnvironmentVersion);
+        }
+
+        // Unknown setting.
+        {
+            let mut conn = raw_connect(addr);
+            let mut out = Vec::new();
+            encode_open(
+                &OpenRequest {
+                    name: "CartPole".to_string(),
+                    env_version: None,
+                    settings: vec![("nonexistent".to_string(), Value::Whole(1))],
+                    count: 2,
+                    autoreset: Autoreset::SameStep,
+                },
+                &mut out,
+            )
+            .unwrap();
+            conn.send(&out).unwrap();
+            let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::UnknownSetting);
+            assert!(refusal.message.contains("nonexistent"));
+        }
+
+        // Wrong setting type.
+        {
+            let mut conn = raw_connect(addr);
+            let mut out = Vec::new();
+            encode_open(
+                &OpenRequest {
+                    name: "CartPole".to_string(),
+                    env_version: None,
+                    settings: vec![("gravity".to_string(), Value::Flag(true))],
+                    count: 2,
+                    autoreset: Autoreset::SameStep,
+                },
+                &mut out,
+            )
+            .unwrap();
+            conn.send(&out).unwrap();
+            let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::WrongSettingType);
+            assert!(refusal.message.contains("gravity"));
+        }
+
         // Bad settings (each environment returns InvalidSettings with the SettingError text).
-        let bad_specs = [
+        let bad_requests = [
             (
-                BatchSpec::new(
-                    GridWorldConfig {
+                OpenRequest {
+                    name: "GridWorld".to_string(),
+                    env_version: Some(1),
+                    settings: GridWorldConfig {
                         grid_size: (4, 4),
                         start_pos: (1, 1),
                         goal_pos: Some((1, 1)),
                         max_steps: 10,
                         ..Default::default()
-                    },
-                    2,
-                ),
+                    }
+                    .list()
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+                    count: 2,
+                    autoreset: Autoreset::SameStep,
+                },
                 "goal_pos must be different from start_pos",
             ),
             (
-                BatchSpec::new(
-                    CartPoleConfig {
-                        gravity: f32::NAN,
-                        ..Default::default()
-                    },
-                    2,
-                ),
+                OpenRequest {
+                    name: "CartPole".to_string(),
+                    env_version: Some(1),
+                    settings: vec![("gravity".to_string(), Value::Real(f32::NAN))],
+                    count: 2,
+                    autoreset: Autoreset::SameStep,
+                },
                 "gravity must be between 0 and 100",
             ),
             (
-                BatchSpec::new(
-                    PongConfig {
-                        ball_size: 0.0,
-                        ..Default::default()
-                    },
-                    2,
-                ),
+                OpenRequest {
+                    name: "Pong".to_string(),
+                    env_version: Some(1),
+                    settings: vec![("ball_size".to_string(), Value::Real(0.0))],
+                    count: 2,
+                    autoreset: Autoreset::SameStep,
+                },
                 "ball_size must be above 0 and below 0.5",
             ),
+            (
+                OpenRequest {
+                    name: "CartPole".to_string(),
+                    env_version: None,
+                    settings: vec![],
+                    count: 0,
+                    autoreset: Autoreset::SameStep,
+                },
+                "batch has no environments; pass at least one environment",
+            ),
         ];
-        for (spec, expected_message) in bad_specs {
+        for (req, expected_message) in bad_requests {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_open(&spec, &mut out);
+            encode_open(&req, &mut out).unwrap();
             conn.send(&out).unwrap();
             let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidSettings);
             assert_eq!(refusal.message, expected_message);
         }
 
-        // Step before Open. Like the next few requests, it is refused on its header. Sending more
-        // than that could reset the connection on some systems and lose the reply.
+        // Step before Open.
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_step(&[0, 1], &mut out);
+            encode_step(Actions::Discrete(&[0, 1]), &mut out);
             conn.send(&out[..HEADER_LEN]).unwrap();
             expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidRequest);
         }
@@ -519,7 +696,16 @@ mod tests {
         {
             let (mut conn, shape) = open_raw_cartpole(addr, 2);
             let mut out = Vec::new();
-            encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut out);
+            encode_open(&cartpole_open_req(2), &mut out).unwrap();
+            conn.send(&out[..HEADER_LEN]).unwrap();
+            expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::InvalidRequest);
+        }
+
+        // List after Open is refused.
+        {
+            let (mut conn, shape) = open_raw_cartpole(addr, 2);
+            let mut out = Vec::new();
+            encode_list(&mut out);
             conn.send(&out[..HEADER_LEN]).unwrap();
             expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::InvalidRequest);
         }
@@ -534,7 +720,7 @@ mod tests {
         // A header with an impossible length.
         {
             let mut conn = raw_connect(addr);
-            let too_long = (MAX_TEXT_MESSAGE as u32) + 1;
+            let too_long = (MAX_OPEN_MESSAGE as u32) + 1;
             let mut header = [0u8; 5];
             header[0..4].copy_from_slice(&too_long.to_le_bytes());
             header[4] = MessageKind::Open as u8;
@@ -542,8 +728,7 @@ mod tests {
             expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidRequest);
         }
 
-        // A kind that only a server sends. Its header alone is refused, so that a client cannot
-        // make the server hold memory for a message that it will not accept.
+        // A kind that only a server sends.
         {
             let (mut conn, shape) = open_raw_cartpole(addr, 2);
             let mut header = [0u8; 5];
@@ -557,46 +742,189 @@ mod tests {
         {
             let (mut conn, shape) = open_raw_cartpole(addr, 2);
             let mut out = Vec::new();
-            encode_step(&[0, 2], &mut out);
+            encode_step(Actions::Discrete(&[0, 2]), &mut out);
             conn.send(&out).unwrap();
             expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::InvalidRequest);
         }
 
         // The batch opened before all bad requests still works afterwards.
-        assert!(healthy.step(&[0, 1]).is_ok());
+        assert!(healthy.step(Actions::Discrete(&[0, 1])).is_ok());
     }
 
     #[test]
-    fn test_limits_are_enforced() {
-        // CartPole has observation_len = 4, so largest_reply = count * 42 + 4:
-        // count = 2 -> 88 bytes (fits in 100), count = 3 -> 130 bytes (exceeds 100).
+    fn test_list_followed_by_open_on_one_connection() {
         let addr = start_server(ServerConfig {
             address: "127.0.0.1:0".to_string(),
             max_batches: 1,
             max_connections: 4,
-            max_envs_per_batch: 4,
-            max_message_len: 100,
             timeout: TEST_TIMEOUT,
+            ..ServerConfig::default()
         });
 
-        // Too many environments.
+        let expected = Registry::with_builtins().environments();
+
+        // Fill the single batch slot to prove List takes no batch slot.
+        let _occupied = connect_remote_cartpole(addr, 2).unwrap();
+        let listed = list_environments(&RemoteConfig {
+            address: addr.to_string(),
+            timeout: TEST_TIMEOUT,
+        })
+        .unwrap();
+        assert_eq!(listed, expected);
+        drop(_occupied);
+
+        // Send List twice, then Open, Reset and Step on the same connection.
+        let mut conn = retry_until(TEST_TIMEOUT, || {
+            let mut conn = raw_connect(addr);
+            let mut out = Vec::new();
+            let mut body = Vec::new();
+            for _ in 0..2 {
+                encode_list(&mut out);
+                conn.send(&out).map_err(|e| format!("{e:?}"))?;
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body)
+                        .map_err(|e| format!("{e:?}"))?,
+                    MessageKind::Listing
+                );
+                assert_eq!(decode_listing(&body).unwrap(), expected);
+            }
+            encode_open(&cartpole_open_req(2), &mut out).unwrap();
+            conn.send(&out).map_err(|e| format!("{e:?}"))?;
+            match conn.receive(ANY_KIND, None, &mut body) {
+                Ok(MessageKind::Opened) => {
+                    let opened = decode_opened(&body).unwrap();
+                    let shape =
+                        BatchShape::for_spaces(2, &opened.observation_space, &opened.action_space)
+                            .unwrap();
+                    Ok((conn, shape))
+                }
+                other => Err(format!("{other:?}")),
+            }
+        });
+
+        let mut out = Vec::new();
+        let mut body = Vec::new();
+        encode_reset(Some(7), &mut out);
+        conn.0.send(&out).unwrap();
+        assert_eq!(
+            conn.0.receive(ANY_KIND, Some(&conn.1), &mut body).unwrap(),
+            MessageKind::Observations
+        );
+        encode_step(Actions::Discrete(&[0, 1]), &mut out);
+        conn.0.send(&out).unwrap();
+        assert_eq!(
+            conn.0.receive(ANY_KIND, Some(&conn.1), &mut body).unwrap(),
+            MessageKind::Stepped
+        );
+    }
+
+    static PREPARE_CALLED: AtomicBool = AtomicBool::new(false);
+
+    settings! {
+        #[derive(Copy)]
+        struct ProbeConfig {}
+    }
+
+    struct ProbeEnv;
+
+    impl Environment for ProbeEnv {
+        type Action = Discrete;
+        type Observation = Array<f32>;
+
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Discrete(2)
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::single(
+                "state",
+                Space::Real {
+                    shape: vec![1],
+                    low: vec![0.0],
+                    high: vec![1.0],
+                    labels: vec![],
+                },
+            )
+        }
+
+        fn reset_into(&mut self, _seed: Option<u64>, observation: &mut [f32]) {
+            observation[0] = 0.0;
+        }
+
+        fn step_into(
+            &mut self,
+            _action: u32,
+            observation: &mut [f32],
+        ) -> Result<StepOutcome, StepError> {
+            observation[0] = 0.0;
+            Ok(StepOutcome {
+                reward: 0.0,
+                terminated: false,
+                truncated: false,
+            })
+        }
+    }
+
+    impl EnvConfig for ProbeConfig {
+        const NAME: &'static str = "Probe";
+        const VERSION: u32 = 1;
+        type Env = ProbeEnv;
+
+        fn build(&self) -> Result<Self::Env, SettingError> {
+            PREPARE_CALLED.store(true, Ordering::SeqCst);
+            Ok(ProbeEnv)
+        }
+    }
+
+    #[test]
+    fn test_limits_are_enforced() {
+        let mut registry = Registry::with_builtins();
+        registry.add::<ProbeConfig>().unwrap();
+
+        // CartPole has 1 Real part of 4 floats (16 bytes), so largest_reply = count * 50 + 4:
+        // count = 2 -> 104 bytes (fits in 120), count = 3 -> 154 bytes (exceeds 120).
+        let addr = start_server_with(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                max_batches: 1,
+                max_connections: 4,
+                max_envs_per_batch: 4,
+                max_message_len: 120,
+                timeout: TEST_TIMEOUT,
+            },
+            registry,
+        );
+
+        // Count beyond max_envs_per_batch is refused BEFORE prepare runs.
+        PREPARE_CALLED.store(false, Ordering::SeqCst);
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_open(&BatchSpec::new(CartPoleConfig::default(), 5), &mut out);
+            encode_open(
+                &OpenRequest {
+                    name: "Probe".to_string(),
+                    env_version: None,
+                    settings: vec![],
+                    count: 5,
+                    autoreset: Autoreset::SameStep,
+                },
+                &mut out,
+            )
+            .unwrap();
             conn.send(&out).unwrap();
             let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::BatchTooLarge);
             assert!(refusal.message.contains('4'));
+            assert!(!PREPARE_CALLED.load(Ordering::SeqCst));
         }
 
         // Reply above max_message_len.
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_open(&BatchSpec::new(CartPoleConfig::default(), 3), &mut out);
+            encode_open(&cartpole_open_req(3), &mut out).unwrap();
             conn.send(&out).unwrap();
             let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::BatchTooLarge);
-            assert!(refusal.message.contains("100"));
+            assert!(refusal.message.contains("120"));
         }
 
         // Fill the single batch slot, then verify a second batch is refused with ServerFull.
@@ -604,7 +932,7 @@ mod tests {
         {
             let mut conn = raw_connect(addr);
             let mut out = Vec::new();
-            encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut out);
+            encode_open(&cartpole_open_req(2), &mut out).unwrap();
             conn.send(&out).unwrap();
             let refusal = expect_refusal_and_close(&mut conn, None, RefusalCode::ServerFull);
             assert!(refusal.message.contains('1'));
@@ -651,7 +979,6 @@ mod tests {
             ..ServerConfig::default()
         });
 
-        // Keep one idle batch open throughout so we also test waiting 1,000 ms between requests.
         let mut idle = connect_remote_cartpole(addr, 2).unwrap();
         idle.reset(Some(10)).unwrap();
         let idle_since = Instant::now();
@@ -660,7 +987,7 @@ mod tests {
         {
             let mut stream = TcpStream::connect(addr).unwrap();
             let mut open_msg = Vec::new();
-            encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut open_msg);
+            encode_open(&cartpole_open_req(2), &mut open_msg).unwrap();
             stream.write_all(&open_msg[..open_msg.len() / 2]).unwrap();
             let mut conn = Connection::new(stream, TEST_TIMEOUT).unwrap();
             let mut body = Vec::new();
@@ -670,18 +997,24 @@ mod tests {
             ));
         }
 
-        // Client that sends half a Step (retrying open also confirms the previous slot returned).
+        // Client that sends half a Step.
         {
             let (mut conn, shape) = retry_until(TEST_TIMEOUT, || {
                 let stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
                 let mut conn = Connection::new(stream, TEST_TIMEOUT).map_err(|e| e.to_string())?;
                 let mut open_msg = Vec::new();
-                encode_open(&BatchSpec::new(CartPoleConfig::default(), 2), &mut open_msg);
+                encode_open(&cartpole_open_req(2), &mut open_msg).unwrap();
                 conn.send(&open_msg).map_err(|e| format!("{e:?}"))?;
                 let mut body = Vec::new();
                 match conn.receive(ANY_KIND, None, &mut body) {
                     Ok(MessageKind::Opened) => {
-                        let shape = decode_opened(&body, 2).unwrap();
+                        let opened = decode_opened(&body).unwrap();
+                        let shape = BatchShape::for_spaces(
+                            2,
+                            &opened.observation_space,
+                            &opened.action_space,
+                        )
+                        .unwrap();
                         Ok((conn, shape))
                     }
                     other => Err(format!("{other:?}")),
@@ -689,7 +1022,7 @@ mod tests {
             });
 
             let mut step_msg = Vec::new();
-            encode_step(&[0, 1], &mut step_msg);
+            encode_step(Actions::Discrete(&[0, 1]), &mut step_msg);
             conn.send(&step_msg[..step_msg.len() / 2]).unwrap();
             let mut body = Vec::new();
             assert!(matches!(
@@ -706,10 +1039,7 @@ mod tests {
                 let raw = stream.try_clone().map_err(|e| e.to_string())?;
                 let mut conn = Connection::new(stream, TEST_TIMEOUT).map_err(|e| e.to_string())?;
                 let mut open_msg = Vec::new();
-                encode_open(
-                    &BatchSpec::new(CartPoleConfig::default(), TRICKLE_COUNT),
-                    &mut open_msg,
-                );
+                encode_open(&cartpole_open_req(TRICKLE_COUNT), &mut open_msg).unwrap();
                 conn.send(&open_msg).map_err(|e| format!("{e:?}"))?;
                 let mut body = Vec::new();
                 match conn.receive(ANY_KIND, None, &mut body) {
@@ -719,7 +1049,7 @@ mod tests {
             });
 
             let mut step_msg = Vec::new();
-            encode_step(&[0usize; TRICKLE_COUNT], &mut step_msg);
+            encode_step(Actions::Discrete(&[0u32; TRICKLE_COUNT]), &mut step_msg);
             let start = Instant::now();
             let mut closed_during_write = false;
             for &byte in &step_msg {
@@ -752,14 +1082,39 @@ mod tests {
         if let Some(remaining) = Duration::from_millis(1000).checked_sub(idle_since.elapsed()) {
             thread::sleep(remaining);
         }
-        assert!(idle.step(&[0, 1]).is_ok());
+        assert!(idle.step(Actions::Discrete(&[0, 1])).is_ok());
+    }
+
+    settings! {
+        #[derive(Copy)]
+        struct PanickingConfig {}
     }
 
     struct PanickingEnv;
 
     impl Environment for PanickingEnv {
-        fn observation_len(&self) -> usize {
-            4
+        type Action = Discrete;
+        type Observation = Array<f32>;
+
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Discrete(2)
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::single(
+                "state",
+                Space::Real {
+                    shape: vec![4],
+                    low: vec![-1.0; 4],
+                    high: vec![1.0; 4],
+                    labels: vec![
+                        "a".to_string(),
+                        "b".to_string(),
+                        "c".to_string(),
+                        "d".to_string(),
+                    ],
+                },
+            )
         }
 
         fn reset_into(&mut self, _seed: Option<u64>, observation: &mut [f32]) {
@@ -768,85 +1123,517 @@ mod tests {
 
         fn step_into(
             &mut self,
-            _action: usize,
+            _action: u32,
             _observation: &mut [f32],
         ) -> Result<StepOutcome, StepError> {
             panic!("intentional test panic inside environment");
         }
-
-        fn is_terminal(&self) -> bool {
-            false
-        }
-
-        fn observation_bounds(&self) -> Space {
-            Space::Box {
-                low: vec![-1.0; 4],
-                high: vec![1.0; 4],
-                labels: vec![
-                    "a".to_string(),
-                    "b".to_string(),
-                    "c".to_string(),
-                    "d".to_string(),
-                ],
-            }
-        }
-
-        fn action_space(&self) -> Space {
-            Space::Discrete(2)
-        }
-
-        fn name(&self) -> &str {
-            "CartPole"
-        }
     }
 
-    fn build_or_panic(
-        spec: &BatchSpec,
-        first: Box<dyn Environment>,
-    ) -> Result<BatchEnv, BatchSpecError> {
-        if spec.count == 1 {
-            return BatchEnv::new(vec![Box::new(PanickingEnv)], Autoreset::SameStep)
-                .map_err(BatchSpecError::Batch);
+    impl EnvConfig for PanickingConfig {
+        const NAME: &'static str = "Panicking";
+        const VERSION: u32 = 1;
+        type Env = PanickingEnv;
+
+        fn build(&self) -> Result<Self::Env, SettingError> {
+            Ok(PanickingEnv)
         }
-        spec.build_from(first)
     }
 
     #[test]
     fn test_panic_ends_only_its_own_batch() {
-        let mut server = Server::bind(ServerConfig {
-            address: "127.0.0.1:0".to_string(),
-            max_batches: 2,
-            max_connections: 2,
-            timeout: TEST_TIMEOUT,
-            ..ServerConfig::default()
-        })
-        .unwrap();
-        server.build_batch = build_or_panic;
-        let addr = server.local_addr().unwrap();
-        thread::spawn(move || server.run());
+        let mut registry = Registry::with_builtins();
+        registry.add::<PanickingConfig>().unwrap();
+        let addr = start_server_with(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                max_batches: 2,
+                max_connections: 2,
+                timeout: TEST_TIMEOUT,
+                ..ServerConfig::default()
+            },
+            registry,
+        );
 
         let mut survivor = connect_remote_cartpole(addr, 2).unwrap();
         survivor.reset(Some(7)).unwrap();
 
-        let mut doomed = connect_remote_cartpole(addr, 1).unwrap();
-        let err = doomed.step(&[0]).unwrap_err();
+        let doom_spec = BatchSpec::new(PanickingConfig::default(), 1);
+        let doom_remote = doom_spec.prepare_remote().unwrap();
+        let mut doomed = RemoteBatch::connect(
+            &doom_remote,
+            1,
+            Autoreset::SameStep,
+            &RemoteConfig {
+                address: addr.to_string(),
+                timeout: TEST_TIMEOUT,
+            },
+        )
+        .unwrap();
+        let err = doomed.step(Actions::Discrete(&[0])).unwrap_err();
         assert!(matches!(
             err,
             BatchError::Connection(ConnectionError::Lost(_))
         ));
 
-        assert!(survivor.step(&[0, 1]).is_ok());
+        assert!(survivor.step(Actions::Discrete(&[0, 1])).is_ok());
 
         let mut replacement = retry_until(TEST_TIMEOUT, || connect_remote_cartpole(addr, 2));
         assert!(replacement.reset(Some(8)).is_ok());
+    }
+
+    settings! {
+        #[derive(Copy)]
+        struct MixedStubConfig {
+            pub base_limit: u32 = 2,
+        }
+    }
+
+    struct MixedStubEnv {
+        base_limit: u32,
+        limit: u32,
+        step: u32,
+        tag: u8,
+        done: bool,
+    }
+
+    impl MixedStubEnv {
+        fn new(base_limit: u32) -> Self {
+            MixedStubEnv {
+                base_limit,
+                limit: base_limit,
+                step: 0,
+                tag: 0,
+                done: false,
+            }
+        }
+
+        fn write(&self, (image, dir, state): (&mut [u8], &mut u32, &mut [f32])) {
+            image[0] = self.tag;
+            image[1] = self.step as u8;
+            image[2] = self.tag.wrapping_add(self.step as u8);
+            *dir = self.step % 4;
+            state[0] = self.step as f32 * 0.25;
+            state[1] = -(self.step as f32);
+        }
+    }
+
+    impl Environment for MixedStubEnv {
+        type Action = Discrete;
+        type Observation = (Array<u8>, Discrete, Array<f32>);
+
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Discrete(3)
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::new([
+                (
+                    "image",
+                    Space::Byte {
+                        shape: vec![1, 3],
+                        low: vec![0],
+                        high: vec![255],
+                    },
+                ),
+                ("dir", Space::Discrete(4)),
+                (
+                    "state",
+                    Space::Real {
+                        shape: vec![2],
+                        low: vec![0.0, -100.0],
+                        high: vec![100.0, 0.0],
+                        labels: vec![],
+                    },
+                ),
+            ])
+        }
+
+        fn reset_into(&mut self, seed: Option<u64>, obs: (&mut [u8], &mut u32, &mut [f32])) {
+            if let Some(seed) = seed {
+                self.tag = (seed % 200) as u8;
+                self.limit = self.base_limit + (seed % 3) as u32;
+            }
+            self.step = 0;
+            self.done = false;
+            self.write(obs);
+        }
+
+        fn step_into(
+            &mut self,
+            action: u32,
+            obs: (&mut [u8], &mut u32, &mut [f32]),
+        ) -> Result<StepOutcome, StepError> {
+            if self.done {
+                return Err(StepError::EpisodeEnded);
+            }
+            if action >= 3 {
+                return Err(StepError::InvalidAction);
+            }
+            self.step += 1;
+            let terminated = self.step >= self.limit;
+            self.done = terminated;
+            self.write(obs);
+            Ok(StepOutcome {
+                reward: action as f32 + 0.5,
+                terminated,
+                truncated: false,
+            })
+        }
+    }
+
+    impl EnvConfig for MixedStubConfig {
+        const NAME: &'static str = "MixedStub";
+        const VERSION: u32 = 1;
+        type Env = MixedStubEnv;
+
+        fn build(&self) -> Result<Self::Env, SettingError> {
+            Ok(MixedStubEnv::new(self.base_limit))
+        }
+    }
+
+    settings! {
+        #[derive(Copy)]
+        struct ContinuousStubConfig {
+            pub base_limit: u32 = 2,
+        }
+    }
+
+    struct ContinuousStubEnv {
+        base_limit: u32,
+        limit: u32,
+        step: u32,
+        x: f32,
+        y: f32,
+        done: bool,
+    }
+
+    impl ContinuousStubEnv {
+        fn new(base_limit: u32) -> Self {
+            ContinuousStubEnv {
+                base_limit,
+                limit: base_limit,
+                step: 0,
+                x: 0.0,
+                y: 0.0,
+                done: false,
+            }
+        }
+    }
+
+    impl Environment for ContinuousStubEnv {
+        type Action = Continuous;
+        type Observation = Array<f32>;
+
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Continuous {
+                low: vec![-1.0, -2.0],
+                high: vec![1.0, 3.0],
+                labels: vec!["dx".to_string(), "dy".to_string()],
+            }
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::single(
+                "state",
+                Space::Real {
+                    shape: vec![2],
+                    low: vec![-100.0, -100.0],
+                    high: vec![100.0, 100.0],
+                    labels: vec![],
+                },
+            )
+        }
+
+        fn reset_into(&mut self, seed: Option<u64>, observation: &mut [f32]) {
+            if let Some(seed) = seed {
+                self.x = (seed % 11) as f32;
+                self.limit = self.base_limit + (seed % 2) as u32;
+            } else {
+                self.x = 0.0;
+            }
+            self.y = 0.0;
+            self.step = 0;
+            self.done = false;
+            observation.copy_from_slice(&[self.x, self.y]);
+        }
+
+        fn step_into(
+            &mut self,
+            action: &[f32],
+            observation: &mut [f32],
+        ) -> Result<StepOutcome, StepError> {
+            if self.done {
+                return Err(StepError::EpisodeEnded);
+            }
+            if action.len() != 2 || action.iter().any(|v| !v.is_finite()) {
+                return Err(StepError::InvalidAction);
+            }
+            self.step += 1;
+            self.x += action[0];
+            self.y += action[1];
+            let truncated = self.step >= self.limit;
+            self.done = truncated;
+            observation.copy_from_slice(&[self.x, self.y]);
+            Ok(StepOutcome {
+                reward: action[0] + action[1],
+                terminated: false,
+                truncated,
+            })
+        }
+    }
+
+    impl EnvConfig for ContinuousStubConfig {
+        const NAME: &'static str = "ContinuousStub";
+        const VERSION: u32 = 1;
+        type Env = ContinuousStubEnv;
+
+        fn build(&self) -> Result<Self::Env, SettingError> {
+            Ok(ContinuousStubEnv::new(self.base_limit))
+        }
+    }
+
+    settings! {
+        struct WideActionConfig {
+            pub width: usize = 5000,
+        }
+    }
+
+    struct WideActionEnv(usize);
+
+    impl Environment for WideActionEnv {
+        type Action = Continuous;
+        type Observation = Discrete;
+
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Continuous {
+                low: vec![-1.0; self.0],
+                high: vec![1.0; self.0],
+                labels: vec![],
+            }
+        }
+
+        fn observation_space(&self) -> ObservationSpace {
+            ObservationSpace::single("state", Space::Discrete(2))
+        }
+
+        fn reset_into(&mut self, _seed: Option<u64>, state: &mut u32) {
+            *state = 0;
+        }
+
+        fn step_into(&mut self, _: &[f32], state: &mut u32) -> Result<StepOutcome, StepError> {
+            *state = 1;
+            Ok(StepOutcome {
+                reward: 0.0,
+                terminated: false,
+                truncated: false,
+            })
+        }
+    }
+
+    impl EnvConfig for WideActionConfig {
+        const NAME: &'static str = "WideAction";
+        const VERSION: u32 = 1;
+        type Env = WideActionEnv;
+
+        fn build(&self) -> Result<Self::Env, SettingError> {
+            Ok(WideActionEnv(self.width))
+        }
+    }
+
+    // Replies stay small here, so only the size of a request can pass the limit.
+    #[test]
+    fn test_wide_actions_count_towards_the_message_limit() {
+        let mut registry = Registry::new();
+        registry.add::<WideActionConfig>().unwrap();
+        let config = ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            timeout: TEST_TIMEOUT,
+            max_message_len: 100_000,
+            ..ServerConfig::default()
+        };
+        let addr = start_server_with(config, registry);
+        let remote = RemoteConfig {
+            address: addr.to_string(),
+            timeout: TEST_TIMEOUT,
+        };
+        let connect = |count| {
+            let spec = BatchSpec::named("WideAction", count);
+            let prepared = spec.prepare_remote().unwrap();
+            RemoteBatch::connect(&prepared, count, spec.autoreset, &remote)
+        };
+        assert!(connect(5).is_ok());
+        assert!(matches!(
+            connect(6).err(),
+            Some(ConnectionError::Refused {
+                code: RefusalCode::BatchTooLarge,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_mixed_parts_over_real_server() {
+        let mut registry = Registry::new();
+        registry.add::<MixedStubConfig>().unwrap();
+        let addr = start_server_with(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                timeout: TEST_TIMEOUT,
+                ..ServerConfig::default()
+            },
+            registry,
+        );
+
+        for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+            let mut spec = BatchSpec::new(MixedStubConfig::default(), 3);
+            spec.autoreset = autoreset;
+            let mut local = BatchEnv::new(
+                vec![
+                    MixedStubEnv::new(2),
+                    MixedStubEnv::new(2),
+                    MixedStubEnv::new(2),
+                ],
+                autoreset,
+            )
+            .unwrap();
+            let remote_spec = spec.prepare_remote().unwrap();
+            let mut remote = RemoteBatch::connect(
+                &remote_spec,
+                spec.count,
+                spec.autoreset,
+                &RemoteConfig {
+                    address: addr.to_string(),
+                    timeout: TEST_TIMEOUT,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                local.reset(Some(7)).unwrap(),
+                remote.reset(Some(7)).unwrap()
+            );
+            let mut finished = 0usize;
+            for step_idx in 0..20 {
+                let actions = [
+                    (step_idx % 3) as u32,
+                    ((step_idx + 1) % 3) as u32,
+                    ((step_idx + 2) % 3) as u32,
+                ];
+                let local_step = local.step(Actions::Discrete(&actions)).unwrap();
+                let remote_step = remote.step(Actions::Discrete(&actions)).unwrap();
+                assert_eq!(local_step, remote_step);
+                finished += local_step.final_indices.len();
+            }
+            assert!(finished >= 10);
+            assert_eq!(local.reset(None).unwrap(), remote.reset(None).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_continuous_actions_over_real_server() {
+        let mut registry = Registry::new();
+        registry.add::<ContinuousStubConfig>().unwrap();
+        let addr = start_server_with(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                timeout: TEST_TIMEOUT,
+                ..ServerConfig::default()
+            },
+            registry,
+        );
+
+        let sample = ContinuousStubEnv::new(2);
+        let obs_space = sample.observation_space();
+        let action_space = sample.action_space();
+
+        for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+            let mut spec = BatchSpec::new(ContinuousStubConfig::default(), 2);
+            spec.autoreset = autoreset;
+            let mut local = BatchEnv::new(
+                vec![ContinuousStubEnv::new(2), ContinuousStubEnv::new(2)],
+                autoreset,
+            )
+            .unwrap();
+            let remote_spec = spec.prepare_remote().unwrap();
+            let mut remote = RemoteBatch::connect(
+                &remote_spec,
+                spec.count,
+                spec.autoreset,
+                &RemoteConfig {
+                    address: addr.to_string(),
+                    timeout: TEST_TIMEOUT,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                local.reset(Some(9)).unwrap(),
+                remote.reset(Some(9)).unwrap()
+            );
+
+            let bad = Actions::Continuous(&[0.5, 0.5, f32::NAN, 0.0]);
+            assert_eq!(
+                local.step(bad),
+                Err(BatchError::NonFiniteAction { index: 1 })
+            );
+            assert_eq!(
+                remote.step(bad),
+                Err(BatchError::NonFiniteAction { index: 1 })
+            );
+
+            let mut finished = 0usize;
+            for step_idx in 0..15 {
+                let raw = [
+                    (step_idx as f32) - 4.0,
+                    (step_idx as f32) * 1.5 - 5.0,
+                    -((step_idx as f32) - 3.0),
+                    (step_idx as f32) - 6.0,
+                ];
+                let local_step = local.step(Actions::Continuous(&raw)).unwrap();
+                let remote_step = remote.step(Actions::Continuous(&raw)).unwrap();
+                assert_eq!(local_step, remote_step);
+                finished += local_step.final_indices.len();
+            }
+            assert!(finished >= 6);
+            assert_eq!(local.reset(None).unwrap(), remote.reset(None).unwrap());
+        }
+
+        // A raw client sending a non-finite continuous action is refused by the server.
+        let mut conn = raw_connect(addr);
+        let mut out = Vec::new();
+        let mut body = Vec::new();
+        encode_open(
+            &OpenRequest {
+                name: "ContinuousStub".to_string(),
+                env_version: Some(1),
+                settings: vec![],
+                count: 2,
+                autoreset: Autoreset::SameStep,
+            },
+            &mut out,
+        )
+        .unwrap();
+        conn.send(&out).unwrap();
+        assert_eq!(
+            conn.receive(ANY_KIND, None, &mut body).unwrap(),
+            MessageKind::Opened
+        );
+        let shape = BatchShape::for_spaces(2, &obs_space, &action_space).unwrap();
+        encode_step(
+            Actions::Continuous(&[0.0, 0.0, f32::INFINITY, 0.0]),
+            &mut out,
+        );
+        conn.send(&out).unwrap();
+        expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::InvalidRequest);
     }
 
     #[test]
     fn test_requests_sent_ahead_are_answered_in_order() {
         const COUNT: usize = 4;
         const SEED: u64 = 42;
-        const ACTIONS_1: [usize; COUNT] = [0, 1, 0, 1];
-        const ACTIONS_2: [usize; COUNT] = [1, 0, 1, 0];
+        const ACTIONS_1: [u32; COUNT] = [0, 1, 0, 1];
+        const ACTIONS_2: [u32; COUNT] = [1, 0, 1, 0];
 
         let addr = start_server(ServerConfig {
             address: "127.0.0.1:0".to_string(),
@@ -857,6 +1644,7 @@ mod tests {
         let mut reference = BatchSpec::new(CartPoleConfig::default(), COUNT)
             .build()
             .unwrap();
+        let obs_space = reference.observation_space().clone();
 
         let (mut conn, shape) = open_raw_cartpole(addr, COUNT);
 
@@ -864,15 +1652,15 @@ mod tests {
         let mut part = Vec::new();
         encode_reset(Some(SEED), &mut part);
         combined.extend_from_slice(&part);
-        encode_step(&ACTIONS_1, &mut part);
+        encode_step(Actions::Discrete(&ACTIONS_1), &mut part);
         combined.extend_from_slice(&part);
-        encode_step(&ACTIONS_2, &mut part);
+        encode_step(Actions::Discrete(&ACTIONS_2), &mut part);
         combined.extend_from_slice(&part);
 
         conn.send(&combined).unwrap();
 
         let mut body = Vec::new();
-        let mut obs = Vec::new();
+        let mut obs = PartBuffers::new(&shape);
         let mut step_buf = StepBuffers::new(&shape);
 
         assert_eq!(
@@ -880,21 +1668,30 @@ mod tests {
             MessageKind::Observations
         );
         decode_observations(&body, &shape, &mut obs).unwrap();
-        assert_eq!(obs.as_slice(), reference.reset(Some(SEED)).unwrap());
+        assert_eq!(
+            Observations::new(&obs_space, &obs),
+            reference.reset(Some(SEED)).unwrap()
+        );
 
         assert_eq!(
             conn.receive(ANY_KIND, Some(&shape), &mut body).unwrap(),
             MessageKind::Stepped
         );
         decode_stepped(&body, &shape, &mut step_buf).unwrap();
-        assert_eq!(step_buf.as_step(), reference.step(&ACTIONS_1).unwrap());
+        assert_eq!(
+            step_buf.as_step(&obs_space),
+            reference.step(Actions::Discrete(&ACTIONS_1)).unwrap()
+        );
 
         assert_eq!(
             conn.receive(ANY_KIND, Some(&shape), &mut body).unwrap(),
             MessageKind::Stepped
         );
         decode_stepped(&body, &shape, &mut step_buf).unwrap();
-        assert_eq!(step_buf.as_step(), reference.step(&ACTIONS_2).unwrap());
+        assert_eq!(
+            step_buf.as_step(&obs_space),
+            reference.step(Actions::Discrete(&ACTIONS_2)).unwrap()
+        );
     }
 
     #[test]
@@ -908,11 +1705,14 @@ mod tests {
 
     #[test]
     fn test_zero_timeout_is_rejected() {
-        let err = Server::bind(ServerConfig {
-            address: "127.0.0.1:0".to_string(),
-            timeout: Duration::ZERO,
-            ..ServerConfig::default()
-        })
+        let err = Server::bind(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                timeout: Duration::ZERO,
+                ..ServerConfig::default()
+            },
+            Registry::with_builtins(),
+        )
         .err()
         .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

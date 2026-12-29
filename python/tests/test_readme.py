@@ -8,7 +8,7 @@ EXAMPLES = re.findall(r"^```python\n(.*?)^```", README, flags=re.DOTALL | re.MUL
 
 
 def test_readme_has_examples():
-    assert len(EXAMPLES) == 4
+    assert len(EXAMPLES) == 5
 
 
 @pytest.mark.parametrize("code", EXAMPLES, ids=lambda code: code.splitlines()[1])

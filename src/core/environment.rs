@@ -1,6 +1,9 @@
 use std::fmt;
 
-use crate::core::spaces::Space;
+use crate::core::{
+    layout::{ActionKind, Layout},
+    spaces::{ActionSpace, ObservationSpace},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepOutcome {
@@ -10,8 +13,8 @@ pub struct StepOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct StepResult {
-    pub observation: Vec<f32>,
+pub struct StepResult<O> {
+    pub observation: O,
     pub reward: f32,
     pub terminated: bool,
     pub truncated: bool,
@@ -20,7 +23,7 @@ pub struct StepResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepError {
     EpisodeEnded,
-    InvalidAction(usize),
+    InvalidAction,
 }
 
 impl fmt::Display for StepError {
@@ -29,11 +32,8 @@ impl fmt::Display for StepError {
             StepError::EpisodeEnded => {
                 write!(f, "episode has ended; call `reset` first")
             }
-            StepError::InvalidAction(action) => {
-                write!(
-                    f,
-                    "invalid action {action}; choose one that `action_space` allows"
-                )
+            StepError::InvalidAction => {
+                write!(f, "invalid action; choose one that `action_space` allows")
             }
         }
     }
@@ -42,40 +42,65 @@ impl fmt::Display for StepError {
 impl std::error::Error for StepError {}
 
 pub trait Environment: Send {
-    /// Returns the number of values in an observation.
-    fn observation_len(&self) -> usize;
+    type Action: ActionKind;
+    type Observation: Layout;
+
+    /// Returns the actions this environment accepts.
+    fn action_space(&self) -> ActionSpace;
+
+    /// Returns the named parts of this environment's observation.
+    fn observation_space(&self) -> ObservationSpace;
 
     /// Starts a new episode and writes the first observation into `observation`.
     /// `Some(seed)` restarts the random generator so that the episode can be repeated.
     /// `None` carries on with the current generator. Environments without randomness ignore the seed.
-    /// Panics if `observation.len()` differs from `observation_len()`.
-    fn reset_into(&mut self, seed: Option<u64>, observation: &mut [f32]);
+    /// Panics if any slice in `observation` has the wrong length.
+    fn reset_into(
+        &mut self,
+        seed: Option<u64>,
+        observation: <Self::Observation as Layout>::Row<'_>,
+    );
 
     /// Advances the environment by one step and writes the new observation into `observation`.
     /// Fails if the episode has ended or the action is not in `action_space`.
     /// A failed call changes nothing, including `observation`.
-    /// Panics if `observation.len()` differs from `observation_len()`.
+    /// Panics if any slice in `observation` has the wrong length.
     fn step_into(
         &mut self,
-        action: usize,
-        observation: &mut [f32],
+        action: <Self::Action as ActionKind>::Value<'_>,
+        observation: <Self::Observation as Layout>::Row<'_>,
     ) -> Result<StepOutcome, StepError>;
 
     /// Starts a new episode and returns the first observation.
     /// `Some(seed)` restarts the random generator so that the episode can be repeated.
     /// `None` carries on with the current generator. Environments without randomness ignore the seed.
-    fn reset(&mut self, seed: Option<u64>) -> Vec<f32> {
-        let mut observation = vec![0.0; self.observation_len()];
-        self.reset_into(seed, &mut observation);
+    fn reset(&mut self, seed: Option<u64>) -> <Self::Observation as Layout>::Store {
+        let lens: Vec<usize> = self
+            .observation_space()
+            .parts
+            .iter()
+            .map(|part| part.space.len())
+            .collect();
+        let mut observation = Self::Observation::store(1, &lens);
+        self.reset_into(seed, Self::Observation::row(&mut observation, &lens, 0));
         observation
     }
 
     /// Advances the environment by one step.
     /// Fails if the episode has ended or the action is not in `action_space`.
     /// A failed call changes nothing.
-    fn step(&mut self, action: usize) -> Result<StepResult, StepError> {
-        let mut observation = vec![0.0; self.observation_len()];
-        let outcome = self.step_into(action, &mut observation)?;
+    fn step(
+        &mut self,
+        action: <Self::Action as ActionKind>::Value<'_>,
+    ) -> Result<StepResult<<Self::Observation as Layout>::Store>, StepError> {
+        let lens: Vec<usize> = self
+            .observation_space()
+            .parts
+            .iter()
+            .map(|part| part.space.len())
+            .collect();
+        let mut observation = Self::Observation::store(1, &lens);
+        let outcome = self.step_into(action, Self::Observation::row(&mut observation, &lens, 0))?;
         Ok(StepResult {
             observation,
             reward: outcome.reward,
@@ -83,9 +108,4 @@ pub trait Environment: Send {
             truncated: outcome.truncated,
         })
     }
-
-    fn is_terminal(&self) -> bool;
-    fn observation_bounds(&self) -> Space;
-    fn action_space(&self) -> Space;
-    fn name(&self) -> &str;
 }

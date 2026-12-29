@@ -233,15 +233,16 @@ def train(
     seconds = dict.fromkeys(["stepping", "acting", "learning", "other"], 0.0)
 
     with Batch(env, env_count, address=address, autoreset=autoreset) as batch:
+        observation_len = batch.observation_space.shape[0]
+        action_count = batch.action_space.n
         key, init_key = jax.random.split(jax.random.key(seed))
-        params = init_params(init_key, batch.observation_len, batch.action_count)
+        params = init_params(init_key, observation_len, action_count)
         optimiser_state = optimiser.init(params)
-        scaler = Scaler(batch.observation_len)
+        scaler = Scaler(observation_len)
 
         observations = batch.reset(seed)
         nothing = np.empty(0, dtype=np.int64)
         skip = nothing
-        episode_returns = np.zeros(env_count)
         raw_observations: list[np.ndarray] = []
 
         for update in range(update_count):
@@ -283,9 +284,7 @@ def train(
                     )
                 )
                 raw_observations.append(observations[is_transition])
-                episode_returns += step.rewards
-                recent_returns.append(episode_returns[finished])
-                episode_returns[finished] = 0.0
+                recent_returns.append(step.final_returns)
                 observations = step.observations
                 # Those environments restart on the next step instead of acting.
                 skip = step.final_indices if batch.autoreset == "next_step" else nothing
@@ -337,8 +336,8 @@ def evaluate(env: str, policy: Policy, seed: int) -> Score:
     Counting only the first episode of each matters, because short episodes would otherwise be
     counted more often than long ones.
     """
-    returns = np.zeros(EVALUATION_EPISODES)
-    lengths = np.zeros(EVALUATION_EPISODES)
+    returns = np.zeros(EVALUATION_EPISODES, dtype=np.float32)
+    lengths = np.zeros(EVALUATION_EPISODES, dtype=np.int64)
     won = np.zeros(EVALUATION_EPISODES, dtype=bool)
     lost = np.zeros(EVALUATION_EPISODES, dtype=bool)
     playing = np.ones(EVALUATION_EPISODES, dtype=bool)
@@ -346,20 +345,26 @@ def evaluate(env: str, policy: Policy, seed: int) -> Score:
         observations = batch.reset(EVALUATION_SEED + seed)
         while playing.any():
             step = batch.step(policy(observations))
-            returns += step.rewards * playing
-            lengths += playing
+            first_finish = playing[step.final_indices]
+            finished = step.final_indices[first_finish]
+            returns[finished] = step.final_returns[first_finish]
+            lengths[finished] = step.final_lengths[first_finish]
             won |= playing & step.terminated & (step.rewards > 0)
             lost |= playing & step.terminated & (step.rewards <= 0)
-            playing &= ~(step.terminated | step.truncated)
+            playing[finished] = False
             observations = step.observations
     timed_out = ~(won | lost)
-    return Score(returns.mean(), lengths.mean(), *(100 * x.mean() for x in (won, lost, timed_out)))
+    return Score(
+        float(returns.mean(dtype=np.float64)),
+        float(lengths.mean()),
+        *(100 * x.mean() for x in (won, lost, timed_out)),
+    )
 
 
 def random_policy(env: str, seed: int) -> Policy:
     generator = np.random.default_rng(seed)
     with Batch(env, 1) as batch:
-        action_count = batch.action_count
+        action_count = batch.action_space.n
     return lambda observations: generator.integers(action_count, size=len(observations))
 
 

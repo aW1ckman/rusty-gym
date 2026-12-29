@@ -1,61 +1,47 @@
 use crate::core::{
     environment::{Environment, StepError, StepOutcome},
-    spaces::Space,
+    layout::{Array, Discrete},
+    spaces::{ActionSpace, ObservationSpace, Space},
 };
-use crate::envs::setting::{SettingError, check};
+use crate::envs::setting::{SettingError, check, check_max_steps};
+use crate::envs::spec::EnvConfig;
+use crate::settings;
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
 const OBS_LABELS: [&str; 4] = ["cart_pos", "cart_vel", "pole_angle", "pole_vel"];
 
-/// Settings for a [`CartPole`] environment.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CartPoleConfig {
-    /// Maximum steps per episode before truncation. Must be at least 1.
-    pub max_steps: usize,
-    /// Downward gravitational acceleration in m/s^2. Must be between 0 and 100.
-    pub gravity: f32,
-    /// Mass of the cart in kg. Must be between 0.001 and 1000.
-    pub cart_mass: f32,
-    /// Mass of the pole in kg. Must be between 0.001 and 1000.
-    pub pole_mass: f32,
-    /// Half the length of the pole in metres. Must be between 0.01 and 100.
-    pub pole_half_length: f32,
-    /// Magnitude of the horizontal force applied on each step in newtons. Must be above 0 and at
-    /// most 1000.
-    pub force_magnitude: f32,
-    /// Duration of one Euler integration step in seconds. Must be between 0.0001 and 1.
-    pub timestep: f32,
-    /// Distance of the cart from the centre that ends the episode, in metres. Must be between 0.1
-    /// and 1000.
-    pub position_limit: f32,
-    /// Pole angle from upright that ends the episode, in degrees. Must be between 0.1 and 180.
-    pub angle_limit_degrees: f32,
-    /// Half-width of the uniform starting range for position (metres), cart velocity (m/s),
-    /// pole angle (radians) and pole angular velocity (rad/s). Must be between 0 and 10. The
-    /// position and angle never start beyond their own limits, so a low limit narrows their range.
-    pub start_range: f32,
-    /// Reward given on a step that does not terminate. Must be finite.
-    pub step_reward: f32,
-    /// Reward given on the step that terminates the episode. Must be finite.
-    pub fall_reward: f32,
-}
-
-impl Default for CartPoleConfig {
-    fn default() -> Self {
-        CartPoleConfig {
-            max_steps: 500,
-            gravity: 9.8,
-            cart_mass: 1.0,
-            pole_mass: 0.1,
-            pole_half_length: 0.5,
-            force_magnitude: 10.0,
-            timestep: 0.02,
-            position_limit: 2.4,
-            angle_limit_degrees: 12.0,
-            start_range: 0.05,
-            step_reward: 1.0,
-            fall_reward: 0.0,
-        }
+settings! {
+    /// Settings for a [`CartPole`] environment.
+    #[derive(Copy)]
+    pub struct CartPoleConfig {
+        /// Maximum steps per episode before truncation. Must be between 1 and 4294967295.
+        pub max_steps: usize = 500,
+        /// Downward gravitational acceleration in m/s^2. Must be between 0 and 100.
+        pub gravity: f32 = 9.8,
+        /// Mass of the cart in kg. Must be between 0.001 and 1000.
+        pub cart_mass: f32 = 1.0,
+        /// Mass of the pole in kg. Must be between 0.001 and 1000.
+        pub pole_mass: f32 = 0.1,
+        /// Half the length of the pole in metres. Must be between 0.01 and 100.
+        pub pole_half_length: f32 = 0.5,
+        /// Magnitude of the horizontal force applied on each step in newtons. Must be above 0 and at
+        /// most 1000.
+        pub force_magnitude: f32 = 10.0,
+        /// Duration of one Euler integration step in seconds. Must be between 0.0001 and 1.
+        pub timestep: f32 = 0.02,
+        /// Distance of the cart from the centre that ends the episode, in metres. Must be between 0.1
+        /// and 1000.
+        pub position_limit: f32 = 2.4,
+        /// Pole angle from upright that ends the episode, in degrees. Must be between 0.1 and 180.
+        pub angle_limit_degrees: f32 = 12.0,
+        /// Half-width of the uniform starting range for position (metres), cart velocity (m/s),
+        /// pole angle (radians) and pole angular velocity (rad/s). Must be between 0 and 10. The
+        /// position and angle never start beyond their own limits, so a low limit narrows their range.
+        pub start_range: f32 = 0.05,
+        /// Reward given on a step that does not terminate. Must be finite.
+        pub step_reward: f32 = 1.0,
+        /// Reward given on the step that terminates the episode. Must be finite.
+        pub fall_reward: f32 = 0.0,
     }
 }
 
@@ -63,7 +49,7 @@ impl CartPoleConfig {
     /// Checks that every setting is within its allowed range.
     /// Fails with a [`SettingError`] naming the first invalid setting.
     pub fn validate(&self) -> Result<(), SettingError> {
-        check(self.max_steps >= 1, "max_steps", "at least 1")?;
+        check_max_steps(self.max_steps)?;
         check(
             (0.0..=100.0).contains(&self.gravity),
             "gravity",
@@ -115,6 +101,16 @@ impl CartPoleConfig {
     }
 }
 
+impl EnvConfig for CartPoleConfig {
+    const NAME: &'static str = "CartPole";
+    const VERSION: u32 = 1;
+    type Env = CartPole;
+
+    fn build(&self) -> Result<Self::Env, SettingError> {
+        CartPole::new(*self)
+    }
+}
+
 pub struct CartPole {
     config: CartPoleConfig,
     cart_pos: f32,
@@ -162,6 +158,10 @@ impl CartPole {
         self.rng.random_range(-half_width..half_width)
     }
 
+    fn is_terminal(&self) -> bool {
+        self.terminated || self.truncated
+    }
+
     fn write_observation(&self, observation: &mut [f32]) {
         let pos_bound = self.position_bound();
         let angle_bound = self.angle_bound();
@@ -181,14 +181,31 @@ impl Default for CartPole {
 }
 
 impl Environment for CartPole {
-    fn observation_len(&self) -> usize {
-        4
+    type Action = Discrete;
+    type Observation = Array<f32>;
+
+    fn action_space(&self) -> ActionSpace {
+        ActionSpace::Discrete(2)
+    }
+
+    fn observation_space(&self) -> ObservationSpace {
+        let pos_bound = self.position_bound();
+        let angle_bound = self.angle_bound();
+        ObservationSpace::single(
+            "state",
+            Space::Real {
+                shape: vec![OBS_LABELS.len()],
+                low: vec![-pos_bound, -f32::INFINITY, -angle_bound, -f32::INFINITY],
+                high: vec![pos_bound, f32::INFINITY, angle_bound, f32::INFINITY],
+                labels: OBS_LABELS.map(String::from).into(),
+            },
+        )
     }
 
     fn reset_into(&mut self, seed: Option<u64>, observation: &mut [f32]) {
         assert_eq!(
             observation.len(),
-            self.observation_len(),
+            OBS_LABELS.len(),
             "observation slice has the wrong length"
         );
         if let Some(seed) = seed {
@@ -208,19 +225,19 @@ impl Environment for CartPole {
 
     fn step_into(
         &mut self,
-        action: usize,
+        action: u32,
         observation: &mut [f32],
     ) -> Result<StepOutcome, StepError> {
         assert_eq!(
             observation.len(),
-            self.observation_len(),
+            OBS_LABELS.len(),
             "observation slice has the wrong length"
         );
         if self.is_terminal() {
             return Err(StepError::EpisodeEnded);
         }
         let cartpole_action =
-            CartPoleAction::try_from(action).map_err(|_| StepError::InvalidAction(action))?;
+            CartPoleAction::try_from(action).map_err(|_| StepError::InvalidAction)?;
         self.steps += 1;
 
         let force = match cartpole_action {
@@ -277,28 +294,6 @@ impl Environment for CartPole {
             truncated: self.truncated,
         })
     }
-
-    fn is_terminal(&self) -> bool {
-        self.terminated || self.truncated
-    }
-
-    fn observation_bounds(&self) -> Space {
-        let pos_bound = self.position_bound();
-        let angle_bound = self.angle_bound();
-        Space::Box {
-            low: vec![-pos_bound, -f32::INFINITY, -angle_bound, -f32::INFINITY],
-            high: vec![pos_bound, f32::INFINITY, angle_bound, f32::INFINITY],
-            labels: OBS_LABELS.map(String::from).into(),
-        }
-    }
-
-    fn action_space(&self) -> Space {
-        Space::Discrete(2)
-    }
-
-    fn name(&self) -> &str {
-        "CartPole"
-    }
 }
 
 /// Directions to push the cart.
@@ -308,10 +303,10 @@ pub enum CartPoleAction {
     Right = 1,
 }
 
-impl TryFrom<usize> for CartPoleAction {
+impl TryFrom<u32> for CartPoleAction {
     type Error = ();
 
-    fn try_from(value: usize) -> Result<Self, Self::Error> {
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(CartPoleAction::Left),
             1 => Ok(CartPoleAction::Right),
@@ -323,6 +318,7 @@ impl TryFrom<usize> for CartPoleAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envs::setting::MAX_STEPS_RULE;
 
     impl CartPole {
         fn fixed_vals() -> Self {
@@ -375,8 +371,9 @@ mod tests {
     #[test]
     fn test_observation_bounds_are_twice_limits() {
         let env = CartPole::default();
-        let Space::Box { low, high, .. } = env.observation_bounds() else {
-            panic!("expected box observation bounds");
+        let space = env.observation_space();
+        let Space::Real { low, high, .. } = &space.parts[0].space else {
+            panic!("expected real observation space");
         };
         assert_eq!(low[0], -4.8);
         assert_eq!(high[0], 4.8);
@@ -452,9 +449,12 @@ mod tests {
 
     #[test]
     fn test_bad_settings_are_rejected() {
-        let assert_bad = |config: CartPoleConfig, setting, rule| {
-            let expected = SettingError { setting, rule };
-            assert_eq!(config.validate(), Err(expected), "{config:?}");
+        let assert_bad = |config: CartPoleConfig, setting: &str, rule: &str| {
+            let expected = SettingError::Invalid {
+                setting: setting.to_string(),
+                rule: rule.to_string(),
+            };
+            assert_eq!(config.validate(), Err(expected.clone()), "{config:?}");
             assert_eq!(CartPole::new(config).err(), Some(expected), "{config:?}");
         };
 
@@ -564,7 +564,7 @@ mod tests {
                 ..default
             },
             "max_steps",
-            "at least 1",
+            MAX_STEPS_RULE,
         );
     }
 
@@ -589,7 +589,7 @@ mod tests {
     fn test_each_setting_has_an_effect() {
         let trace = |config: CartPoleConfig| {
             let mut env = CartPole::new(config).unwrap();
-            let bounds = env.observation_bounds();
+            let space = env.observation_space();
             let start = env.reset(Some(7));
             let mut steps = Vec::new();
             for _ in 0..50 {
@@ -598,7 +598,7 @@ mod tests {
                 }
                 steps.push(env.step(1).unwrap());
             }
-            (bounds, start, steps)
+            (space, start, steps)
         };
 
         let baseline = trace(CartPoleConfig::default());

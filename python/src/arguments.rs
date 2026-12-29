@@ -7,12 +7,18 @@ use pyo3::{
     exceptions::{PyOverflowError, PyTypeError, PyValueError},
     intern,
     prelude::*,
-    types::{PyBool, PyDict, PyFloat, PyInt},
+    types::{
+        PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple,
+    },
 };
 use rusty_gym::{
     core::batch::Autoreset,
-    envs::{cartpole::CartPoleConfig, gridworld::GridWorldConfig, pong::PongConfig, spec::EnvSpec},
+    envs::{setting::Value, spec::BatchSpec},
 };
+
+// Guards against cyclic Python lists such as `a = []; a.append(a)` without preventing the
+// protocol from reporting its own depth limit on valid non-cyclic lists.
+const MAX_PYTHON_DEPTH: usize = 16;
 
 /// Reads whole numbers from `value`, which `name` describes in errors.
 /// Fails with `ValueError` if a number is negative or too large, and with `TypeError` if `value`
@@ -60,247 +66,141 @@ pub(crate) fn timeout(seconds: f64) -> PyResult<Duration> {
     })
 }
 
-/// Reads an environment from its name and optional keyword settings, without changing `settings`.
-/// Fails with `ValueError` if the name is unknown or a number is out of range, and with
-/// `TypeError` if a setting is unknown or of the wrong type.
-pub(crate) fn env_spec(name: &str, settings: Option<&Bound<'_, PyDict>>) -> PyResult<EnvSpec> {
-    match name {
-        "GridWorld" => {
-            let defaults = GridWorldConfig::default();
-            let mut reader = Settings::new("GridWorld", settings)?;
-            let config = GridWorldConfig {
-                grid_size: reader.pair("grid_size", defaults.grid_size)?,
-                start_pos: reader.pair("start_pos", defaults.start_pos)?,
-                goal_pos: reader.optional_pair("goal_pos", defaults.goal_pos)?,
-                max_steps: reader.whole("max_steps", defaults.max_steps)?,
-                goal_reward: reader.real("goal_reward", defaults.goal_reward)?,
-                timeout_reward: reader.real("timeout_reward", defaults.timeout_reward)?,
-                step_reward: reader.real("step_reward", defaults.step_reward)?,
-            };
-            reader.finish()?;
-            Ok(EnvSpec::GridWorld(config))
+/// Builds a named [`BatchSpec`] from Python arguments without inspecting the environment.
+/// Fails with `ValueError` if `count`, `autoreset` or a number is out of range, and with
+/// `TypeError` if `count` or a setting has an unsupported Python type.
+pub(crate) fn batch_spec(
+    env: &str,
+    count: &Bound<'_, PyAny>,
+    autoreset_mode: &str,
+    settings: Option<&Bound<'_, PyDict>>,
+) -> PyResult<BatchSpec> {
+    let mut spec = BatchSpec::named(env, whole_numbers(count, "count")?);
+    spec.autoreset = autoreset(autoreset_mode)?;
+    if let Some(dict) = settings {
+        for (key, value) in dict.iter() {
+            let name: String = key.extract()?;
+            let converted = python_to_value(&value, &name, 0)?;
+            spec = spec.set(name, converted);
         }
-        "CartPole" => {
-            let defaults = CartPoleConfig::default();
-            let mut reader = Settings::new("CartPole", settings)?;
-            let config = CartPoleConfig {
-                max_steps: reader.whole("max_steps", defaults.max_steps)?,
-                gravity: reader.real("gravity", defaults.gravity)?,
-                cart_mass: reader.real("cart_mass", defaults.cart_mass)?,
-                pole_mass: reader.real("pole_mass", defaults.pole_mass)?,
-                pole_half_length: reader.real("pole_half_length", defaults.pole_half_length)?,
-                force_magnitude: reader.real("force_magnitude", defaults.force_magnitude)?,
-                timestep: reader.real("timestep", defaults.timestep)?,
-                position_limit: reader.real("position_limit", defaults.position_limit)?,
-                angle_limit_degrees: reader
-                    .real("angle_limit_degrees", defaults.angle_limit_degrees)?,
-                start_range: reader.real("start_range", defaults.start_range)?,
-                step_reward: reader.real("step_reward", defaults.step_reward)?,
-                fall_reward: reader.real("fall_reward", defaults.fall_reward)?,
-            };
-            reader.finish()?;
-            Ok(EnvSpec::CartPole(config))
-        }
-        "Pong" => {
-            let defaults = PongConfig::default();
-            let mut reader = Settings::new("Pong", settings)?;
-            let config = PongConfig {
-                max_steps: reader.whole("max_steps", defaults.max_steps)?,
-                hit_reward: reader.real("hit_reward", defaults.hit_reward)?,
-                score_reward: reader.real("score_reward", defaults.score_reward)?,
-                concede_reward: reader.real("concede_reward", defaults.concede_reward)?,
-                ball_speed: reader.real("ball_speed", defaults.ball_speed)?,
-                max_vertical_ratio: reader
-                    .real("max_vertical_ratio", defaults.max_vertical_ratio)?,
-                serve_vertical_ratio: reader
-                    .real("serve_vertical_ratio", defaults.serve_vertical_ratio)?,
-                hit_angle_factor: reader.real("hit_angle_factor", defaults.hit_angle_factor)?,
-                ball_size: reader.real("ball_size", defaults.ball_size)?,
-                paddle_height: reader.real("paddle_height", defaults.paddle_height)?,
-                paddle_width: reader.real("paddle_width", defaults.paddle_width)?,
-                paddle_margin: reader.real("paddle_margin", defaults.paddle_margin)?,
-                agent_paddle_speed: reader
-                    .real("agent_paddle_speed", defaults.agent_paddle_speed)?,
-                opponent_paddle_speed: reader
-                    .real("opponent_paddle_speed", defaults.opponent_paddle_speed)?,
-                opponent_reaction: reader.real("opponent_reaction", defaults.opponent_reaction)?,
-                opponent_error: reader.real("opponent_error", defaults.opponent_error)?,
-            };
-            reader.finish()?;
-            Ok(EnvSpec::Pong(config))
-        }
-        _ => Err(PyValueError::new_err(format!(
-            "unknown environment {name:?}; use \"CartPole\", \"GridWorld\" or \"Pong\""
-        ))),
     }
+    Ok(spec)
 }
 
-/// Returns a new Python dictionary holding every setting of `spec` by name.
-pub(crate) fn settings_dict<'py>(py: Python<'py>, spec: &EnvSpec) -> PyResult<Bound<'py, PyDict>> {
+/// Returns a new Python dictionary holding every setting in `settings` by name.
+pub(crate) fn settings_dict<'py>(
+    py: Python<'py>,
+    settings: &[(String, Value)],
+) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    match *spec {
-        EnvSpec::GridWorld(config) => {
-            let GridWorldConfig {
-                grid_size,
-                start_pos,
-                goal_pos: _,
-                max_steps,
-                goal_reward,
-                timeout_reward,
-                step_reward,
-            } = config;
-            dict.set_item("grid_size", grid_size)?;
-            dict.set_item("start_pos", start_pos)?;
-            dict.set_item("goal_pos", config.goal())?;
-            dict.set_item("max_steps", max_steps)?;
-            dict.set_item("goal_reward", f32_for_python(goal_reward))?;
-            dict.set_item("timeout_reward", f32_for_python(timeout_reward))?;
-            dict.set_item("step_reward", f32_for_python(step_reward))?;
-        }
-        EnvSpec::CartPole(config) => {
-            let CartPoleConfig {
-                max_steps,
-                gravity,
-                cart_mass,
-                pole_mass,
-                pole_half_length,
-                force_magnitude,
-                timestep,
-                position_limit,
-                angle_limit_degrees,
-                start_range,
-                step_reward,
-                fall_reward,
-            } = config;
-            dict.set_item("max_steps", max_steps)?;
-            dict.set_item("gravity", f32_for_python(gravity))?;
-            dict.set_item("cart_mass", f32_for_python(cart_mass))?;
-            dict.set_item("pole_mass", f32_for_python(pole_mass))?;
-            dict.set_item("pole_half_length", f32_for_python(pole_half_length))?;
-            dict.set_item("force_magnitude", f32_for_python(force_magnitude))?;
-            dict.set_item("timestep", f32_for_python(timestep))?;
-            dict.set_item("position_limit", f32_for_python(position_limit))?;
-            dict.set_item("angle_limit_degrees", f32_for_python(angle_limit_degrees))?;
-            dict.set_item("start_range", f32_for_python(start_range))?;
-            dict.set_item("step_reward", f32_for_python(step_reward))?;
-            dict.set_item("fall_reward", f32_for_python(fall_reward))?;
-        }
-        EnvSpec::Pong(config) => {
-            let PongConfig {
-                max_steps,
-                hit_reward,
-                score_reward,
-                concede_reward,
-                ball_speed,
-                max_vertical_ratio,
-                serve_vertical_ratio,
-                hit_angle_factor,
-                ball_size,
-                paddle_height,
-                paddle_width,
-                paddle_margin,
-                agent_paddle_speed,
-                opponent_paddle_speed,
-                opponent_reaction,
-                opponent_error,
-            } = config;
-            dict.set_item("max_steps", max_steps)?;
-            dict.set_item("hit_reward", f32_for_python(hit_reward))?;
-            dict.set_item("score_reward", f32_for_python(score_reward))?;
-            dict.set_item("concede_reward", f32_for_python(concede_reward))?;
-            dict.set_item("ball_speed", f32_for_python(ball_speed))?;
-            dict.set_item("max_vertical_ratio", f32_for_python(max_vertical_ratio))?;
-            dict.set_item("serve_vertical_ratio", f32_for_python(serve_vertical_ratio))?;
-            dict.set_item("hit_angle_factor", f32_for_python(hit_angle_factor))?;
-            dict.set_item("ball_size", f32_for_python(ball_size))?;
-            dict.set_item("paddle_height", f32_for_python(paddle_height))?;
-            dict.set_item("paddle_width", f32_for_python(paddle_width))?;
-            dict.set_item("paddle_margin", f32_for_python(paddle_margin))?;
-            dict.set_item("agent_paddle_speed", f32_for_python(agent_paddle_speed))?;
-            dict.set_item(
-                "opponent_paddle_speed",
-                f32_for_python(opponent_paddle_speed),
-            )?;
-            dict.set_item("opponent_reaction", f32_for_python(opponent_reaction))?;
-            dict.set_item("opponent_error", f32_for_python(opponent_error))?;
-        }
+    for (name, value) in settings {
+        dict.set_item(name, value_to_python(py, value)?)?;
     }
     Ok(dict)
 }
 
-struct Settings<'py> {
-    env: &'static str,
-    remaining: Option<Bound<'py, PyDict>>,
-    known: Vec<&'static str>,
+fn python_to_value(value: &Bound<'_, PyAny>, name: &str, depth: usize) -> PyResult<Value> {
+    let py = value.py();
+    if value.is_none() {
+        return Ok(Value::None);
+    }
+    if value.is_instance_of::<PyBool>() {
+        return Ok(Value::Flag(value.extract::<bool>()?));
+    }
+    if value.is_instance_of::<PyString>() {
+        return Ok(Value::Text(value.extract::<String>()?));
+    }
+    if value.is_instance_of::<PyInt>() {
+        return int_to_value(value, name);
+    }
+    if value.is_instance_of::<PyFloat>() {
+        return Ok(Value::Real(value.extract::<f32>()?));
+    }
+    if value.is_instance_of::<PyTuple>() || value.is_instance_of::<PyList>() {
+        return sequence_to_value(value, name, depth);
+    }
+    if let Ok(array) = value.cast::<PyUntypedArray>() {
+        if array.ndim() == 0 {
+            // An object array can hold itself.
+            check_depth(name, depth)?;
+            let scalar = value.call_method0(intern!(py, "item"))?;
+            return python_to_value(&scalar, name, depth + 1);
+        }
+        return sequence_to_value(value, name, depth);
+    }
+    let numpy_generic = py
+        .import(intern!(py, "numpy"))?
+        .getattr(intern!(py, "generic"))?;
+    if value.is_instance(&numpy_generic)? {
+        let scalar = value.call_method0(intern!(py, "item"))?;
+        return python_to_value(&scalar, name, depth);
+    }
+    if !value.is_instance_of::<PyBytes>()
+        && !value.is_instance_of::<PyByteArray>()
+        && !value.is_instance_of::<PyDict>()
+        && value.cast::<PySequence>().is_ok()
+    {
+        return sequence_to_value(value, name, depth);
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} has the wrong type; pass a supported setting value"
+    )))
 }
 
-impl<'py> Settings<'py> {
-    fn new(env: &'static str, settings: Option<&Bound<'py, PyDict>>) -> PyResult<Self> {
-        Ok(Settings {
-            env,
-            remaining: settings.map(|dict| dict.copy()).transpose()?,
-            known: Vec::new(),
-        })
-    }
-
-    fn take(&mut self, name: &'static str) -> PyResult<Option<Bound<'py, PyAny>>> {
-        self.known.push(name);
-        let Some(remaining) = &self.remaining else {
-            return Ok(None);
-        };
-        let value = remaining.get_item(name)?;
-        if value.is_some() {
-            remaining.del_item(name)?;
+fn int_to_value(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Value> {
+    let py = value.py();
+    match value.extract::<i64>() {
+        Ok(whole) => Ok(Value::Whole(whole)),
+        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
+            value.extract::<f32>().map(Value::Real).map_err(|err| {
+                if err.is_instance_of::<PyOverflowError>(py) {
+                    PyValueError::new_err(format!(
+                        "{name} is {value}, which is out of range; use a smaller number"
+                    ))
+                } else {
+                    err
+                }
+            })
         }
-        Ok(value)
+        Err(err) => Err(err),
     }
+}
 
-    fn whole(&mut self, name: &'static str, default: usize) -> PyResult<usize> {
-        match self.take(name)? {
-            Some(value) => whole_numbers(&value, name),
-            None => Ok(default),
-        }
+fn check_depth(name: &str, depth: usize) -> PyResult<()> {
+    if depth >= MAX_PYTHON_DEPTH {
+        return Err(PyValueError::new_err(format!(
+            "{name} is nested too deeply; use shallower sequences"
+        )));
     }
+    Ok(())
+}
 
-    fn pair(&mut self, name: &'static str, default: (usize, usize)) -> PyResult<(usize, usize)> {
-        match self.take(name)? {
-            Some(value) => whole_pair(&value, name),
-            None => Ok(default),
-        }
+fn sequence_to_value(value: &Bound<'_, PyAny>, name: &str, depth: usize) -> PyResult<Value> {
+    check_depth(name, depth)?;
+    let mut items = Vec::new();
+    for item in value.try_iter()? {
+        items.push(python_to_value(&item?, name, depth + 1)?);
     }
+    Ok(Value::List(items))
+}
 
-    fn optional_pair(
-        &mut self,
-        name: &'static str,
-        default: Option<(usize, usize)>,
-    ) -> PyResult<Option<(usize, usize)>> {
-        match self.take(name)? {
-            Some(value) if value.is_none() => Ok(default),
-            Some(value) => Ok(Some(whole_pair(&value, name)?)),
-            None => Ok(default),
+fn value_to_python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
+    match value {
+        Value::None => Ok(py.None().into_bound(py)),
+        Value::Flag(flag) => Ok(PyBool::new(py, *flag).to_owned().into_any()),
+        Value::Whole(whole) => Ok(whole.into_pyobject(py)?.into_any()),
+        Value::Real(real) => Ok(f32_for_python(*real).into_pyobject(py)?.into_any()),
+        Value::Text(text) => Ok(text.into_pyobject(py)?.into_any()),
+        Value::List(items) => {
+            let mut converted = Vec::with_capacity(items.len());
+            for item in items {
+                converted.push(value_to_python(py, item)?);
+            }
+            Ok(PyTuple::new(py, converted)?.into_any())
         }
-    }
-
-    fn real(&mut self, name: &'static str, default: f32) -> PyResult<f32> {
-        match self.take(name)? {
-            Some(value) => real_number(&value, name),
-            None => Ok(default),
-        }
-    }
-
-    fn finish(self) -> PyResult<()> {
-        let Some(remaining) = self.remaining else {
-            return Ok(());
-        };
-        if let Some(key) = remaining.keys().iter().next() {
-            let key: String = key.extract()?;
-            return Err(PyTypeError::new_err(format!(
-                "{} has no setting {key:?}; use {}",
-                self.env,
-                self.known.join(", ")
-            )));
-        }
-        Ok(())
+        _ => Err(PyTypeError::new_err(
+            "unsupported setting value kind; upgrade rusty_gym",
+        )),
     }
 }
 
@@ -334,32 +234,6 @@ where
             ))
         } else if err.is_instance_of::<PyValueError>(py) {
             PyValueError::new_err(format!("{name} is {value}; {}", err.value(py)))
-        } else if err.is_instance_of::<PyTypeError>(py) {
-            PyTypeError::new_err(format!("{name} has the wrong type; {}", err.value(py)))
-        } else {
-            err
-        }
-    })
-}
-
-fn whole_pair(value: &Bound<'_, PyAny>, name: &str) -> PyResult<(usize, usize)> {
-    let (first, second): (Bound<'_, PyAny>, Bound<'_, PyAny>) = extract_whole(value, name)?;
-    Ok((whole_numbers(&first, name)?, whole_numbers(&second, name)?))
-}
-
-fn real_number(value: &Bound<'_, PyAny>, name: &str) -> PyResult<f32> {
-    if is_bool(value)? {
-        return Err(PyTypeError::new_err(format!(
-            "{name} has the wrong type; pass a real number, not a boolean"
-        )));
-    }
-    // Values above f32::MAX become infinity here and are rejected by the library's own checks.
-    value.extract::<f32>().map_err(|err| {
-        let py = value.py();
-        if err.is_instance_of::<PyOverflowError>(py) {
-            PyValueError::new_err(format!(
-                "{name} is {value}, which is out of range; use a finite real number"
-            ))
         } else if err.is_instance_of::<PyTypeError>(py) {
             PyTypeError::new_err(format!("{name} has the wrong type; {}", err.value(py)))
         } else {

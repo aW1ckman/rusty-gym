@@ -11,5 +11,14 @@ socket2 = "0.6.7"
 members = ["python"]
 
 [[example]]
+name = "maze"
+# Cargo does not run the tests of examples unless told to.
+test = true
+
+[[example]]
 name = "python_reference"
 path = "python/tests/reference.rs"
+
+[[example]]
+name = "python_custom_server"
+path = "python/tests/custom_server.rs"

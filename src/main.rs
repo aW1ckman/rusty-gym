@@ -1,6 +1,9 @@
 use std::{env, net::SocketAddr, process::ExitCode};
 
-use rusty_gym::remote::server::{Server, ServerConfig};
+use rusty_gym::{
+    envs::registry::Registry,
+    remote::server::{Server, ServerConfig},
+};
 
 const USAGE: &str = "\
 Usage: rusty-gym [ADDRESS]
@@ -71,7 +74,7 @@ fn bind(address: Option<String>) -> Result<(Server, SocketAddr), String> {
         config.address = address;
     }
     let requested = config.address.clone();
-    Server::bind(config)
+    Server::bind(config, Registry::with_builtins())
         .and_then(|server| {
             let address = server.local_addr()?;
             Ok((server, address))
