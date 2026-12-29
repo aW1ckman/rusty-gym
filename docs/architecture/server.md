@@ -48,7 +48,8 @@ flowchart LR
 | Part | File | Purpose |
 |---|---|---|
 | `Batch`, `BatchEnv`, `Autoreset`, `BatchStep`, `BatchCreateError`, `BatchError`, `ConnectionError`, `RefusalCode` | `src/core/batch.rs` | The shared interface, and the in-process version |
-| `EnvSpec`, `BatchSpec`, `EnvSpecError`, `BatchSpecError` | `src/envs/spec.rs` | Describe environments as plain data and build them |
+| `EnvSpec`, `BatchSpec`, `BatchSpecError` | `src/envs/spec.rs` | Describe environments as plain data and build them |
+| `SettingError` | `src/envs/setting.rs` | Says which setting is wrong and what it must be |
 | `Location`, `OpenError`, `open` | `src/open.rs` | Choose between in-process and remote |
 | Messages | `src/remote/protocol.rs` | Turn messages into bytes and back, private to the crate |
 | `RemoteConfig` | `src/remote/client.rs` | Server address and time limit |
@@ -69,14 +70,9 @@ pub trait Batch: Send {
 }
 
 pub enum EnvSpec {
-    GridWorld {
-        grid_size: (usize, usize),
-        start_pos: (usize, usize),
-        goal_pos: (usize, usize),
-        max_steps: usize,
-    },
-    CartPole,
-    Pong,
+    GridWorld(GridWorldConfig),
+    CartPole(CartPoleConfig),
+    Pong(PongConfig),
 }
 
 pub struct BatchSpec {
@@ -98,7 +94,7 @@ pub enum Location {
 pub fn open(spec: &BatchSpec, location: &Location) -> Result<Box<dyn Batch>, OpenError>;
 ```
 
-`Autoreset` chooses whether a finished environment restarts in the same step or the next one, as [the Python design](python.md) explains. The `BatchEnv` constructor stays separate, so a caller can still batch environments of their own. `RemoteBatch` holds its own buffers and returns slices borrowed from them, as `BatchEnv` does. It takes the spaces from an environment built on the client, so only `reset` and `step` use the network.
+[The settings design](settings.md) covers the config structs that `EnvSpec` holds. `Autoreset` chooses whether a finished environment restarts in the same step or the next one, as [the Python design](python.md) explains. The `BatchEnv` constructor stays separate, so a caller can still batch environments of their own. `RemoteBatch` holds its own buffers and returns slices borrowed from them, as `BatchEnv` does. It takes the spaces from an environment built on the client, so only `reset` and `step` use the network.
 
 The interface sits at the batch and not at `Environment`, because a call for one environment takes about 0.03 µs in-process and 56 µs over a local socket.
 
@@ -123,7 +119,7 @@ pub enum ConnectionError {
 }
 
 pub enum BatchSpecError {
-    Environment(EnvSpecError),
+    Environment(SettingError),
     Batch(BatchCreateError),
 }
 
@@ -133,7 +129,7 @@ pub enum OpenError {
 }
 ```
 
-`BatchError` covers `reset` and `step` only. The errors that `BatchEnv::new` returns today move to `BatchCreateError`, so that creating a batch in-process can never report a connection error. `EnvSpecError` wraps the error of the environment concerned, such as `GridWorldError`. All of these can be cloned and compared, but `BatchError` can no longer be copied, because a refusal carries text.
+`BatchError` covers `reset` and `step` only. The errors that `BatchEnv::new` returns today move to `BatchCreateError`, so that creating a batch in-process can never report a connection error. `SettingError` names the setting that is wrong and the rule it breaks. All of these can be cloned and compared, but `BatchError` can no longer be copied, because a refusal carries text.
 
 A mistake by the caller leaves the batch unchanged, in-process or remote. `RemoteBatch` checks the number and range of the actions before it sends them, using the same function as `BatchEnv`, so both give the same error. The server checks again, because it cannot trust its clients.
 
@@ -151,7 +147,7 @@ Each message is a four-byte length, a one-byte kind and a body. Numbers are litt
 | `Reset` | Optional seed | `Observations` | First observations |
 | `Step` | One action per environment | `Stepped` | Every field of `BatchStep`, including the final observations |
 
-Seeds and environment settings are sent as `u64`. Counts, indices, lengths and actions are `u32`, observations and rewards are `f32`, and flags are one byte. A value that does not fit its type is an error and is never cut short.
+Seeds and whole-number settings are sent as `u64`. Counts, indices, lengths and actions are `u32`. Observations, rewards and the other settings are `f32`, and flags are one byte. A value that does not fit its type is an error and is never cut short.
 
 The server can answer any request with `Failed`, which holds a code and a readable message and is always the last message on a connection. The codes are wrong version, unknown environment, invalid settings, batch too large, server full and invalid request. The client reports each one as `ConnectionError::Refused`. On some systems, a client that sends more before it reads the reply may see a lost connection instead. The Rust client never does this.
 
@@ -161,7 +157,7 @@ The receiver checks the kind and length of each message before it reserves memor
 
 Each message is built in one buffer and sent with one write, and both ends turn on `TCP_NODELAY`. Without this, a message sent in two parts took 86 ms for each exchange in a test, compared with 38 µs.
 
-The format is written by hand and adds no dependency. The main alternative is gRPC, which would give other languages a ready-made client, but it brings in an asynchronous runtime and generated code. Python uses the Rust client, so nothing planned needs that. The cost is that each new environment with settings needs a few lines to encode and decode them.
+The format is written by hand and adds no dependency. The main alternative is gRPC, which would give other languages a ready-made client, but it brings in an asynchronous runtime and generated code. Python uses the Rust client, so nothing planned needs that. The cost is that each new environment or setting needs a few lines to encode and decode it.
 
 ## Server behaviour
 
