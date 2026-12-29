@@ -86,6 +86,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             out.extend_from_slice(&(index as i64).to_ne_bytes());
         }
         write_floats(&mut out, step.final_observations.f32("state"));
+        write_floats(&mut out, step.final_returns);
+        for &length in step.final_lengths {
+            out.extend_from_slice(&i64::from(length).to_ne_bytes());
+        }
     }
     write_floats(&mut out, batch.reset(None)?.f32("state"));
     io::stdout().write_all(&out)?;

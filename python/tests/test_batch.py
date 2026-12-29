@@ -5,7 +5,7 @@ import threading
 import numpy as np
 import pytest
 from conftest import CHANGED_SETTINGS, SETTINGS, run_reference_program
-from rusty_gym import Batch
+from rusty_gym import Batch, EnvInfo, Space, environments
 
 ENVS = list(SETTINGS)
 MODES = ["same_step", "next_step"]
@@ -59,7 +59,7 @@ def run_reference(batch, count):
     results = [batch.reset(seed=42)]
     finished = 0
     for step_idx in range(600):
-        actions = (step_idx * 2 + step_idx // 7 + np.arange(count)) % batch.action_count
+        actions = (step_idx * 2 + step_idx // 7 + np.arange(count)) % batch.action_space.n
         step = batch.step(actions)
         results += [
             step.observations,
@@ -68,6 +68,8 @@ def run_reference(batch, count):
             step.truncated,
             step.final_indices,
             step.final_observations,
+            step.final_returns,
+            step.final_lengths,
         ]
         finished += len(step.final_indices)
     results.append(batch.reset())
@@ -103,7 +105,7 @@ def test_changed_setting_matches_rust(env, address):
 def test_every_environment_opens_with_no_settings(env, address):
     with Batch(env, 2, address=address) as batch:
         observations = batch.reset(seed=1)
-        assert observations.shape == (2, batch.observation_len)
+        assert observations.shape == (2, *batch.observation_space.shape)
         assert batch.settings
 
 
@@ -166,22 +168,57 @@ def test_arrays_have_the_documented_types():
     assert (step.truncated.dtype, step.truncated.shape) == (np.bool_, (3,))
     assert (step.final_indices.dtype, step.final_indices.shape) == (np.int64, (0,))
     assert (step.final_observations.dtype, step.final_observations.shape) == (np.float32, (0, 4))
+    assert (step.final_returns.dtype, step.final_returns.shape) == (np.float32, (0,))
+    assert (step.final_lengths.dtype, step.final_lengths.shape) == (np.int64, (0,))
 
 
 @pytest.mark.parametrize("autoreset", MODES)
 def test_properties_describe_the_batch(autoreset, address):
     batch = Batch("GridWorld", 7, address=address, autoreset=autoreset, **SETTINGS["GridWorld"])
+    assert batch.env == "GridWorld"
+    assert batch.env_version == 1
     assert batch.env_count == 7
-    assert batch.observation_len == 2
-    assert batch.action_count == 4
     assert batch.autoreset == autoreset
-    assert batch.observation_low.tolist() == [0.0, 0.0]
-    assert batch.observation_high.tolist() == [1.0, 1.0]
-    assert batch.observation_labels == ["x", "y"]
+
+    obs_space = batch.observation_space
+    assert isinstance(obs_space, Space)
+    assert obs_space.kind == "real"
+    assert obs_space.shape == (2,)
+    assert obs_space.dtype == np.dtype(np.float32)
+    assert obs_space.n is None
+    assert obs_space.low.dtype == np.float32
+    assert obs_space.high.dtype == np.float32
+    assert obs_space.low.tolist() == [0.0, 0.0]
+    assert obs_space.high.tolist() == [1.0, 1.0]
+    assert obs_space.labels == ["x", "y"]
+
+    action_space = batch.action_space
+    assert isinstance(action_space, Space)
+    assert action_space.kind == "discrete"
+    assert action_space.shape == ()
+    assert action_space.dtype == np.dtype(np.int64)
+    assert action_space.n == 4
+    assert action_space.low is None
+    assert action_space.high is None
+    assert action_space.labels == []
+
+    for removed in (
+        "observation_len",
+        "action_count",
+        "observation_low",
+        "observation_high",
+        "observation_labels",
+    ):
+        assert not hasattr(batch, removed)
+
     with pytest.raises(AttributeError):
         batch.autoreset = "same_step"
     with pytest.raises(AttributeError):
         batch.settings = {}
+    with pytest.raises(AttributeError):
+        batch.env = "CartPole"
+    with pytest.raises(AttributeError):
+        obs_space.kind = "byte"
 
 
 def test_same_step_is_the_default():
@@ -237,9 +274,13 @@ def test_returned_arrays_never_change():
     for array, copy in zip(kept, copies, strict=True):
         np.testing.assert_array_equal(array, copy)
 
-    # Changing a returned array must not reach the batch either.
-    batch.observation_low[:] = 9
-    assert not (batch.observation_low == 9).any()
+    # Changing a returned array or label list must not reach the batch either.
+    batch.observation_space.low[:] = 9
+    assert not (batch.observation_space.low == 9).any()
+    batch.observation_space.high[:] = 9
+    assert not (batch.observation_space.high == 9).any()
+    batch.observation_space.labels.append("extra")
+    assert "extra" not in batch.observation_space.labels
 
 
 @pytest.mark.parametrize(
@@ -500,3 +541,543 @@ def test_second_thread_is_refused(name, stalling_server):
     first.join()
     assert len(errors) == 1
     batch.close()
+
+
+def expected_mixed_obs(step: int, total: int, direction: int) -> dict[str, np.ndarray]:
+    base = (step * 16 + total) & 0xFF
+    image = ((base + np.arange(12, dtype=np.uint16)) & 0xFF).astype(np.uint8).reshape(2, 3, 2)
+    return {
+        "image": image,
+        "direction": np.int64(direction),
+        "state": np.array([min(float(step), 100.0), min(float(total), 200.0)], dtype=np.float32),
+    }
+
+
+def test_custom_spaces_cover_every_kind_and_bound_form(custom_address):
+    mixed = Batch("Mixed", 2, address=custom_address)
+    assert mixed.env == "Mixed"
+    assert mixed.env_version == 2
+    assert mixed.settings == {"max_steps": 4, "base_reward": 0.5}
+
+    obs_space = mixed.observation_space
+    assert isinstance(obs_space, dict)
+    assert list(obs_space) == ["image", "direction", "state"]
+
+    # Byte part with 3D shape and bounds given once.
+    image = obs_space["image"]
+    assert isinstance(image, Space)
+    assert image.kind == "byte"
+    assert image.shape == (2, 3, 2)
+    assert image.dtype == np.dtype(np.uint8)
+    assert image.n is None
+    assert image.low.dtype == np.uint8
+    assert image.high.dtype == np.uint8
+    np.testing.assert_array_equal(image.low, np.zeros((2, 3, 2), dtype=np.uint8))
+    np.testing.assert_array_equal(image.high, np.full((2, 3, 2), 255, dtype=np.uint8))
+    assert image.labels == []
+
+    # Discrete part.
+    direction = obs_space["direction"]
+    assert isinstance(direction, Space)
+    assert direction.kind == "discrete"
+    assert direction.shape == ()
+    assert direction.dtype == np.dtype(np.int64)
+    assert direction.n == 4
+    assert direction.low is None
+    assert direction.high is None
+    assert direction.labels == []
+
+    # Real part with bounds given for each value and labels.
+    state = obs_space["state"]
+    assert isinstance(state, Space)
+    assert state.kind == "real"
+    assert state.shape == (2,)
+    assert state.dtype == np.dtype(np.float32)
+    assert state.n is None
+    assert state.low.dtype == np.float32
+    assert state.high.dtype == np.float32
+    np.testing.assert_array_equal(state.low, np.array([-10.0, -5.0], dtype=np.float32))
+    np.testing.assert_array_equal(state.high, np.array([100.0, 200.0], dtype=np.float32))
+    assert state.labels == ["step", "total"]
+
+    # Mutating returned space dictionary, bounds or labels must not affect the batch.
+    obs_space.clear()
+    assert list(mixed.observation_space) == ["image", "direction", "state"]
+    image.low[...] = 7
+    assert (mixed.observation_space["image"].low == 0).all()
+    state.labels.append("extra")
+    assert mixed.observation_space["state"].labels == ["step", "total"]
+    with pytest.raises(AttributeError):
+        image.n = 2
+
+    # Continuous environment: single Real part with bounds given once and no labels,
+    # and Continuous action space with per-value bounds and labels.
+    cont = Batch("Continuous", 3, address=custom_address)
+    assert cont.env == "Continuous"
+    assert cont.env_version == 3
+    assert cont.settings == {"max_steps": 3, "reward_scale": 1.0}
+
+    cont_obs = cont.observation_space
+    assert isinstance(cont_obs, Space)
+    assert cont_obs.kind == "real"
+    assert cont_obs.shape == (2,)
+    assert cont_obs.dtype == np.dtype(np.float32)
+    assert cont_obs.n is None
+    np.testing.assert_array_equal(cont_obs.low, np.array([-100.0, -100.0], dtype=np.float32))
+    np.testing.assert_array_equal(cont_obs.high, np.array([100.0, 100.0], dtype=np.float32))
+    assert cont_obs.labels == []
+
+    cont_act = cont.action_space
+    assert isinstance(cont_act, Space)
+    assert cont_act.kind == "real"
+    assert cont_act.shape == (2,)
+    assert cont_act.dtype == np.dtype(np.float32)
+    assert cont_act.n is None
+    np.testing.assert_array_equal(cont_act.low, np.array([-1.0, -2.0], dtype=np.float32))
+    np.testing.assert_array_equal(cont_act.high, np.array([2.0, 3.0], dtype=np.float32))
+    assert cont_act.labels == ["x", "y"]
+
+
+@pytest.mark.parametrize("autoreset", MODES)
+def test_mixed_observations_in_reset_step_and_finals(autoreset, custom_address):
+    batch = Batch("Mixed", 2, address=custom_address, autoreset=autoreset)
+    initial = batch.reset(seed=1)
+    assert isinstance(initial, dict)
+    assert list(initial) == ["image", "direction", "state"]
+    assert (initial["image"].dtype, initial["image"].shape) == (np.uint8, (2, 2, 3, 2))
+    assert (initial["direction"].dtype, initial["direction"].shape) == (np.int64, (2,))
+    assert (initial["state"].dtype, initial["state"].shape) == (np.float32, (2, 2))
+
+    zero_obs = expected_mixed_obs(0, 0, 0)
+    for key in ("image", "direction", "state"):
+        for env_idx in range(2):
+            np.testing.assert_array_equal(initial[key][env_idx], zero_obs[key])
+
+    # Env 0 takes action 2 each step: terminates on step 3 (total 6 >= 5), return = 3 * 2.5 = 7.5.
+    # Env 1 takes action 0 each step: truncates on step 4 (max_steps = 4), return = 4 * 0.5 = 2.0.
+    actions = np.array([2, 0], dtype=np.int64)
+    step1 = batch.step(actions)
+    assert list(step1.observations) == ["image", "direction", "state"]
+    assert list(step1.final_observations) == ["image", "direction", "state"]
+    assert (step1.final_observations["image"].dtype, step1.final_observations["image"].shape) == (
+        np.uint8,
+        (0, 2, 3, 2),
+    )
+    assert (
+        step1.final_observations["direction"].dtype,
+        step1.final_observations["direction"].shape,
+    ) == (np.int64, (0,))
+    assert (step1.final_observations["state"].dtype, step1.final_observations["state"].shape) == (
+        np.float32,
+        (0, 2),
+    )
+    np.testing.assert_array_equal(step1.rewards, np.array([2.5, 0.5], dtype=np.float32))
+
+    # Step 2: neither finished.
+    step2 = batch.step(actions)
+    assert len(step2.final_indices) == 0
+
+    # Step 3: env 0 terminates at step=3, total=6, direction=(3+3+3)%4=1.
+    step3 = batch.step(actions)
+    np.testing.assert_array_equal(step3.terminated, np.array([True, False]))
+    np.testing.assert_array_equal(step3.truncated, np.array([False, False]))
+    np.testing.assert_array_equal(step3.final_indices, np.array([0], dtype=np.int64))
+    np.testing.assert_array_equal(step3.final_returns, np.array([7.5], dtype=np.float32))
+    np.testing.assert_array_equal(step3.final_lengths, np.array([3], dtype=np.int64))
+
+    env0_final = expected_mixed_obs(3, 6, 1)
+    env1_step3 = expected_mixed_obs(3, 0, 3)
+    for key in ("image", "direction", "state"):
+        np.testing.assert_array_equal(step3.final_observations[key][0], env0_final[key])
+        np.testing.assert_array_equal(step3.observations[key][1], env1_step3[key])
+        expected_env0_obs = zero_obs[key] if autoreset == "same_step" else env0_final[key]
+        np.testing.assert_array_equal(step3.observations[key][0], expected_env0_obs)
+
+    # Step 4: env 1 truncates at step=4, total=0, direction=0.
+    # In next_step mode, env 0 ignores its action and restarts with reward 0.
+    step4 = batch.step(actions)
+    np.testing.assert_array_equal(step4.terminated, np.array([False, False]))
+    np.testing.assert_array_equal(step4.truncated, np.array([False, True]))
+    np.testing.assert_array_equal(step4.final_indices, np.array([1], dtype=np.int64))
+    np.testing.assert_array_equal(step4.final_returns, np.array([2.0], dtype=np.float32))
+    np.testing.assert_array_equal(step4.final_lengths, np.array([4], dtype=np.int64))
+    expected_r0 = 2.5 if autoreset == "same_step" else 0.0
+    np.testing.assert_array_equal(step4.rewards, np.array([expected_r0, 0.5], dtype=np.float32))
+
+    env1_final = expected_mixed_obs(4, 0, 0)
+    env0_step4 = expected_mixed_obs(1, 2, 3) if autoreset == "same_step" else zero_obs
+    for key in ("image", "direction", "state"):
+        np.testing.assert_array_equal(step4.final_observations[key][0], env1_final[key])
+        np.testing.assert_array_equal(step4.observations[key][0], env0_step4[key])
+
+
+def test_stored_mixed_arrays_never_change(custom_address):
+    batch = Batch("Mixed", 2, address=custom_address)
+    first = batch.reset(seed=1)
+    actions = np.array([2, 0], dtype=np.int64)
+    batch.step(actions)
+    batch.step(actions)
+    step3 = batch.step(actions)
+
+    kept = [
+        first["image"],
+        first["direction"],
+        first["state"],
+        step3.observations["image"],
+        step3.observations["direction"],
+        step3.observations["state"],
+        step3.final_observations["image"],
+        step3.final_observations["direction"],
+        step3.final_observations["state"],
+        step3.final_returns,
+        step3.final_lengths,
+    ]
+    copies = [array.copy() for array in kept]
+
+    for _ in range(10):
+        latest = batch.step(np.array([1, 2], dtype=np.int64))
+    batch.reset(seed=2)
+
+    assert not np.array_equal(latest.observations["image"], copies[3])
+    for array, copy in zip(kept, copies, strict=True):
+        np.testing.assert_array_equal(array, copy)
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        np.array([[1.0, -1.0], [0.5, 2.0], [-1.0, 0.0]], dtype=np.float16),
+        np.array([[1.0, -1.0], [0.5, 2.0], [-1.0, 0.0]], dtype=np.float32),
+        np.array([[1.0, -1.0], [0.5, 2.0], [-1.0, 0.0]], dtype=np.float64),
+        np.array([[1.0, -1.0], [0.5, 2.0], [-1.0, 0.0]], dtype=np.longdouble),
+        np.array([[1.0, -1.0], [0.5, 2.0], [-1.0, 0.0]], dtype=">f4"),
+        np.array([[1.0, -1.0], [0.5, 2.0], [-1.0, 0.0]], dtype=">f8"),
+        np.asfortranarray(np.array([[1.0, -1.0], [0.5, 2.0], [-1.0, 0.0]], dtype=np.float32)),
+        np.asfortranarray(np.array([[1.0, -1.0], [0.5, 2.0], [-1.0, 0.0]], dtype=np.float64)),
+        np.array([[1.0, 0.5, -1.0], [-1.0, 2.0, 0.0]], dtype=np.float32).T,
+        np.array(
+            [
+                [1.0, 9.0, -1.0],
+                [9.0, 9.0, 9.0],
+                [0.5, 9.0, 2.0],
+                [9.0, 9.0, 9.0],
+                [-1.0, 9.0, 0.0],
+            ],
+            dtype=np.float64,
+        )[::2, ::2],
+        np.array([[-1.0, 0.0], [0.5, 2.0], [1.0, -1.0]], dtype=np.float32)[::-1],
+    ],
+    ids=[
+        "float16",
+        "float32",
+        "float64",
+        "longdouble",
+        "big-endian-f4",
+        "big-endian-f8",
+        "fortran-f32",
+        "fortran-f64",
+        "transposed",
+        "strided",
+        "reversed",
+    ],
+)
+def test_continuous_float_arrays_are_accepted(actions, custom_address):
+    batch = Batch("Continuous", 3, address=custom_address)
+    batch.reset(seed=1)
+    step = batch.step(actions)
+    expected = np.array([[1.0, -1.0], [0.5, 2.0], [-1.0, 0.0]], dtype=np.float32)
+    np.testing.assert_array_equal(step.observations, expected)
+    np.testing.assert_array_equal(
+        step.rewards, np.array([1.0 - 2.0, 0.5 + 4.0, -1.0], dtype=np.float32)
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        ">i4",
+        ">u8",
+    ],
+)
+def test_continuous_integer_arrays_are_accepted(dtype, custom_address):
+    batch = Batch("Continuous", 2, address=custom_address)
+    batch.reset(seed=1)
+    actions = np.array([[1, 2], [0, 3]], dtype=dtype)
+    step = batch.step(actions)
+    np.testing.assert_array_equal(step.observations, np.array([[1.0, 2.0], [0.0, 3.0]], np.float32))
+    np.testing.assert_array_equal(step.rewards, np.array([5.0, 6.0], dtype=np.float32))
+
+
+def test_continuous_out_of_bounds_finite_actions_are_clamped(custom_address):
+    batch = Batch("Continuous", 3, address=custom_address)
+    batch.reset(seed=1)
+    # Action bounds are low=[-1.0, -2.0], high=[2.0, 3.0].
+    f32_max = float(np.finfo(np.float32).max)
+    actions = np.array(
+        [[-5.0, 10.0], [100.0, -100.0], [f32_max, -f32_max]],
+        dtype=np.float64,
+    )
+    step = batch.step(actions)
+    expected = np.array([[-1.0, 3.0], [2.0, -2.0], [2.0, -2.0]], dtype=np.float32)
+    np.testing.assert_array_equal(step.observations, expected)
+    np.testing.assert_array_equal(step.rewards, np.array([5.0, -2.0, -2.0], dtype=np.float32))
+
+
+def _continuous_bad_action_cases():
+    cases = [
+        (np.array([[True, False], [False, True], [True, True]]), TypeError, "real or whole"),
+        (np.zeros((3, 2), dtype=np.complex64), TypeError, "real or whole"),
+        (np.zeros((3, 2), dtype=np.complex128), TypeError, "real or whole"),
+        (np.full((3, 2), "1.0"), TypeError, "real or whole"),
+        (np.full((3, 2), b"1"), TypeError, "real or whole"),
+        (np.zeros((3, 2), dtype=object), TypeError, "real or whole"),
+        ([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], TypeError, "NumPy array"),
+        (0.0, TypeError, "NumPy array"),
+        (None, TypeError, "NumPy array"),
+        (np.array(1.0), ValueError, r"\(3, 2\)"),
+        (np.zeros(3, dtype=np.float32), ValueError, r"\(3, 2\)"),
+        (np.zeros(6, dtype=np.float32), ValueError, r"\(3, 2\)"),
+        (np.zeros((3, 2, 1), dtype=np.float32), ValueError, r"\(3, 2\)"),
+        (np.zeros((2, 2), dtype=np.float32), ValueError, r"\(3, 2\)"),
+        (np.zeros((4, 2), dtype=np.float32), ValueError, r"\(3, 2\)"),
+        (np.zeros((3, 1), dtype=np.float32), ValueError, r"\(3, 2\)"),
+        (np.zeros((3, 3), dtype=np.float32), ValueError, r"\(3, 2\)"),
+        (np.zeros((2, 3), dtype=np.float32), ValueError, r"\(3, 2\)"),
+        (np.array([[0.0, np.nan], [0.0, 0.0], [0.0, 0.0]], dtype=np.float32), ValueError, "finite"),
+        (np.array([[0.0, 0.0], [np.inf, 0.0], [0.0, 0.0]], dtype=np.float32), ValueError, "finite"),
+        (
+            np.array([[0.0, 0.0], [0.0, 0.0], [0.0, -np.inf]], dtype=np.float16),
+            ValueError,
+            "finite",
+        ),
+        (np.array([[1e40, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=np.float64), ValueError, "finite"),
+        (np.array([[0.0, -1e40], [0.0, 0.0], [0.0, 0.0]], dtype=">f8"), ValueError, "finite"),
+        (
+            np.array([[0.0, 0.0], [np.finfo(np.float64).max, 0.0], [0.0, 0.0]], dtype=np.float64),
+            ValueError,
+            "finite",
+        ),
+    ]
+    if np.finfo(np.longdouble).max > np.finfo(np.float64).max:
+        overflow = np.zeros((3, 2), dtype=np.longdouble)
+        overflow[0, 1] = np.longdouble("1e400")
+        cases.append((overflow, ValueError, "finite"))
+    return cases
+
+
+@pytest.mark.parametrize(("actions", "error", "message"), _continuous_bad_action_cases())
+def test_bad_continuous_actions_change_nothing(actions, error, message, custom_address):
+    batch = Batch("Continuous", 3, address=custom_address)
+    untouched = Batch("Continuous", 3, address=custom_address)
+    batch.reset(seed=1)
+    untouched.reset(seed=1)
+
+    first_action = np.array([[0.5, 0.25], [1.0, -0.5], [-0.25, 1.0]], dtype=np.float32)
+    batch.step(first_action)
+    untouched.step(first_action)
+
+    with pytest.raises(error, match=message):
+        batch.step(actions)
+
+    next_action = np.array([[0.25, 0.5], [-0.5, 1.0], [0.75, -0.25]], dtype=np.float32)
+    actual = batch.step(next_action)
+    expected = untouched.step(next_action)
+    np.testing.assert_array_equal(actual.observations, expected.observations)
+    np.testing.assert_array_equal(actual.rewards, expected.rewards)
+
+
+@pytest.mark.parametrize("autoreset", MODES)
+@pytest.mark.parametrize("env", ENVS)
+def test_episode_totals_match_running_sums(env, autoreset, address):
+    count = 5
+    batch = Batch(env, count, address=address, autoreset=autoreset, **SETTINGS[env])
+    batch.reset(seed=9)
+
+    running_returns = np.zeros(count, dtype=np.float64)
+    running_lengths = np.zeros(count, dtype=np.int64)
+    skip = np.empty(0, dtype=np.int64)
+    finished_total = 0
+
+    for step_idx in range(500):
+        actions = (step_idx * 3 + np.arange(count)) % batch.action_space.n
+        step = batch.step(actions)
+        active = np.ones(count, dtype=bool)
+        active[skip] = False
+
+        running_returns[active] += step.rewards[active].astype(np.float64)
+        running_lengths[active] += 1
+
+        indices = step.final_indices
+        assert step.final_returns.dtype == np.float32
+        assert step.final_lengths.dtype == np.int64
+        np.testing.assert_array_equal(
+            step.final_returns, running_returns[indices].astype(np.float32)
+        )
+        np.testing.assert_array_equal(step.final_lengths, running_lengths[indices])
+
+        running_returns[indices] = 0.0
+        running_lengths[indices] = 0
+        finished_total += len(indices)
+        skip = indices if autoreset == "next_step" else np.empty(0, dtype=np.int64)
+
+    assert finished_total > count
+
+    # Reset discards unfinished episode totals.
+    batch.reset(seed=10)
+    running_returns.fill(0.0)
+    running_lengths.fill(0)
+    skip = np.empty(0, dtype=np.int64)
+    saw_finish = False
+    for step_idx in range(500):
+        actions = (step_idx + np.arange(count)) % batch.action_space.n
+        step = batch.step(actions)
+        active = np.ones(count, dtype=bool)
+        active[skip] = False
+        running_returns[active] += step.rewards[active].astype(np.float64)
+        running_lengths[active] += 1
+        indices = step.final_indices
+        np.testing.assert_array_equal(
+            step.final_returns, running_returns[indices].astype(np.float32)
+        )
+        np.testing.assert_array_equal(step.final_lengths, running_lengths[indices])
+        if len(indices):
+            saw_finish = True
+            break
+        skip = indices if autoreset == "next_step" else np.empty(0, dtype=np.int64)
+    assert saw_finish
+
+
+@pytest.mark.parametrize("autoreset", MODES)
+def test_continuous_episode_totals_match_running_sums(autoreset, custom_address):
+    count = 2
+    batch = Batch("Continuous", count, address=custom_address, autoreset=autoreset)
+    batch.reset(seed=1)
+
+    # Env 0 pushes x=2.0, y=1.0 -> terminates in 2 steps (pos x=4.0 >= 3.0), reward 4.0/step.
+    # Env 1 pushes x=0.5, y=-1.0 -> truncates in 3 steps, reward -1.5/step.
+    actions = np.array([[2.0, 1.0], [0.5, -1.0]], dtype=np.float32)
+    running_returns = np.zeros(count, dtype=np.float64)
+    running_lengths = np.zeros(count, dtype=np.int64)
+    skip = np.empty(0, dtype=np.int64)
+    finished = 0
+
+    for _ in range(12):
+        step = batch.step(actions)
+        active = np.ones(count, dtype=bool)
+        active[skip] = False
+        running_returns[active] += step.rewards[active].astype(np.float64)
+        running_lengths[active] += 1
+
+        indices = step.final_indices
+        np.testing.assert_array_equal(
+            step.final_returns, running_returns[indices].astype(np.float32)
+        )
+        np.testing.assert_array_equal(step.final_lengths, running_lengths[indices])
+        running_returns[indices] = 0.0
+        running_lengths[indices] = 0
+        finished += len(indices)
+        skip = indices if autoreset == "next_step" else np.empty(0, dtype=np.int64)
+
+    assert finished >= 6
+
+
+def test_environments_lists_builtins(address):
+    listed = environments(address=address)
+    assert list(listed) == ["CartPole", "GridWorld", "Pong"]
+    for name, info in listed.items():
+        assert isinstance(info, EnvInfo)
+        assert info.name == name
+        assert info.version == 1
+        assert info.settings == Batch(name, 1, address=address).settings
+        assert info.descriptions.keys() == info.settings.keys()
+        assert all(isinstance(desc, str) and desc for desc in info.descriptions.values())
+
+    assert "far corner" in listed["GridWorld"].descriptions["goal_pos"]
+
+    # EnvInfo is read-only and returns new dictionaries each time.
+    grid = listed["GridWorld"]
+    with pytest.raises(AttributeError):
+        grid.version = 2
+    settings_copy = grid.settings
+    settings_copy["max_steps"] = 999
+    assert grid.settings["max_steps"] != 999
+    desc_copy = grid.descriptions
+    desc_copy["max_steps"] = "changed"
+    assert grid.descriptions["max_steps"] != "changed"
+
+
+def test_environments_in_process_matches_server(start_server):
+    _, server_address = start_server()
+    assert environments() == environments(address=server_address)
+
+
+def test_environments_lists_custom_server(custom_address):
+    listed = environments(address=custom_address)
+    assert list(listed) == ["Continuous", "Mixed"]
+
+    mixed = listed["Mixed"]
+    assert mixed.name == "Mixed"
+    assert mixed.version == 2
+    assert mixed.settings == {"max_steps": 4, "base_reward": 0.5}
+    assert mixed.descriptions == {
+        "max_steps": "Steps before an episode ends.",
+        "base_reward": "Reward added on every step.",
+    }
+
+    cont = listed["Continuous"]
+    assert cont.name == "Continuous"
+    assert cont.version == 3
+    assert cont.settings == {"max_steps": 3, "reward_scale": 1.0}
+    assert cont.descriptions == {
+        "max_steps": "Steps before an episode ends.",
+        "reward_scale": "Multiplier applied to each step's reward.",
+    }
+
+
+def test_environments_errors_and_gil_release():
+    with pytest.raises(ValueError, match="timeout is -1"):
+        environments(timeout=-1.0)
+    with pytest.raises(ValueError, match="timeout is NaN"):
+        environments(timeout=float("nan"))
+
+    # Stalling listener accepts the connection and never replies, verifying timeout and GIL release.
+    accepted = threading.Event()
+    release = threading.Event()
+    listener = socket.create_server(("127.0.0.1", 0))
+    addr = f"127.0.0.1:{listener.getsockname()[1]}"
+
+    def stall():
+        conn, _ = listener.accept()
+        with listener, conn:
+            accepted.set()
+            release.wait(timeout=10)
+
+    server_thread = threading.Thread(target=stall)
+    server_thread.start()
+
+    errors = []
+
+    def call_environments():
+        try:
+            environments(address=addr, timeout=0.3)
+        except ConnectionError as err:
+            errors.append(err)
+
+    client_thread = threading.Thread(target=call_environments)
+    client_thread.start()
+    # This thread only runs while `environments` has released the interpreter.
+    assert accepted.wait(timeout=5)
+    client_thread.join(timeout=5)
+    release.set()
+    server_thread.join(timeout=5)
+
+    assert len(errors) == 1
+    assert "timed out" in str(errors[0])

@@ -21,7 +21,7 @@ CHANGED_SETTINGS = {
 
 @cache
 def programs() -> dict[str, str]:
-    """Builds the server and the reference program, and returns the path of each by name.
+    """Builds the servers and the reference program, and returns the path of each by name.
 
     They use the release profile, as the package does, because results are only sure to repeat
     exactly within one build. Tests start them directly, because on Windows `cargo run` stays
@@ -29,7 +29,14 @@ def programs() -> dict[str, str]:
     """
     command = [CARGO, "build", "--quiet", "--release", "--message-format", "json"]
     command += ["--manifest-path", str(ROOT / "Cargo.toml")]
-    command += ["--bin", "rusty-gym", "--example", "python_reference"]
+    command += [
+        "--bin",
+        "rusty-gym",
+        "--example",
+        "python_reference",
+        "--example",
+        "python_custom_server",
+    ]
     output = subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
     messages = [json.loads(line) for line in output.splitlines()]
     return {
@@ -50,8 +57,8 @@ def start_server():
     """Returns a function that starts a server and returns its process and address."""
     servers = []
 
-    def start() -> tuple[subprocess.Popen[str], str]:
-        command = [programs()["rusty-gym"], "127.0.0.1:0"]
+    def start(program: str = "rusty-gym") -> tuple[subprocess.Popen[str], str]:
+        command = [programs()[program], "127.0.0.1:0"]
         server = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
         servers.append(server)
         address = server.stdout.readline().split()[-1]
@@ -61,6 +68,12 @@ def start_server():
     for server in servers:
         server.kill()
         server.communicate()
+
+
+@pytest.fixture
+def custom_address(start_server):
+    """Starts the custom-environment server and returns its address."""
+    return start_server("python_custom_server")[1]
 
 
 @pytest.fixture(params=["in-process", "server"])
