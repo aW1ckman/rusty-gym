@@ -243,7 +243,18 @@ fn test_custom_environment_matches_across_all_four_paths_and_lists_info() {
     // Listing from the server includes built-ins and MiniMaze with resolved defaults and docs.
     let remote_envs = environments(&remote_loc).unwrap();
     let names: Vec<&str> = remote_envs.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, vec!["CartPole", "GridWorld", "MiniMaze", "Pong"]);
+    assert_eq!(
+        names,
+        vec![
+            "CartPole",
+            "GridWorld",
+            "MiniGridDoorKey",
+            "MiniGridEmpty",
+            "MiniMaze",
+            "Pendulum",
+            "Pong",
+        ]
+    );
 
     let mini_info = remote_envs
         .iter()
@@ -304,7 +315,17 @@ fn test_custom_environment_matches_across_all_four_paths_and_lists_info() {
         .into_iter()
         .map(|e| e.name)
         .collect();
-    assert_eq!(builtin_names, vec!["CartPole", "GridWorld", "Pong"]);
+    assert_eq!(
+        builtin_names,
+        vec![
+            "CartPole",
+            "GridWorld",
+            "MiniGridDoorKey",
+            "MiniGridEmpty",
+            "Pendulum",
+            "Pong",
+        ]
+    );
 
     // Local registry for opening by name in-process.
     let mut local_registry = Registry::new();
