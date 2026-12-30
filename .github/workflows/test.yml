@@ -2,7 +2,8 @@ name: Test
 
 on:
   push:
-    branches: [main]
+    # Urgent fixes start from an older release, on a branch such as release/0.1.
+    branches: [main, "release/**"]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:

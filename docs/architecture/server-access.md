@@ -262,7 +262,7 @@ The message version rises to 7. The marker, the version and the layout of `Faile
 
 One rule has to change with this. A client that receives a refusal code it does not know reports an invalid reply and drops the message, so an older client cannot always read why it was refused. `RefusalCode` should gain a case for unknown codes that keeps the message. This is cheap now and impossible for clients that are already published.
 
-Login also makes the exact match of versions harder to live with, because owners and users are now different people who upgrade at different times. The design of the ready-built packages has to settle that.
+Login also makes the exact match of versions harder to live with, because owners and users are now different people who upgrade at different times. [The packages design](packages.md#versions-of-client-and-server) settles that.
 
 ## Options of the server program
 

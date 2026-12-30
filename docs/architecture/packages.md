@@ -1,6 +1,6 @@
 # Ready-built Python packages
 
-Status: proposed. Nothing here is built yet.
+Status: built, except for the first release. [Not checked yet](#not-checked-yet) lists what only that can show.
 
 `pip install rusty-gym` will install a ready-built package in seconds, without Rust or a C compiler. It includes the server. The same release goes to crates.io under the same number, and the Rust library does not change for it.
 
@@ -38,7 +38,7 @@ flowchart LR
 
 | Part | File | Purpose |
 |---|---|---|
-| Release workflow | `.github/workflows/release.yml` | Builds, tests and publishes a tagged version |
+| Release workflow | `.github/workflows/release.yml`, `.github/release/` | Builds, tests and publishes a tagged version |
 | Weekly check | `.github/workflows/weekly.yml` | Finds faults that appear without a change here |
 | Comparison with released versions | `compat/` | Checks that old and new versions work together, and compares their speed |
 | Server command | `src/program.rs`, `python/py/rusty_gym/_server.py` | Run the server program from Rust or from Python |
@@ -100,19 +100,19 @@ A separate package for the server would need neither NumPy nor Python's extra me
 
 A pushed tag such as `v0.1.1` starts the release workflow.
 
-1. It checks that the tag, the version in `Cargo.toml` and the newest entry in the changelog agree.
-2. It builds the files on the three systems, and collects the licence texts.
-3. It installs each file on a clean machine with the oldest and the newest Python, without Rust, and runs the Python tests and the server command.
+1. It checks that the tag, the version in `Cargo.toml` and the newest entry in the changelog agree, and that breaking changes come with a new `y`.
+2. It collects the licence texts and builds the files on the three systems.
+3. It installs each file into an empty environment with the oldest and the newest Python, where nothing may be built, and runs all Python tests on it. They include the server command. Each system builds and tests on one machine, because macOS machines are hard to get.
 4. It waits for the owner to approve in GitHub.
 5. It publishes to PyPI and to crates.io, in two separate jobs.
 
-A tag for a trial, such as `v0.1.1-rc.1`, goes to TestPyPI only and never to crates.io.
+A tag for a trial, such as `v0.1.1-rc.1`, goes to TestPyPI only and never to crates.io. A pull request that changes the packages or their dependencies runs the same builds and tests, and publishes nothing.
 
 Both sites trust this one workflow by name, so no password or token is stored anywhere. Only the publishing jobs get that permission. They upload files that earlier jobs built and tested, and compile nothing, so no code from a dependency runs beside it.
 
 Neither site lets anyone replace a published version. If one job fails, the owner runs only that job again. If a published file turns out to be faulty, the owner withdraws it and releases the next `z`. A macOS machine sometimes never arrives. The workflow then stops before anything is published, and the owner runs the missing job again.
 
-`main` may hold breaking changes when an urgent fix is needed. The fix then starts from the last tag, on a branch such as `release/0.1`, and is released from there. Fixes for the Python package alone also publish a new crate, because the two share a number.
+`main` may hold breaking changes when an urgent fix is needed. The fix then starts from the last tag, on a branch such as `release/0.1`, which GitHub tests like `main`, and is released from there. Fixes for the Python package alone also publish a new crate, because the two share a number.
 
 The first Python release will be 0.1.1, since everything after 0.1.0 has been an addition so far.
 
@@ -127,7 +127,7 @@ GitHub sends an email when the job fails. A fault in the TLS library then needs 
 
 ## Licences of what is inside
 
-The compiled module contains about 40 other libraries, whose licences ask that their text goes along. The workflow collects these texts with `cargo about` into `THIRD-PARTY-LICENSES.md`, which was 56 KB in a trial, and each ready-built file carries it. The build stops at a licence that is not on the accepted list. A build from source has no such file and does not need one, because it passes nothing on.
+The compiled module contains about 40 other libraries, whose licences ask that their text goes along. The workflow collects these texts with `cargo about` into `THIRD-PARTY-LICENSES.md`, which is about 100 KB, and each ready-built file carries it. The build stops at a licence that is not on the accepted list. A build from source has no such file and does not need one, because it passes nothing on.
 
 ## Keeping the Rust library fast
 
@@ -140,9 +140,9 @@ The same program runs in the ordinary tests without the timing. It connects each
 
 ## Changes to the other designs
 
-- [Server](server.md) says that client and server must be upgraded together. It will give the promise above instead, and the new text of the refusal.
-- [Python](python.md) leaves out ready-built packages and starting a server. Both move into this design, and its section on installing changes.
-- [Access](server-access.md) says that the packages have to settle the match of versions, and asks for an automatic check of dependencies. Both are answered here.
+- [Server](server.md) said that client and server must be upgraded together. It gives the promise above instead.
+- [Python](python.md) left out ready-built packages and starting a server, and points here now.
+- [Access](server-access.md) left the match of versions to this design, and asked for an automatic check of dependencies before a public server opens. The weekly check is that.
 
 ## Steps
 
@@ -152,15 +152,22 @@ The same program runs in the ordinary tests without the timing. It connects each
 4. Add the release workflow, and try it on TestPyPI.
 5. Update the README and the designs, and release 0.1.1.
 
-The owner has to register the workflow on PyPI, TestPyPI and crates.io, and to add a protected environment to the GitHub repository. Each is a short form, and step 4 will list the exact values.
+The owner sets up the following once.
+
+| Where | What |
+|---|---|
+| GitHub, environments | `release`, with the owner as required reviewer and only tags `v*` allowed. `trial`, with only tags `v*` allowed |
+| PyPI, pending publisher | Project `rusty-gym`, owner `aW1ckman`, repository `rusty-gym`, workflow `release.yml`, environment `release` |
+| TestPyPI, pending publisher | The same with environment `trial` |
+| crates.io, settings of `rusty-gym`, trusted publishing | Owner `aW1ckman`, repository `rusty-gym`, workflow `release.yml`, environment `release` |
 
 ## Not checked yet
 
-- The Windows and macOS builds with `abi3`
+- The Windows and macOS builds with `abi3`, and the build in the official image for old Linux systems
 - Ctrl-C for the Python command on Windows
 - Publishing itself, which step 4 tries on TestPyPI
 
-A build for glibc 2.28 worked on the development machine, using Zig as the C compiler. The workflow may use the official build image for old Linux systems instead.
+A build for glibc 2.28 with Zig as the C compiler passed all Python tests on the development machine.
 
 ## Room for later changes
 

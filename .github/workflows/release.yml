@@ -1,0 +1,178 @@
+# Builds and tests the packages. A tag such as v0.1.1 then publishes them to PyPI and crates.io,
+# once the owner approves. A tag such as v0.1.1-rc.1 is a trial, and goes to TestPyPI only.
+# docs/architecture/packages.md holds the design.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Tries the builds when something that they depend on changes. Publishes nothing.
+  pull_request:
+    paths:
+      - .github/release/**
+      - .github/workflows/release.yml
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - pyproject.toml
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Version, crate and licences
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: github.ref_type == 'tag'
+        run: python3 .github/release/check.py "$GITHUB_REF_NAME"
+      - run: cargo publish --dry-run --locked
+      - run: cargo install cargo-about --version 0.9.3 --locked --features cli
+      - run: >-
+          cargo about generate --fail --manifest-path python/Cargo.toml
+          --config .github/release/about.toml .github/release/about.hbs
+          --output-file THIRD-PARTY-LICENSES.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licences
+          path: THIRD-PARTY-LICENSES.md
+          if-no-files-found: error
+
+  # Building and testing share a machine, because macOS machines are hard to get.
+  package:
+    name: Package for ${{ matrix.os }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licences
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: v1.17.3
+          # Only Linux reads this. It decides how old a system may be.
+          manylinux: "2_28"
+          args: --release --locked --out dist
+      - name: Test the package on the oldest and the newest Python
+        run: |
+          for python in 3.11 3.14; do
+            uv venv --python "$python" "../python-$python"
+            export VIRTUAL_ENV="$PWD/../python-$python"
+            # A ready-built file must install without building anything.
+            uv pip install --only-binary :all: dist/*.whl "gymnasium>=1.1" "numba>=0.61" "pytest>=8"
+            uv run --active --no-project pytest python/tests
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.os }}
+          path: dist
+          if-no-files-found: error
+
+  source:
+    name: Source package
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: v1.17.3
+          command: sdist
+          args: --out dist
+      - name: Build and use it
+        run: |
+          uv venv --python 3.11 ../source
+          uv pip install --python ../source dist/*.tar.gz
+          ../source/bin/python -c "from rusty_gym import Batch; Batch('CartPole', 4).reset(seed=1)"
+          ../source/bin/rusty-gym --help
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-source
+          path: dist
+          if-no-files-found: error
+
+  trial:
+    name: Publish to TestPyPI
+    if: github.ref_type == 'tag' && contains(github.ref_name, '-')
+    needs: [package, source]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: trial
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  # The environment "release" waits for the owner. The two jobs are apart, so that one can run again
+  # if it fails after the other has published.
+  pypi:
+    name: Publish to PyPI
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: [package, source]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          # Lets the job run again after it has uploaded some of the files.
+          skip-existing: true
+
+  crates-io:
+    name: Publish to crates.io
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: [package, source]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      # The first job built the same crate. Building it here would run other people's build scripts
+      # next to the token.
+      - run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
