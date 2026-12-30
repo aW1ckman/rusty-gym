@@ -13,6 +13,9 @@ license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 requires-python = ">=3.11"
 dependencies = ["numpy>=2"]
 
+[project.scripts]
+rusty-gym = "rusty_gym._server:main"
+
 [project.optional-dependencies]
 gymnasium = ["gymnasium>=1.1"]
 numba = ["numba>=0.61"]

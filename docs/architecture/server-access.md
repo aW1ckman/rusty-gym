@@ -67,7 +67,7 @@ flowchart LR
 | Watching files | `src/remote/watch.rs` | Acts on a changed file once two readings agree, private to the crate |
 | `Connection` | `src/remote/connection.rs` | Sends and receives over TCP or TLS |
 | `Login`, `LoggedIn` | `src/remote/protocol/` | The new messages |
-| `add-user`, `remove-user` | `src/main.rs` | Edit the users file |
+| `add-user`, `remove-user` | `src/program.rs` | Edit the users file |
 
 A build without the feature `tls` replaces `users.rs` and `tls.rs` with small files that only return an error, so the rest of the code is written once.
 

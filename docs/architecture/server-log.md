@@ -46,7 +46,7 @@ flowchart LR
 |---|---|---|
 | `Log` | `src/remote/log.rs` | Turns events into lines, applies the allowances and owns the log thread. Private to the crate |
 | `LogConfig`, `LogTarget` | `src/remote/server.rs` | Say where the log goes and whether it holds addresses |
-| `--log` and two more options | `src/main.rs` | The same for the server program |
+| `--log` and two more options | `src/program.rs` | The same for the server program |
 
 The log needs no new dependency and works in a build without the feature `tls`.
 

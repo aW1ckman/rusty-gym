@@ -15,7 +15,8 @@ doctest = false
 
 [dependencies]
 numpy = "0.30"
-pyo3 = "0.30"
+# One build works on every Python from this version on.
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
 rand = "0.10.5"
 rusty-gym = { path = "..", default-features = false, features = ["tls"] }
 

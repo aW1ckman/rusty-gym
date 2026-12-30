@@ -92,6 +92,7 @@ def environments(
     tls: bool | str | os.PathLike[str] = False,
     token: Token | None = None,
 ) -> dict[str, EnvInfo]: ...
+def run_program(args: Sequence[str]) -> bool: ...
 
 @final
 class Batch:

@@ -57,7 +57,7 @@ flowchart LR
 | `RemoteBatch` | `src/remote/client.rs` | Implements `Batch` over a connection, private to the crate |
 | `Server`, `ServerConfig` | `src/remote/server.rs` | Accepts connections and runs one batch for each |
 | `LogConfig`, `LogTarget` | `src/remote/server.rs` | Say where [the log](server-log.md) goes |
-| Server binary | `src/main.rs` | Reads the address and options, and starts `Server` |
+| Server program | `src/program.rs` | Reads the address and options, and starts `Server` |
 
 ## Shared interface
 
