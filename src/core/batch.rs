@@ -185,6 +185,7 @@ pub enum ConnectionError {
     TimedOut,
     Refused { code: RefusalCode, message: String },
     InvalidReply,
+    Insecure { message: String },
 }
 
 impl fmt::Display for ConnectionError {
@@ -215,6 +216,7 @@ impl fmt::Display for ConnectionError {
                     "server sent an invalid reply; check that client and server match and open a new batch"
                 )
             }
+            ConnectionError::Insecure { message } => write!(f, "{message}"),
         }
     }
 }
@@ -303,6 +305,10 @@ pub enum RefusalCode {
     WrongSettingType,
     WrongEnvironmentVersion,
     Idle,
+    LoginRequired,
+    LoginRefused,
+    UserLimit,
+    Unknown(u32),
 }
 
 /// Validates environment 0's spaces and checks that they match `E::Action` and `E::Observation`.

@@ -2,6 +2,7 @@ use std::{
     convert::Infallible,
     io,
     net::{SocketAddr, TcpListener, TcpStream},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -19,13 +20,20 @@ use crate::envs::{
     spec::{BatchSpecError, PreparedBatch},
 };
 use crate::remote::{
-    connection::{Connection, ReceiveError},
+    connection::{Connection, Deadline, ReceiveError},
+    is_loopback,
     protocol::{
-        ActionBuffer, BatchShape, HEADER_LEN, MessageError, MessageKind, OpenedReply, Refusal,
-        decode_list, decode_open, decode_reset, decode_step, encode_failed, encode_listing,
-        encode_observations, encode_opened, encode_stepped,
+        ActionBuffer, BatchShape, HEADER_LEN, MessageError, MessageKind, OpenRequest, OpenedReply,
+        Refusal, check_version, decode_list, decode_login, decode_open, decode_reset, decode_step,
+        encode_failed, encode_listing, encode_logged_in, encode_observations, encode_opened,
+        encode_stepped,
     },
+    users::{User, Users},
 };
+
+// Strangers may hold a connection for this long, so it is shorter than the usual time limit.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Settings and resource limits for a [`Server`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +46,7 @@ pub struct ServerConfig {
     pub max_memory: u64,
     pub timeout: Duration,
     pub idle_timeout: Option<Duration>,
+    pub users: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -51,6 +60,7 @@ impl Default for ServerConfig {
             max_memory: 4 * 1024 * 1024 * 1024,
             timeout: Duration::from_secs(30),
             idle_timeout: Some(Duration::from_secs(3600)),
+            users: None,
         }
     }
 }
@@ -104,6 +114,15 @@ impl Drop for BudgetGuard {
     }
 }
 
+/// Who may use the server. Without a list of users, everyone who can reach it may.
+#[derive(Clone)]
+struct Access {
+    users: Option<Arc<Users>>,
+    login_timeout: Duration,
+    /// How often the list is read again, and an idle connection looks whether its user is gone.
+    refresh_interval: Duration,
+}
+
 /// TCP server that runs one batch per client connection from a [`Registry`].
 pub struct Server {
     listener: TcpListener,
@@ -112,13 +131,17 @@ pub struct Server {
     connections: Arc<Budget>,
     batches: Arc<Budget>,
     memory: Arc<Budget>,
+    access: Access,
 }
 
 impl Server {
     /// Binds a server to `config.address` serving the environments in `registry`, without
     /// starting to accept connections.
-    /// Fails with [`io::ErrorKind::InvalidInput`] if `config.timeout` is zero or
-    /// `config.idle_timeout` is `Some` of zero, or with any error from binding the TCP listener.
+    /// Fails with [`io::ErrorKind::InvalidInput`] if `config.timeout` is zero,
+    /// `config.idle_timeout` is `Some` of zero, the users file is invalid, or `config.users` is
+    /// set on a non-loopback address without encryption. Fails with
+    /// [`io::ErrorKind::Unsupported`] if `config.users` is set without the `tls` feature, or with
+    /// any I/O error from reading the users file or binding the TCP listener.
     pub fn bind(config: ServerConfig, registry: Registry) -> io::Result<Self> {
         if config.timeout.is_zero() {
             return Err(io::Error::new(
@@ -133,7 +156,24 @@ impl Server {
             ));
         }
 
+        let users = match &config.users {
+            Some(path) => {
+                let users = Users::load(path.clone())
+                    .map_err(|err| io::Error::new(err.io_kind(), err.to_string()))?;
+                Some(Arc::new(users))
+            }
+            None => None,
+        };
+
         let listener = TcpListener::bind(&config.address)?;
+
+        if users.is_some() && !is_loopback(listener.local_addr()?.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server with users cannot bind to a non-loopback address without encryption; bind to a loopback address such as 127.0.0.1:7450",
+            ));
+        }
+
         let connections = Arc::new(Budget::new(config.max_connections as u64));
         let batches = Arc::new(Budget::new(config.max_batches as u64));
         let memory = Arc::new(Budget::new(config.max_memory));
@@ -145,6 +185,11 @@ impl Server {
             connections,
             batches,
             memory,
+            access: Access {
+                users,
+                login_timeout: LOGIN_TIMEOUT,
+                refresh_interval: REFRESH_INTERVAL,
+            },
         })
     }
 
@@ -155,7 +200,22 @@ impl Server {
     }
 
     /// Accepts connections indefinitely, serving one batch per connection on its own thread.
+    /// Panics if there is a list of users and the thread that reads it again cannot start.
     pub fn run(self) -> ! {
+        if let Some(users) = self.access.users.clone() {
+            let interval = self.access.refresh_interval;
+            // Without this thread, nobody's access could be withdrawn.
+            thread::Builder::new()
+                .name("rusty-gym-users".to_string())
+                .spawn(move || {
+                    loop {
+                        thread::sleep(interval);
+                        users.refresh();
+                    }
+                })
+                .expect("the system can start a thread to watch the list of users");
+        }
+
         loop {
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
@@ -176,12 +236,13 @@ impl Server {
             let registry = Arc::clone(&self.registry);
             let batches = Arc::clone(&self.batches);
             let memory = Arc::clone(&self.memory);
+            let access = self.access.clone();
 
             let _ = thread::Builder::new()
                 .name("rusty-gym-conn".to_string())
                 .spawn(move || {
                     let _conn_slot = conn_slot;
-                    serve_connection(stream, &config, &registry, &batches, &memory);
+                    serve_connection(stream, &config, &registry, &batches, &memory, &access);
                 });
         }
     }
@@ -262,6 +323,7 @@ fn serve_connection(
     registry: &Registry,
     batches: &Arc<Budget>,
     memory: &Arc<Budget>,
+    access: &Access,
 ) {
     if enable_keepalive(&stream).is_err() {
         return;
@@ -269,7 +331,7 @@ fn serve_connection(
     let Ok(mut conn) = Connection::new(stream, config.timeout) else {
         return;
     };
-    let Err(ending) = serve_batch(&mut conn, config, registry, batches, memory);
+    let Err(ending) = serve_batch(&mut conn, config, registry, batches, memory, access);
     if let Ending::Refused(refusal) = ending {
         let mut wire_out = Vec::new();
         encode_failed(&refusal, &mut wire_out);
@@ -285,37 +347,130 @@ fn batch_memory_needed(prepared: &dyn PreparedBatch, shape: &BatchShape) -> u64 
     prepared.memory(shape.env_count()).saturating_add(buffers)
 }
 
+/// Waits for a valid `Login` if the server has a list of users, and returns the user.
+fn log_in(
+    conn: &mut Connection,
+    config: &ServerConfig,
+    access: &Access,
+) -> Result<Option<Arc<User>>, Ending> {
+    let Some(users) = &access.users else {
+        return Ok(None);
+    };
+    let deadline = Deadline::from_timeout(config.timeout.min(access.login_timeout));
+    let allowed = [MessageKind::Login, MessageKind::List, MessageKind::Open];
+    let mut body = Vec::new();
+    if conn.receive_by(&allowed, None, &mut body, &deadline)? != MessageKind::Login {
+        check_version(&body)?;
+        return Err(Ending::refused(
+            RefusalCode::LoginRequired,
+            "login required; connect with a token",
+        ));
+    }
+    let Some(user) = users.find(decode_login(&body)?) else {
+        return Err(Ending::refused(
+            RefusalCode::LoginRefused,
+            "login refused; check your token",
+        ));
+    };
+    let mut out = Vec::new();
+    encode_logged_in(&mut out);
+    conn.send_by(&out, &deadline)?;
+    Ok(Some(user))
+}
+
+fn check_not_removed(user: Option<&User>) -> Result<(), Ending> {
+    if user.is_some_and(User::is_removed) {
+        return Err(Ending::refused(
+            RefusalCode::LoginRefused,
+            "access was withdrawn; ask the server owner for a new token",
+        ));
+    }
+    Ok(())
+}
+
+/// Answers every `List` until an `Open` arrives, all within one time limit.
+fn receive_open(
+    conn: &mut Connection,
+    registry: &Registry,
+    user: Option<&User>,
+) -> Result<OpenRequest, Ending> {
+    let deadline = conn.deadline();
+    let mut body = Vec::new();
+    let mut out = Vec::new();
+    let allowed = [MessageKind::List, MessageKind::Open, MessageKind::Login];
+    loop {
+        let kind = conn.receive_by(&allowed, None, &mut body, &deadline)?;
+        check_not_removed(user)?;
+        match kind {
+            MessageKind::List => {
+                decode_list(&body)?;
+                encode_listing(&registry.environments(), &mut out)?;
+                conn.send_by(&out, &deadline)?;
+            }
+            MessageKind::Open => return Ok(decode_open(&body)?),
+            MessageKind::Login => {
+                check_version(&body)?;
+                return Err(Ending::refused(
+                    RefusalCode::InvalidRequest,
+                    if user.is_some() {
+                        "already logged in; send Login only once"
+                    } else {
+                        "this server has no list of users; connect without a token"
+                    },
+                ));
+            }
+            _ => unreachable!("receive only returns allowed kinds"),
+        }
+    }
+}
+
+/// Waits for the first byte of the next request, for at most `idle_timeout`.
+fn wait_for_next_request(
+    conn: &mut Connection,
+    idle_timeout: Option<Duration>,
+    access: &Access,
+    user: Option<&User>,
+) -> Result<(), Ending> {
+    let deadline = idle_timeout.map_or(Deadline::None, Deadline::from_timeout);
+    loop {
+        check_not_removed(user)?;
+        let left = match deadline.remaining() {
+            Ok(left) => left,
+            Err(_) => {
+                let waited = idle_timeout.unwrap_or_default();
+                return Err(Ending::refused(
+                    RefusalCode::Idle,
+                    format!(
+                        "batch waited {waited:?} without a request; open a new batch, or raise the idle limit of the server"
+                    ),
+                ));
+            }
+        };
+        // Only a user can be removed, so only then is there a reason to stop waiting early.
+        let limit = match user {
+            Some(_) => Some(left.map_or(access.refresh_interval, |left| {
+                left.min(access.refresh_interval)
+            })),
+            None => left,
+        };
+        match conn.wait_for_message(limit) {
+            Err(ConnectionError::TimedOut) => continue,
+            result => return Ok(result?),
+        }
+    }
+}
+
 fn serve_batch(
     conn: &mut Connection,
     config: &ServerConfig,
     registry: &Registry,
     batches: &Arc<Budget>,
     memory: &Arc<Budget>,
+    access: &Access,
 ) -> Result<Infallible, Ending> {
-    let open_deadline = conn.deadline();
-    let mut open_body = Vec::new();
-    let mut pre_open_out = Vec::new();
-    let req = loop {
-        match conn.receive_by(
-            &[MessageKind::List, MessageKind::Open],
-            None,
-            &mut open_body,
-            &open_deadline,
-        )? {
-            MessageKind::List => {
-                decode_list(&open_body)?;
-                let envs = registry.environments();
-                encode_listing(&envs, &mut pre_open_out)?;
-                conn.send_by(&pre_open_out, &open_deadline)?;
-            }
-            MessageKind::Open => {
-                break decode_open(&open_body)?;
-            }
-            _ => unreachable!("receive only returns allowed kinds"),
-        }
-    };
-    drop(open_body);
-    drop(pre_open_out);
+    let user = log_in(conn, config, access)?;
+    let user = user.as_deref();
+    let req = receive_open(conn, registry, user)?;
 
     let env_version = registry.version_of(&req.name)?;
     if let Some(expected) = req.env_version
@@ -396,21 +551,10 @@ fn serve_batch(
     let mut wire_out = Vec::with_capacity(HEADER_LEN + shape.largest_reply());
     let mut actions = ActionBuffer::new(&shape);
     loop {
-        match conn.wait_for_message(config.idle_timeout) {
-            Ok(()) => {}
-            Err(ConnectionError::TimedOut) => {
-                let waited = config.idle_timeout.unwrap_or_default();
-                return Err(Ending::refused(
-                    RefusalCode::Idle,
-                    format!(
-                        "batch waited {waited:?} without a request; open a new batch, or raise the idle limit of the server"
-                    ),
-                ));
-            }
-            Err(err) => return Err(err.into()),
-        }
+        wait_for_next_request(conn, config.idle_timeout, access, user)?;
         let allowed = [MessageKind::Reset, MessageKind::Step];
-        if conn.receive(&allowed, Some(&shape), &mut wire_in)? == MessageKind::Reset {
+        let kind = conn.receive(&allowed, Some(&shape), &mut wire_in)?;
+        if kind == MessageKind::Reset {
             let seed = decode_reset(&wire_in)?;
             encode_observations(batch.reset(seed)?, &mut wire_out);
         } else {
@@ -461,11 +605,11 @@ mod tests {
         spec::{BatchSpec, EnvConfig},
     };
     use crate::remote::{
-        client::{RemoteBatch, RemoteConfig, list_environments},
+        client::{RemoteBatch, RemoteConfig, Token, list_environments},
         protocol::{
-            ANY_KIND, MAX_OPEN_MESSAGE, OpenRequest, StepBuffers, VERSION, decode_failed,
-            decode_listing, decode_observations, decode_opened, decode_stepped, encode_list,
-            encode_open, encode_reset, encode_step,
+            ANY_KIND, MAX_OPEN_MESSAGE, MAX_TOKEN_LEN, OpenRequest, StepBuffers, VERSION,
+            decode_failed, decode_listing, decode_observations, decode_opened, decode_stepped,
+            encode_list, encode_open, encode_reset, encode_step,
         },
     };
     use crate::settings;
@@ -2126,5 +2270,648 @@ mod tests {
         encode_stepped(&stepped, &mut wire_out);
         assert_eq!(wire_in.capacity(), in_cap);
         assert_eq!(wire_out.capacity(), out_cap);
+    }
+
+    #[test]
+    fn test_login_to_server_without_users_is_refused() {
+        let addr = start_server(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            timeout: TEST_TIMEOUT,
+            ..ServerConfig::default()
+        });
+
+        // Client with a token gets InvalidRequest explaining there is no list of users.
+        let canary = "CANARY_NO_USERS_TOKEN_42";
+        let cfg = RemoteConfig {
+            timeout: TEST_TIMEOUT,
+            token: Some(Token::new(canary).unwrap()),
+            ..RemoteConfig::new(addr.to_string())
+        };
+        let err = list_environments(&cfg).unwrap_err();
+        match &err {
+            ConnectionError::Refused { code, message } => {
+                assert_eq!(*code, RefusalCode::InvalidRequest);
+                assert!(message.contains("no list of users"), "{message}");
+                assert!(message.contains("without a token"), "{message}");
+                assert!(!message.contains("CANARY"), "{message}");
+            }
+            other => panic!("expected InvalidRequest refusal, got {other:?}"),
+        }
+
+        // Hand-written Login exceeding MAX_TOKEN_LEN is refused before making room.
+        let mut conn = raw_connect(addr);
+        let too_long = (8 + MAX_TOKEN_LEN + 1) as u32;
+        let mut header = [0u8; HEADER_LEN];
+        header[0..4].copy_from_slice(&too_long.to_le_bytes());
+        header[4] = MessageKind::Login as u8;
+        conn.send(&header).unwrap();
+        expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidRequest);
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn test_users_config_requires_tls_feature() {
+        let err = Server::bind(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                users: Some(PathBuf::from("users.txt")),
+                ..ServerConfig::default()
+            },
+            Registry::with_builtins(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("--features tls"), "{err}");
+    }
+
+    #[cfg(feature = "tls")]
+    mod login_tests {
+        use std::{
+            fs,
+            path::Path,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        use super::*;
+        use crate::remote::{
+            protocol::encode_login,
+            users::{add_users, remove_user},
+        };
+
+        struct TempDir {
+            path: PathBuf,
+        }
+
+        impl TempDir {
+            fn new() -> Self {
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "rusty-gym-server-login-test-{}-{id}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&path).unwrap();
+                TempDir { path }
+            }
+
+            fn file(&self, name: &str) -> PathBuf {
+                self.path.join(name)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn start_login_server(
+            config: ServerConfig,
+            login_timeout: Duration,
+            refresh_interval: Duration,
+        ) -> SocketAddr {
+            let mut server = Server::bind(config, Registry::with_builtins()).unwrap();
+            server.access.login_timeout = login_timeout;
+            server.access.refresh_interval = refresh_interval;
+            let addr = server.local_addr().unwrap();
+            thread::spawn(move || server.run());
+            addr
+        }
+
+        fn connect_with_token(
+            addr: SocketAddr,
+            count: usize,
+            token: &str,
+        ) -> Result<RemoteBatch, ConnectionError> {
+            let spec = BatchSpec::new(CartPoleConfig::default(), count);
+            let remote_spec = spec.prepare_remote().unwrap();
+            let cfg = RemoteConfig {
+                timeout: TEST_TIMEOUT,
+                token: Some(Token::new(token).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg)
+        }
+
+        fn raw_login(addr: SocketAddr, token: &str) -> Connection {
+            let mut conn = raw_connect(addr);
+            let mut out = Vec::new();
+            let mut body = Vec::new();
+            encode_login(token, &mut out);
+            conn.send(&out).unwrap();
+            assert_eq!(
+                conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::LoggedIn
+            );
+            assert!(body.is_empty());
+            conn
+        }
+
+        #[test]
+        fn test_bind_rejects_bad_users_file_and_non_loopback_address() {
+            let dir = TempDir::new();
+            let bad_file = dir.file("bad.txt");
+            fs::write(&bad_file, "alice not_a_hash\n").unwrap();
+
+            let err = Server::bind(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    users: Some(bad_file),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            let good_file = dir.file("users.txt");
+            add_users(&good_file, &["alice".to_string()]).unwrap();
+            let err = Server::bind(
+                ServerConfig {
+                    address: "0.0.0.0:0".to_string(),
+                    users: Some(good_file),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        #[test]
+        fn test_login_protocol_rules_and_version_priority() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let created = add_users(&users_path, &["alice".to_string()]).unwrap();
+            let alice_token = created[0].1.clone();
+
+            let addr = start_login_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path),
+                    ..ServerConfig::default()
+                },
+                LOGIN_TIMEOUT,
+                REFRESH_INTERVAL,
+            );
+
+            // List before Login -> LoginRequired.
+            {
+                let mut conn = raw_connect(addr);
+                let mut out = Vec::new();
+                encode_list(&mut out);
+                conn.send(&out).unwrap();
+                expect_refusal_and_close(&mut conn, None, RefusalCode::LoginRequired);
+            }
+
+            // Open before Login -> LoginRequired.
+            {
+                let mut conn = raw_connect(addr);
+                let mut out = Vec::new();
+                encode_open(&cartpole_open_req(2), &mut out).unwrap();
+                conn.send(&out).unwrap();
+                expect_refusal_and_close(&mut conn, None, RefusalCode::LoginRequired);
+            }
+
+            // List and Open with wrong version before Login -> WrongVersion first.
+            for build in [
+                |out: &mut Vec<u8>| encode_list(out),
+                |out: &mut Vec<u8>| encode_open(&cartpole_open_req(2), out).unwrap(),
+            ] {
+                let mut conn = raw_connect(addr);
+                let mut out = Vec::new();
+                build(&mut out);
+                let bad_version = VERSION + 1;
+                out[9..13].copy_from_slice(&bad_version.to_le_bytes());
+                conn.send(&out).unwrap();
+                expect_refusal_and_close(&mut conn, None, RefusalCode::WrongVersion);
+            }
+
+            // Hand-written Login exceeding MAX_TOKEN_LEN -> InvalidRequest before making room.
+            {
+                let mut conn = raw_connect(addr);
+                let too_long = (8 + MAX_TOKEN_LEN + 1) as u32;
+                let mut header = [0u8; HEADER_LEN];
+                header[0..4].copy_from_slice(&too_long.to_le_bytes());
+                header[4] = MessageKind::Login as u8;
+                conn.send(&header).unwrap();
+                expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidRequest);
+            }
+
+            // Unknown token -> LoginRefused, and token does not leak in message.
+            let canary = "CANARY_WRONG_TOKEN_777";
+            let bad_cfg = RemoteConfig {
+                timeout: TEST_TIMEOUT,
+                token: Some(Token::new(canary).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            let err = list_environments(&bad_cfg).unwrap_err();
+            match &err {
+                ConnectionError::Refused { code, message } => {
+                    assert_eq!(*code, RefusalCode::LoginRefused);
+                    assert!(!message.contains("CANARY"), "{message}");
+                }
+                other => panic!("expected LoginRefused, got {other:?}"),
+            }
+
+            // Second Login before Open -> InvalidRequest.
+            {
+                let mut conn = raw_login(addr, &alice_token);
+                let mut out = Vec::new();
+                encode_login(&alice_token, &mut out);
+                conn.send(&out).unwrap();
+                let refusal =
+                    expect_refusal_and_close(&mut conn, None, RefusalCode::InvalidRequest);
+                assert!(refusal.message.contains("already logged in"), "{refusal:?}");
+            }
+
+            // Second Login after Open -> InvalidRequest.
+            {
+                let mut conn = raw_login(addr, &alice_token);
+                let mut out = Vec::new();
+                let mut body = Vec::new();
+                encode_open(&cartpole_open_req(2), &mut out).unwrap();
+                conn.send(&out).unwrap();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Opened
+                );
+                let opened = decode_opened(&body).unwrap();
+                let shape =
+                    BatchShape::for_spaces(2, &opened.observation_space, &opened.action_space)
+                        .unwrap();
+                encode_login(&alice_token, &mut out);
+                conn.send(&out[..HEADER_LEN]).unwrap();
+                expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::InvalidRequest);
+            }
+
+            // Valid Login works for List and Open + step.
+            let good_cfg = RemoteConfig {
+                timeout: TEST_TIMEOUT,
+                token: Some(Token::new(&alice_token).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            assert_eq!(
+                list_environments(&good_cfg).unwrap(),
+                Registry::with_builtins().environments()
+            );
+            let mut batch = connect_with_token(addr, 2, &alice_token).unwrap();
+            batch.reset(Some(1)).unwrap();
+            batch.step(Actions::Discrete(&[0, 1])).unwrap();
+        }
+
+        #[test]
+        fn test_stalled_client_before_login_and_separate_open_deadline() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let alice_token = add_users(&users_path, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+
+            // The client below gives up after TEST_TIMEOUT, long before the time limit for Open.
+            let addr = start_login_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: Duration::from_secs(30),
+                    users: Some(users_path.clone()),
+                    ..ServerConfig::default()
+                },
+                Duration::from_millis(250),
+                REFRESH_INTERVAL,
+            );
+
+            // Stalling before Login ends the connection.
+            {
+                let mut conn = raw_connect(addr);
+                let mut body = Vec::new();
+                assert!(matches!(
+                    conn.receive(ANY_KIND, None, &mut body),
+                    Err(ReceiveError::Connection(ConnectionError::Lost(_)))
+                ));
+            }
+
+            // The time limit for Open starts after login, so a wait longer than the one for login
+            // is fine.
+            {
+                let mut conn = raw_connect(addr);
+                let mut out = Vec::new();
+                let mut body = Vec::new();
+                encode_login(&alice_token, &mut out);
+                conn.send(&out).unwrap();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::LoggedIn
+                );
+                thread::sleep(Duration::from_millis(350));
+                encode_open(&cartpole_open_req(2), &mut out).unwrap();
+                conn.send(&out).unwrap();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Opened
+                );
+            }
+
+            // When server timeout is shorter than login_timeout, server timeout governs login.
+            let short_addr = start_login_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: Duration::from_millis(200),
+                    users: Some(users_path),
+                    ..ServerConfig::default()
+                },
+                Duration::from_secs(10),
+                REFRESH_INTERVAL,
+            );
+            let start = Instant::now();
+            let mut conn = raw_connect(short_addr);
+            let mut body = Vec::new();
+            assert!(matches!(
+                conn.receive(ANY_KIND, None, &mut body),
+                Err(ReceiveError::Connection(ConnectionError::Lost(_)))
+            ));
+            assert!(
+                start.elapsed() < Duration::from_millis(1200),
+                "shorter timeout did not govern login: {:?}",
+                start.elapsed()
+            );
+        }
+
+        fn assert_withdrawn(err: &BatchError) {
+            match err {
+                BatchError::Connection(ConnectionError::Refused { code, message }) => {
+                    assert_eq!(*code, RefusalCode::LoginRefused);
+                    assert!(message.contains("withdrawn"), "{message}");
+                }
+                other => panic!("expected LoginRefused withdrawal, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn test_removed_user_ends_stepping_idle_and_pre_open_and_frees_resources() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let created =
+                add_users(&users_path, &["alice".to_string(), "bob".to_string()]).unwrap();
+            let alice_token = created[0].1.clone();
+            let bob_token = created[1].1.clone();
+
+            let prepared = Registry::with_builtins()
+                .prepare_named("CartPole", &[])
+                .unwrap();
+            let shape =
+                BatchShape::for_spaces(2, prepared.observation_space(), prepared.action_space())
+                    .unwrap();
+            let needed = batch_memory_needed(&*prepared, &shape);
+
+            // 1. Removed while stepping, and place + memory come back for bob.
+            {
+                let addr = start_login_server(
+                    ServerConfig {
+                        address: "127.0.0.1:0".to_string(),
+                        max_batches: 1,
+                        max_memory: needed,
+                        max_connections: 8,
+                        timeout: TEST_TIMEOUT,
+                        users: Some(users_path.clone()),
+                        ..ServerConfig::default()
+                    },
+                    LOGIN_TIMEOUT,
+                    Duration::from_millis(30),
+                );
+
+                let mut alice = connect_with_token(addr, 2, &alice_token).unwrap();
+                alice.reset(Some(1)).unwrap();
+
+                // Bob is refused while alice holds the single batch and memory slot.
+                assert!(matches!(
+                    connect_with_token(addr, 2, &bob_token).err(),
+                    Some(ConnectionError::Refused {
+                        code: RefusalCode::ServerFull,
+                        ..
+                    })
+                ));
+
+                // Also open a pre-open connection for alice that has logged in but not sent Open.
+                let mut pre_open = raw_login(addr, &alice_token);
+
+                // Remove alice while she keeps stepping.
+                remove_user(&users_path, "alice").unwrap();
+                let deadline = Instant::now() + TEST_TIMEOUT;
+                let err = loop {
+                    match alice.step(Actions::Discrete(&[0, 1])) {
+                        Ok(_) => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "stepping batch was not ended after user removal"
+                            );
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(err) => break err,
+                    }
+                };
+                assert_withdrawn(&err);
+
+                // The pre-open connection gets LoginRefused when it tries to Open.
+                let mut out = Vec::new();
+                encode_open(&cartpole_open_req(2), &mut out).unwrap();
+                pre_open.send(&out).unwrap();
+                let refusal =
+                    expect_refusal_and_close(&mut pre_open, None, RefusalCode::LoginRefused);
+                assert!(refusal.message.contains("withdrawn"), "{}", refusal.message);
+
+                // Alice's place and memory came back even while `alice` has not been dropped yet.
+                let mut bob = retry_until(TEST_TIMEOUT, || connect_with_token(addr, 2, &bob_token));
+                bob.reset(Some(2)).unwrap();
+                bob.step(Actions::Discrete(&[0, 1])).unwrap();
+                drop(alice);
+            }
+
+            // 2. Removed while idle, while a non-removed user still hits idle_timeout at the limit.
+            {
+                let idle_path = dir.file("idle_users.txt");
+                let created =
+                    add_users(&idle_path, &["alice".to_string(), "bob".to_string()]).unwrap();
+                let alice_token = created[0].1.clone();
+                let bob_token = created[1].1.clone();
+
+                let addr = start_login_server(
+                    ServerConfig {
+                        address: "127.0.0.1:0".to_string(),
+                        timeout: TEST_TIMEOUT,
+                        idle_timeout: Some(Duration::from_millis(600)),
+                        users: Some(idle_path.clone()),
+                        ..ServerConfig::default()
+                    },
+                    LOGIN_TIMEOUT,
+                    Duration::from_millis(30),
+                );
+
+                // Alice is removed while idle (well before the 600ms idle_timeout).
+                let mut alice_conn = raw_login(addr, &alice_token);
+                let mut out = Vec::new();
+                let mut body = Vec::new();
+                encode_open(&cartpole_open_req(2), &mut out).unwrap();
+                alice_conn.send(&out).unwrap();
+                assert_eq!(
+                    alice_conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Opened
+                );
+
+                // Bob stays valid and sits idle until idle_timeout.
+                let mut bob_conn = raw_login(addr, &bob_token);
+                bob_conn.send(&out).unwrap();
+                assert_eq!(
+                    bob_conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Opened
+                );
+
+                let start = Instant::now();
+                remove_user(&idle_path, "alice").unwrap();
+                let alice_refusal =
+                    expect_refusal_and_close(&mut alice_conn, None, RefusalCode::LoginRefused);
+                assert!(
+                    alice_refusal.message.contains("withdrawn"),
+                    "{}",
+                    alice_refusal.message
+                );
+                assert!(
+                    start.elapsed() < Duration::from_millis(450),
+                    "idle removed user waited too long: {:?}",
+                    start.elapsed()
+                );
+
+                let bob_refusal = expect_refusal_and_close(&mut bob_conn, None, RefusalCode::Idle);
+                assert!(
+                    bob_refusal.message.contains("idle limit"),
+                    "{}",
+                    bob_refusal.message
+                );
+            }
+        }
+
+        fn replace_user_line(path: &Path, user_name: &str, replacement_line: &str) {
+            let content = fs::read_to_string(path).unwrap();
+            let mut out = String::new();
+            for line in content.lines() {
+                if line.split_whitespace().next() == Some(user_name) {
+                    out.push_str(replacement_line.trim_end());
+                    out.push('\n');
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            fs::write(path, out).unwrap();
+        }
+
+        #[test]
+        fn test_half_written_and_broken_users_file_remove_nobody() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let alice_token = add_users(&users_path, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+
+            // Drive refresh directly so the test does not depend on timer races.
+            let mut server = Server::bind(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path.clone()),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            )
+            .unwrap();
+            server.access.refresh_interval = Duration::from_secs(60);
+            let users = Arc::clone(server.access.users.as_ref().unwrap());
+            let addr = server.local_addr().unwrap();
+            thread::spawn(move || server.run());
+
+            let mut alice = connect_with_token(addr, 2, &alice_token).unwrap();
+            alice.reset(Some(1)).unwrap();
+
+            // 1. Half-written file: empty for one reading, then restored before the second.
+            let original = fs::read(&users_path).unwrap();
+            fs::write(&users_path, "").unwrap();
+            users.refresh();
+            fs::write(&users_path, &original).unwrap();
+            users.refresh();
+            users.refresh();
+            alice.step(Actions::Discrete(&[0, 1])).unwrap();
+
+            // 2. Mistake in the file for two readings removes nobody.
+            fs::write(&users_path, "alice bad_hash\n").unwrap();
+            users.refresh();
+            users.refresh();
+            alice.step(Actions::Discrete(&[0, 1])).unwrap();
+        }
+
+        #[test]
+        fn test_live_added_user_and_changed_hash() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let alice_token = add_users(&users_path, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+
+            let addr = start_login_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path.clone()),
+                    ..ServerConfig::default()
+                },
+                LOGIN_TIMEOUT,
+                Duration::from_millis(30),
+            );
+
+            let mut alice = connect_with_token(addr, 2, &alice_token).unwrap();
+            alice.reset(Some(1)).unwrap();
+
+            // 1. Add bob while the server runs -> bob can log in and step.
+            let bob_token = add_users(&users_path, &["bob".to_string()]).unwrap()[0]
+                .1
+                .clone();
+            let mut bob = retry_until(TEST_TIMEOUT, || connect_with_token(addr, 2, &bob_token));
+            bob.reset(Some(2)).unwrap();
+            bob.step(Actions::Discrete(&[0, 1])).unwrap();
+            alice.step(Actions::Discrete(&[0, 1])).unwrap();
+
+            // 2. Replace alice's hash using a fresh entry from add_users -> old batch ends, new
+            // token logs in, and bob keeps stepping.
+            let rotated_file = dir.file("rotated.txt");
+            let new_alice_token = add_users(&rotated_file, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+            let new_alice_line = fs::read_to_string(&rotated_file).unwrap();
+            replace_user_line(&users_path, "alice", &new_alice_line);
+
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            let err = loop {
+                match alice.step(Actions::Discrete(&[0, 1])) {
+                    Ok(_) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "old token batch was not ended after hash change"
+                        );
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(err) => break err,
+                }
+            };
+            assert_withdrawn(&err);
+
+            let mut alice_new = retry_until(TEST_TIMEOUT, || {
+                connect_with_token(addr, 2, &new_alice_token)
+            });
+            alice_new.reset(Some(3)).unwrap();
+            alice_new.step(Actions::Discrete(&[0, 1])).unwrap();
+            bob.step(Actions::Discrete(&[0, 1])).unwrap();
+        }
     }
 }

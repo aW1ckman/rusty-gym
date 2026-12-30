@@ -364,6 +364,9 @@ mod tests {
                 message: "too many environments; request fewer".to_string(),
             },
             ConnectionError::InvalidReply,
+            ConnectionError::Insecure {
+                message: "cannot send a token without encryption".to_string(),
+            },
         ];
         for conn_err in conn_cases {
             let open_conn = OpenError::Connection(conn_err.clone());

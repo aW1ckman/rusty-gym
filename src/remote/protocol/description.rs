@@ -9,13 +9,14 @@ use crate::envs::{
     setting::Value,
 };
 use crate::remote::protocol::{
-    HEADER_LEN, LIST_BODY_LEN, MARKER, MAX_DIMS, MAX_LIST_DEPTH, MAX_LIST_LEN, MAX_LISTING_ENVS,
+    HEADER_LEN, MARKER, MAX_DIMS, MAX_LIST_DEPTH, MAX_LIST_LEN, MAX_LISTING_ENVS,
     MAX_LISTING_MESSAGE, MAX_NAME_LEN, MAX_OPEN_MESSAGE, MAX_OPENED_MESSAGE, MAX_PARTS,
-    MAX_SETTINGS, MAX_TEXT_LEN, MAX_VALUES, MessageError, MessageKind, VERSION,
+    MAX_SETTINGS, MAX_TEXT_LEN, MAX_VALUES, MessageError, MessageKind, VERSION, VERSION_PREFIX_LEN,
     bytes::{
         Reader, begin_message, checked_u32, finish_message, read_f32_slice, u32_to_usize,
         write_f32_slice,
     },
+    check_version,
 };
 
 /// Decoded fields of an `Open` request.
@@ -485,7 +486,7 @@ impl Reader<'_> {
 
 /// Encodes a `List` request into `out`, clearing any previous contents.
 pub(in crate::remote) fn encode_list(out: &mut Vec<u8>) {
-    begin_message(out, LIST_BODY_LEN);
+    begin_message(out, VERSION_PREFIX_LEN);
     out.extend_from_slice(MARKER);
     out.extend_from_slice(&VERSION.to_le_bytes());
     finish_message(MessageKind::List, out);
@@ -494,17 +495,8 @@ pub(in crate::remote) fn encode_list(out: &mut Vec<u8>) {
 /// Decodes a `List` request body, verifying marker and protocol version.
 /// Fails with `WrongVersion` or `Malformed`.
 pub(in crate::remote) fn decode_list(body: &[u8]) -> Result<(), MessageError> {
-    let mut reader = Reader::new(body);
-    if reader.take(MARKER.len())? != MARKER {
-        return Err(MessageError::Malformed(
-            "missing protocol marker; connect with a rusty-gym client",
-        ));
-    }
-    let version = reader.read_u32()?;
-    if version != VERSION {
-        return Err(MessageError::WrongVersion { got: version });
-    }
-    reader.finish()
+    check_version(body)?;
+    Reader::new(&body[VERSION_PREFIX_LEN..]).finish()
 }
 
 /// Encodes an `Open` request into `out`, clearing any previous contents.
@@ -543,17 +535,8 @@ pub(in crate::remote) fn decode_open(body: &[u8]) -> Result<OpenRequest, Message
         ));
     }
 
-    let mut reader = Reader::new(body);
-    if reader.take(MARKER.len())? != MARKER {
-        return Err(MessageError::Malformed(
-            "missing protocol marker; connect with a rusty-gym client",
-        ));
-    }
-
-    let version = reader.read_u32()?;
-    if version != VERSION {
-        return Err(MessageError::WrongVersion { got: version });
-    }
+    check_version(body)?;
+    let mut reader = Reader::new(&body[VERSION_PREFIX_LEN..]);
 
     let name = reader.read_name()?;
     let env_version = match reader.read_u8()? {

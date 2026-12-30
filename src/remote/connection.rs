@@ -206,7 +206,7 @@ impl Connection {
         let header = Header::decode(&header_bytes).map_err(ReceiveError::Message)?;
         if !allowed.contains(&header.kind) {
             return Err(ReceiveError::Message(MessageError::Malformed(
-                "this kind of message is not allowed here; send List or Open first, then only Reset or Step",
+                "this kind of message is not allowed here; send Login, List or Open first, then only Reset or Step",
             )));
         }
         header.check_length(shape).map_err(ReceiveError::Message)?;

@@ -1,6 +1,11 @@
 use std::{
-    io,
+    env,
+    ffi::OsString,
+    fmt,
+    fs::File,
+    io::{self, Read},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -18,29 +23,146 @@ use crate::envs::{
 };
 use crate::remote::{
     connection::{Connection, Deadline, ReceiveError, map_io_error},
+    is_loopback,
     protocol::{
-        BatchShape, MessageError, MessageKind, OpenRequest, Refusal, StepBuffers, decode_failed,
-        decode_listing, decode_observations, decode_opened, decode_stepped, encode_list,
-        encode_open, encode_reset, encode_step,
+        BatchShape, MAX_TOKEN_LEN, MessageError, MessageKind, OpenRequest, Refusal, StepBuffers,
+        decode_failed, decode_listing, decode_observations, decode_opened, decode_stepped,
+        encode_list, encode_login, encode_open, encode_reset, encode_step,
     },
 };
 
-/// Address, time limit and message size limit for a remote batch.
-/// `timeout` covers each call as a whole, including connecting.
+const MAX_TOKEN_FILE_LEN: u64 = 64 * 1024;
+
+/// Errors returned when reading or checking a [`Token`].
+/// No variant contains any part of the token text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenError {
+    Empty,
+    TooLong,
+    NotPrintable,
+    Variable { name: String },
+    File { path: PathBuf, kind: io::ErrorKind },
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenError::Empty => write!(f, "token is empty; pass a non-empty token"),
+            TokenError::TooLong => write!(
+                f,
+                "token exceeds {MAX_TOKEN_LEN} bytes; pass a shorter token"
+            ),
+            TokenError::NotPrintable => write!(
+                f,
+                "token contains spaces or non-printable characters; use printable ASCII characters without spaces"
+            ),
+            TokenError::Variable { name } => write!(
+                f,
+                "environment variable {name:?} is not set; set it to your token"
+            ),
+            TokenError::File { path, kind } => write!(
+                f,
+                "cannot read token file {} ({kind}); check the path and permissions",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+/// Secret that says who a client is. Never shown by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(hidden)")
+    }
+}
+
+impl Token {
+    /// Creates a token from `text` after trimming surrounding white space.
+    /// Expects 1 to 512 printable ASCII characters without spaces.
+    /// Fails with [`TokenError::Empty`], [`TokenError::TooLong`] or [`TokenError::NotPrintable`].
+    pub fn new(text: &str) -> Result<Self, TokenError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(TokenError::Empty);
+        }
+        if trimmed.len() > MAX_TOKEN_LEN {
+            return Err(TokenError::TooLong);
+        }
+        if !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(TokenError::NotPrintable);
+        }
+        Ok(Token(trimmed.to_string()))
+    }
+
+    /// Reads a token from the environment variable `name`.
+    /// Fails with [`TokenError::Variable`] if `name` is not set, or any error from [`Token::new`].
+    pub fn from_env(name: &str) -> Result<Self, TokenError> {
+        Self::from_env_with(name, |var| env::var_os(var))
+    }
+
+    fn from_env_with(
+        name: &str,
+        lookup: impl FnOnce(&str) -> Option<OsString>,
+    ) -> Result<Self, TokenError> {
+        let value = lookup(name).ok_or_else(|| TokenError::Variable {
+            name: name.to_string(),
+        })?;
+        let text = value.to_str().ok_or(TokenError::NotPrintable)?;
+        Token::new(text)
+    }
+
+    /// Reads a token from the file at `path`, trimming surrounding white space.
+    /// Fails with [`TokenError::File`] if the file cannot be read, or any error from
+    /// [`Token::new`].
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TokenError> {
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|err| TokenError::File {
+            path: path.to_path_buf(),
+            kind: err.kind(),
+        })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_TOKEN_FILE_LEN + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| TokenError::File {
+                path: path.to_path_buf(),
+                kind: err.kind(),
+            })?;
+        if bytes.len() as u64 > MAX_TOKEN_FILE_LEN {
+            return Err(TokenError::TooLong);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| TokenError::NotPrintable)?;
+        Token::new(text)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Address, time limit, message size limit and optional login token for a remote batch.
+/// `timeout` covers each call as a whole, including connecting and logging in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteConfig {
     pub address: String,
     pub timeout: Duration,
     pub max_message_len: usize,
+    pub token: Option<Token>,
 }
 
 impl RemoteConfig {
-    /// Creates a configuration for `address` with a 30-second timeout and a 64 MiB message limit.
+    /// Creates a configuration for `address` with a 30-second timeout, a 64 MiB message limit and
+    /// no login token.
     pub fn new(address: impl Into<String>) -> Self {
         RemoteConfig {
             address: address.into(),
             timeout: Duration::from_secs(30),
             max_message_len: 64 * 1024 * 1024,
+            token: None,
         }
     }
 }
@@ -61,6 +183,7 @@ pub(crate) struct RemoteBatch {
 fn connect_with_timeout(
     address: &str,
     timeout: Duration,
+    require_loopback: bool,
 ) -> Result<(Connection, Deadline), ConnectionError> {
     let addrs: Vec<SocketAddr> = address
         .to_socket_addrs()
@@ -73,6 +196,11 @@ fn connect_with_timeout(
     let deadline = Deadline::from_timeout(timeout);
     let mut last_err = None;
     for addr in addrs {
+        if require_loopback && !is_loopback(addr.ip()) {
+            return Err(ConnectionError::Insecure {
+                message: "cannot send a token without encryption to a non-loopback address; connect to a loopback address on this machine, or connect without a token".to_string(),
+            });
+        }
         let attempt_timeout = match deadline.remaining() {
             Ok(Some(left)) => left,
             Ok(None) => timeout,
@@ -91,6 +219,22 @@ fn connect_with_timeout(
     }
 
     Err(last_err.unwrap_or(ConnectionError::Lost(io::ErrorKind::NotFound)))
+}
+
+// Connects and logs in when a token is configured, all under one call deadline.
+fn connect_and_login(
+    config: &RemoteConfig,
+    wire_in: &mut Vec<u8>,
+) -> Result<(Connection, Deadline), ConnectionError> {
+    let (mut conn, deadline) =
+        connect_with_timeout(&config.address, config.timeout, config.token.is_some())?;
+    if let Some(token) = &config.token {
+        let mut login_out = Vec::new();
+        encode_login(token.as_str(), &mut login_out);
+        conn.send_by(&login_out, &deadline)?;
+        receive_reply(&mut conn, MessageKind::LoggedIn, None, wire_in, &deadline)?;
+    }
+    Ok((conn, deadline))
 }
 
 // What a server sends does not matter to the caller beyond being wrong.
@@ -124,14 +268,16 @@ fn receive_reply(
     Err(ConnectionError::Refused { code, message })
 }
 
-/// Connects to a server, requests its list of environments and closes the connection.
-/// Fails with a [`ConnectionError`] if connecting fails, the server refuses the request, the
-/// reply is invalid or the timeout expires.
+/// Connects to a server, logs in if configured, requests its list of environments and closes the
+/// connection.
+/// Fails with a [`ConnectionError`] if the connection would send a token unencrypted to another
+/// machine, connecting fails, the server refuses the request, the reply is invalid or the timeout
+/// expires.
 pub(crate) fn list_environments(config: &RemoteConfig) -> Result<Vec<EnvInfo>, ConnectionError> {
-    let (mut conn, deadline) = connect_with_timeout(&config.address, config.timeout)?;
-
     let mut wire_out = Vec::new();
     let mut wire_in = Vec::new();
+    let (mut conn, deadline) = connect_and_login(config, &mut wire_in)?;
+
     encode_list(&mut wire_out);
     conn.send_by(&wire_out, &deadline)?;
     receive_reply(
@@ -202,9 +348,9 @@ impl RemoteBatch {
             message: err.to_string(),
         })?;
 
-        let (mut conn, deadline) = connect_with_timeout(&config.address, config.timeout)?;
-
         let mut wire_in = Vec::new();
+        let (mut conn, deadline) = connect_and_login(config, &mut wire_in)?;
+
         conn.send_by(&wire_out, &deadline)?;
 
         receive_reply(
@@ -357,9 +503,13 @@ impl Batch for RemoteBatch {
 #[cfg(test)]
 mod tests {
     use std::{
+        fs,
         io::{Read, Write},
-        net::TcpListener,
-        sync::mpsc,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -371,9 +521,11 @@ mod tests {
         setting::{Settings, Value},
         spec::BatchSpec,
     };
+    use crate::open::{Location, OpenError};
     use crate::remote::protocol::{
-        ANY_KIND, HEADER_LEN, MAX_TEXT_LEN, OpenedReply, Refusal, decode_open, encode_failed,
-        encode_observations, encode_opened, encode_stepped,
+        ANY_KIND, HEADER_LEN, MAX_TEXT_LEN, OpenedReply, Refusal, decode_list, decode_login,
+        decode_open, encode_failed, encode_listing, encode_logged_in, encode_observations,
+        encode_opened, encode_stepped,
     };
 
     fn spawn_fake_server<F>(handler: F) -> (SocketAddr, thread::JoinHandle<()>)
@@ -1056,5 +1208,360 @@ mod tests {
             assert_eq!(batch.reset(None), Err(err));
             server.join().unwrap();
         }
+    }
+
+    struct TempFile {
+        path: PathBuf,
+    }
+
+    impl TempFile {
+        fn new(bytes: &[u8]) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rusty-gym-token-test-{}-{id}.txt",
+                std::process::id()
+            ));
+            fs::write(&path, bytes).unwrap();
+            TempFile { path }
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn test_token_validation_and_sources() {
+        // Valid edge lengths and surrounding white space trimming.
+        let one = Token::new("a").unwrap();
+        assert_eq!(one.as_str(), "a");
+        let max = Token::new(&"x".repeat(MAX_TOKEN_LEN)).unwrap();
+        assert_eq!(max.as_str().len(), MAX_TOKEN_LEN);
+        let trimmed = Token::new(" \t\r\n!~AZ09_-.\r\n ").unwrap();
+        assert_eq!(trimmed.as_str(), "!~AZ09_-.");
+        assert_eq!(format!("{trimmed:?}"), "Token(hidden)");
+
+        // Invalid strings.
+        assert_eq!(Token::new(""), Err(TokenError::Empty));
+        assert_eq!(Token::new("   \t\r\n  "), Err(TokenError::Empty));
+        assert_eq!(
+            Token::new(&"x".repeat(MAX_TOKEN_LEN + 1)),
+            Err(TokenError::TooLong)
+        );
+        for bad in [
+            "a b", "a\tb", "a\nb", "a\rb", "a\x00b", "a\x1fb", "a\x7fb", "café",
+        ] {
+            assert_eq!(Token::new(bad), Err(TokenError::NotPrintable), "{bad:?}");
+        }
+
+        // Environment variable lookup.
+        assert_eq!(
+            Token::from_env("RUSTY_GYM_TEST_UNSET_TOKEN_VAR_98765"),
+            Err(TokenError::Variable {
+                name: "RUSTY_GYM_TEST_UNSET_TOKEN_VAR_98765".to_string(),
+            })
+        );
+        assert_eq!(
+            Token::from_env("CARGO_PKG_NAME").unwrap().as_str(),
+            env!("CARGO_PKG_NAME")
+        );
+        assert_eq!(
+            Token::from_env_with("X", |_| Some(OsString::from("  tok_123 \n")))
+                .unwrap()
+                .as_str(),
+            "tok_123"
+        );
+        assert_eq!(
+            Token::from_env_with("X", |_| Some(OsString::from("   "))),
+            Err(TokenError::Empty)
+        );
+        assert_eq!(
+            Token::from_env_with("X", |_| Some(OsString::from("a b"))),
+            Err(TokenError::NotPrintable)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert_eq!(
+                Token::from_env_with("X", |_| Some(OsString::from_vec(vec![0xff, b'a']))),
+                Err(TokenError::NotPrintable)
+            );
+        }
+
+        // File lookup.
+        let valid_file = TempFile::new(b"  rgym_abc123 \n");
+        assert_eq!(
+            Token::from_file(&valid_file.path).unwrap().as_str(),
+            "rgym_abc123"
+        );
+
+        let empty_file = TempFile::new(b" \n\t ");
+        assert_eq!(Token::from_file(&empty_file.path), Err(TokenError::Empty));
+
+        let long_file = TempFile::new(&vec![b'a'; MAX_TOKEN_LEN + 1]);
+        assert_eq!(Token::from_file(&long_file.path), Err(TokenError::TooLong));
+
+        let huge_file = TempFile::new(&vec![b'a'; MAX_TOKEN_FILE_LEN as usize + 1]);
+        assert_eq!(Token::from_file(&huge_file.path), Err(TokenError::TooLong));
+
+        let space_file = TempFile::new(b"tok 123\n");
+        assert_eq!(
+            Token::from_file(&space_file.path),
+            Err(TokenError::NotPrintable)
+        );
+
+        let binary_file = TempFile::new(&[0xff, 0xfe, b'\n']);
+        assert_eq!(
+            Token::from_file(&binary_file.path),
+            Err(TokenError::NotPrintable)
+        );
+
+        let missing = std::env::temp_dir().join("rusty-gym-missing-token-file-98765.txt");
+        assert_eq!(
+            Token::from_file(&missing),
+            Err(TokenError::File {
+                path: missing,
+                kind: io::ErrorKind::NotFound,
+            })
+        );
+    }
+
+    #[test]
+    fn test_is_loopback_handles_ipv4_ipv6_and_mapped() {
+        for loopback in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(127, 42, 0, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            IpAddr::V6(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped()),
+        ] {
+            assert!(is_loopback(loopback), "expected loopback for {loopback}");
+        }
+        for remote in [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()),
+            IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()),
+        ] {
+            assert!(!is_loopback(remote), "expected non-loopback for {remote}");
+        }
+    }
+
+    #[test]
+    fn test_token_is_refused_for_non_loopback_without_connecting() {
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let token = Token::new("secret-token").unwrap();
+        let spec = BatchSpec::new(CartPoleConfig::default(), 2);
+        let remote_spec = spec.prepare_remote().unwrap();
+
+        for address in [
+            format!("0.0.0.0:{port}"),
+            "192.0.2.1:7450".to_string(),
+            "[2001:db8::1]:7450".to_string(),
+            "[::ffff:192.0.2.1]:7450".to_string(),
+        ] {
+            let cfg = RemoteConfig {
+                token: Some(token.clone()),
+                ..RemoteConfig::new(address.clone())
+            };
+            let start = Instant::now();
+            let open_err = RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg)
+                .err()
+                .unwrap();
+            assert!(
+                matches!(open_err, ConnectionError::Insecure { .. }),
+                "address {address}: got {open_err:?}"
+            );
+            let list_err = list_environments(&cfg).unwrap_err();
+            assert!(
+                matches!(list_err, ConnectionError::Insecure { .. }),
+                "address {address}: got {list_err:?}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "non-loopback check took too long for {address}: {:?}",
+                start.elapsed()
+            );
+        }
+
+        // Confirm nothing connected to the 0.0.0.0 listener.
+        let accept = listener.accept();
+        assert!(
+            matches!(accept, Err(ref err) if err.kind() == io::ErrorKind::WouldBlock),
+            "expected no connection to listener, got {accept:?}"
+        );
+    }
+
+    #[test]
+    fn test_login_runs_before_list_and_open_within_one_deadline() {
+        let token = Token::new("rgym_client_test_token").unwrap();
+
+        // List with Login.
+        {
+            let expected = token.as_str().to_string();
+            let (addr, server) = spawn_fake_server(move |stream| {
+                let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+                let mut body = Vec::new();
+                let mut out = Vec::new();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Login
+                );
+                assert_eq!(decode_login(&body).unwrap(), expected);
+                encode_logged_in(&mut out);
+                conn.send(&out).unwrap();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::List
+                );
+                decode_list(&body).unwrap();
+                encode_listing(&[], &mut out).unwrap();
+                conn.send(&out).unwrap();
+            });
+            let cfg = RemoteConfig {
+                timeout: Duration::from_secs(5),
+                token: Some(token.clone()),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            assert_eq!(list_environments(&cfg).unwrap(), vec![]);
+            server.join().unwrap();
+        }
+
+        // Open with Login sharing a single call deadline across both exchanges.
+        {
+            let expected = token.as_str().to_string();
+            let (addr, server) = spawn_fake_server(move |stream| {
+                let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+                let mut body = Vec::new();
+                let mut out = Vec::new();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Login
+                );
+                assert_eq!(decode_login(&body).unwrap(), expected);
+                thread::sleep(Duration::from_millis(260));
+                encode_logged_in(&mut out);
+                if conn.send(&out).is_err() {
+                    return;
+                }
+                if conn.receive(ANY_KIND, None, &mut body).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(260));
+                encode_opened(&cartpole_opened_reply(), &mut out).unwrap();
+                let _ = conn.send(&out);
+            });
+            let spec = BatchSpec::new(CartPoleConfig::default(), 2);
+            let remote_spec = spec.prepare_remote().unwrap();
+            let cfg = RemoteConfig {
+                timeout: Duration::from_millis(400),
+                token: Some(token),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            assert_eq!(
+                RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg).err(),
+                Some(ConnectionError::TimedOut)
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_unknown_refusal_code_keeps_its_message() {
+        let refusal = Refusal {
+            code: RefusalCode::Unknown(99),
+            message: "account suspended by a newer server; contact the owner".to_string(),
+        };
+        let reply = refusal.clone();
+        let (addr, server) = spawn_fake_server(move |stream| {
+            let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+            let mut body = Vec::new();
+            let mut out = Vec::new();
+            assert_eq!(
+                conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::Open
+            );
+            encode_failed(&reply, &mut out);
+            conn.send(&out).unwrap();
+        });
+
+        let err = connect_cartpole(addr, 2, Duration::from_secs(5))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            ConnectionError::Refused {
+                code: RefusalCode::Unknown(99),
+                message: refusal.message.clone(),
+            }
+        );
+        assert!(err.to_string().contains(&refusal.message), "{err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_distinctive_token_never_leaks_in_debug_or_errors() {
+        const CANARY: &str = "CANARY_SECRET_9f8e7d6c";
+        let pieces = ["CANARY", "SECRET", "9f8e7d6c", CANARY];
+        let check_hidden = |label: &str, text: &str| {
+            for piece in pieces {
+                assert!(
+                    !text.contains(piece),
+                    "token fragment {piece:?} leaked in {label}: {text}"
+                );
+            }
+        };
+
+        let valid = Token::new(CANARY).unwrap();
+        check_hidden("Token Debug", &format!("{valid:?}"));
+
+        let cfg = RemoteConfig {
+            token: Some(valid.clone()),
+            ..RemoteConfig::new("192.0.2.1:7450")
+        };
+        check_hidden("RemoteConfig Debug", &format!("{cfg:?}"));
+        let loc = Location::Remote(cfg.clone());
+        check_hidden("Location Debug", &format!("{loc:?}"));
+
+        // Token::new errors
+        let too_long = format!("{CANARY}{}", "x".repeat(MAX_TOKEN_LEN));
+        let with_space = format!("{CANARY} extra");
+        let with_non_ascii = format!("{CANARY}é");
+        for bad in [&too_long, &with_space, &with_non_ascii] {
+            let err = Token::new(bad).unwrap_err();
+            check_hidden("Token::new Display", &err.to_string());
+            check_hidden("Token::new Debug", &format!("{err:?}"));
+        }
+
+        // Token::from_env errors
+        for bad in [&too_long, &with_space] {
+            let err = Token::from_env_with("MY_TOKEN", |_| Some(OsString::from(bad))).unwrap_err();
+            check_hidden("Token::from_env Display", &err.to_string());
+            check_hidden("Token::from_env Debug", &format!("{err:?}"));
+        }
+
+        // Token::from_file errors
+        for bytes in [too_long.as_bytes(), with_space.as_bytes()] {
+            let file = TempFile::new(bytes);
+            let err = Token::from_file(&file.path).unwrap_err();
+            check_hidden("Token::from_file Display", &err.to_string());
+            check_hidden("Token::from_file Debug", &format!("{err:?}"));
+        }
+
+        // ConnectionError::Insecure and OpenError
+        let insecure = list_environments(&cfg).unwrap_err();
+        check_hidden("Insecure Display", &insecure.to_string());
+        check_hidden("Insecure Debug", &format!("{insecure:?}"));
+        let open_err = OpenError::Connection(insecure);
+        check_hidden("OpenError Display", &open_err.to_string());
+        check_hidden("OpenError Debug", &format!("{open_err:?}"));
     }
 }
