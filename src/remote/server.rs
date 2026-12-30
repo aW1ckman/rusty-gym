@@ -3,17 +3,16 @@ use std::{
     io,
     net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     thread,
     time::Duration,
 };
 
 use socket2::{SockRef, TcpKeepalive};
 
-use crate::core::batch::{BatchCreateError, BatchError, ConnectionError, RefusalCode};
+use crate::core::batch::{
+    Batch, BatchCreateError, BatchError, ConnectionError, EnvDescription, RefusalCode,
+};
 use crate::envs::{
     registry::Registry,
     setting::SettingError,
@@ -22,6 +21,7 @@ use crate::envs::{
 use crate::remote::{
     connection::{Connection, Deadline, ReceiveError},
     is_loopback,
+    limits::{Budget, BudgetGuard, Lobby, LobbyGuard},
     protocol::{
         ActionBuffer, BatchShape, HEADER_LEN, MessageError, MessageKind, OpenRequest, OpenedReply,
         Refusal, check_version, decode_list, decode_login, decode_open, decode_reset, decode_step,
@@ -75,53 +75,35 @@ impl Default for ServerConfig {
     }
 }
 
-struct Budget {
-    in_use: AtomicU64,
-    limit: u64,
+/// Whole-server budgets shared by every connection.
+#[derive(Clone)]
+struct ServerBudgets {
+    connections: Arc<Budget>,
+    batches: Arc<Budget>,
+    memory: Arc<Budget>,
 }
 
-struct BudgetGuard {
-    budget: Arc<Budget>,
-    amount: u64,
+/// Slot held by a connection across its lifetime, shifting from the lobby to connection budgets
+/// after login.
+enum Entry {
+    Lobby {
+        _guard: LobbyGuard,
+    },
+    Anonymous {
+        _server_conn: BudgetGuard,
+    },
+    Authenticated {
+        _user_conn: BudgetGuard,
+        _server_conn: BudgetGuard,
+    },
 }
 
-impl Budget {
-    fn new(limit: u64) -> Self {
-        Budget {
-            in_use: AtomicU64::new(0),
-            limit,
-        }
-    }
-
-    fn try_claim(self: &Arc<Self>, amount: u64) -> Option<BudgetGuard> {
-        let mut current = self.in_use.load(Ordering::Acquire);
-        loop {
-            let next = current.checked_add(amount)?;
-            if next > self.limit {
-                return None;
-            }
-            match self.in_use.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(BudgetGuard {
-                        budget: Arc::clone(self),
-                        amount,
-                    });
-                }
-                Err(actual) => current = actual,
-            }
-        }
-    }
-}
-
-impl Drop for BudgetGuard {
-    fn drop(&mut self) {
-        self.budget.in_use.fetch_sub(self.amount, Ordering::Release);
-    }
+/// Guards holding the batch and memory claims of one open batch.
+struct BatchGuards {
+    _user_batch: Option<BudgetGuard>,
+    _user_memory: Option<BudgetGuard>,
+    _server_batch: BudgetGuard,
+    _server_memory: BudgetGuard,
 }
 
 /// Who may use the server and how connections are encrypted. Without a list of users, everyone
@@ -141,9 +123,8 @@ pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
     registry: Arc<Registry>,
-    connections: Arc<Budget>,
-    batches: Arc<Budget>,
-    memory: Arc<Budget>,
+    lobby: Arc<Lobby>,
+    budgets: ServerBudgets,
     access: Access,
 }
 
@@ -196,17 +177,18 @@ impl Server {
             ));
         }
 
-        let connections = Arc::new(Budget::new(config.max_connections as u64));
-        let batches = Arc::new(Budget::new(config.max_batches as u64));
-        let memory = Arc::new(Budget::new(config.max_memory));
+        let budgets = ServerBudgets {
+            connections: Arc::new(Budget::new(config.max_connections as u64)),
+            batches: Arc::new(Budget::new(config.max_batches as u64)),
+            memory: Arc::new(Budget::new(config.max_memory)),
+        };
 
         Ok(Server {
             listener,
             config: Arc::new(config),
             registry: Arc::new(registry),
-            connections,
-            batches,
-            memory,
+            lobby: Arc::new(Lobby::default()),
+            budgets,
             access: Access {
                 users,
                 tls,
@@ -248,8 +230,8 @@ impl Server {
         }
 
         loop {
-            let stream = match self.listener.accept() {
-                Ok((stream, _)) => stream,
+            let (stream, peer) = match self.listener.accept() {
+                Ok(pair) => pair,
                 Err(_) => {
                     // Pause briefly so a persistent error such as running out of file descriptors
                     // neither stops the server nor spins a CPU core.
@@ -258,22 +240,33 @@ impl Server {
                 }
             };
 
-            let Some(conn_slot) = self.connections.try_claim(1) else {
-                drop(stream);
-                continue;
+            let entry = if self.access.users.is_some() {
+                let Some(lobby_guard) = self.lobby.enter(peer.ip()) else {
+                    drop(stream);
+                    continue;
+                };
+                Entry::Lobby {
+                    _guard: lobby_guard,
+                }
+            } else {
+                let Some(conn_slot) = self.budgets.connections.try_claim(1) else {
+                    drop(stream);
+                    continue;
+                };
+                Entry::Anonymous {
+                    _server_conn: conn_slot,
+                }
             };
 
             let config = Arc::clone(&self.config);
             let registry = Arc::clone(&self.registry);
-            let batches = Arc::clone(&self.batches);
-            let memory = Arc::clone(&self.memory);
+            let budgets = self.budgets.clone();
             let access = self.access.clone();
 
             let _ = thread::Builder::new()
                 .name("rusty-gym-conn".to_string())
                 .spawn(move || {
-                    let _conn_slot = conn_slot;
-                    serve_connection(stream, &config, &registry, &batches, &memory, &access);
+                    serve_connection(stream, &config, &registry, &budgets, &access, entry);
                 });
         }
     }
@@ -352,9 +345,9 @@ fn serve_connection(
     stream: TcpStream,
     config: &ServerConfig,
     registry: &Registry,
-    batches: &Arc<Budget>,
-    memory: &Arc<Budget>,
+    budgets: &ServerBudgets,
     access: &Access,
+    mut entry: Entry,
 ) {
     if enable_keepalive(&stream).is_err() {
         return;
@@ -362,7 +355,7 @@ fn serve_connection(
     let Ok(mut conn) = Connection::new(stream, config.timeout) else {
         return;
     };
-    let Err(ending) = serve_batch(&mut conn, config, registry, batches, memory, access);
+    let Err(ending) = serve_batch(&mut conn, config, registry, budgets, access, &mut entry);
     if let Ending::Refused(refusal) = ending {
         let mut wire_out = Vec::new();
         encode_failed(&refusal, &mut wire_out);
@@ -380,10 +373,14 @@ fn batch_memory_needed(prepared: &dyn PreparedBatch, shape: &BatchShape) -> u64 
 }
 
 /// Runs the TLS handshake and waits for a valid `Login` when configured, sharing one time limit.
+/// After a valid login, claims connection places from the user and the server, sends `LoggedIn`,
+/// and replaces `entry` so the connection leaves the lobby.
 fn log_in(
     conn: &mut Connection,
     config: &ServerConfig,
+    budgets: &ServerBudgets,
     access: &Access,
+    entry: &mut Entry,
 ) -> Result<Option<Arc<User>>, Ending> {
     if access.tls.is_none() && access.users.is_none() {
         return Ok(None);
@@ -417,9 +414,32 @@ fn log_in(
             "login refused; check your token",
         ));
     };
+    let user_conn = user
+        .budgets()
+        .connections()
+        .try_claim_or_limit(1)
+        .map_err(|limit| {
+            Ending::refused(
+                RefusalCode::UserLimit,
+                format!(
+                    "you already hold your limit of {limit} connections; close another connection or batch and try again"
+                ),
+            )
+        })?;
+    let server_conn = budgets.connections.try_claim_or_limit(1).map_err(|limit| {
+        Ending::refused(
+            RefusalCode::ServerFull,
+            format!("server already holds its limit of {limit} connections; try again later"),
+        )
+    })?;
     let mut out = Vec::new();
     encode_logged_in(&mut out);
     conn.send_by(&out, &deadline)?;
+    // Leave the lobby only after `LoggedIn` has been sent.
+    *entry = Entry::Authenticated {
+        _user_conn: user_conn,
+        _server_conn: server_conn,
+    };
     Ok(Some(user))
 }
 
@@ -505,18 +525,13 @@ fn wait_for_next_request(
     }
 }
 
-fn serve_batch(
-    conn: &mut Connection,
+/// Validates `req` against the registry and the server's per-batch limits, building one
+/// environment to find its spaces and memory footprint.
+fn prepare_open(
+    req: &OpenRequest,
     config: &ServerConfig,
     registry: &Registry,
-    batches: &Arc<Budget>,
-    memory: &Arc<Budget>,
-    access: &Access,
-) -> Result<Infallible, Ending> {
-    let user = log_in(conn, config, access)?;
-    let user = user.as_deref();
-    let req = receive_open(conn, registry, user)?;
-
+) -> Result<(Box<dyn PreparedBatch>, BatchShape, u64), Ending> {
     let env_version = registry.version_of(&req.name)?;
     if let Some(expected) = req.env_version
         && expected != env_version
@@ -559,7 +574,53 @@ fn serve_batch(
         ));
     }
 
-    let Some(_batch_slot) = batches.try_claim(1) else {
+    Ok((prepared, shape, needed))
+}
+
+/// Claims a batch slot and `needed` bytes of memory from the user first and the server second.
+fn claim_batch_guards(
+    user: Option<&User>,
+    budgets: &ServerBudgets,
+    config: &ServerConfig,
+    needed: u64,
+) -> Result<BatchGuards, Ending> {
+    let user_batch = match user {
+        Some(user) => Some(
+            user.budgets()
+                .batches()
+                .try_claim_or_limit(1)
+                .map_err(|limit| {
+                    Ending::refused(
+                        RefusalCode::UserLimit,
+                        format!(
+                            "you already hold your limit of {limit} open batches; close another batch and try again"
+                        ),
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    let user_memory = match user {
+        Some(user) => Some(
+            user.budgets()
+                .memory()
+                .try_claim_or_limit(needed)
+                .map_err(|limit| {
+                    let message = if needed > limit {
+                        format!(
+                            "batch needs {needed} bytes, above your memory limit of {limit} bytes; request fewer environments"
+                        )
+                    } else {
+                        format!(
+                            "batch needs {needed} bytes, which does not fit in your memory limit of {limit} bytes; close another batch or request fewer environments"
+                        )
+                    };
+                    Ending::refused(RefusalCode::UserLimit, message)
+                })?,
+        ),
+        None => None,
+    };
+    let Some(server_batch) = budgets.batches.try_claim(1) else {
         return Err(Ending::refused(
             RefusalCode::ServerFull,
             format!(
@@ -568,29 +629,87 @@ fn serve_batch(
             ),
         ));
     };
-    let Some(_memory_guard) = memory.try_claim(needed) else {
+    let Some(server_memory) = budgets.memory.try_claim(needed) else {
         return Err(Ending::refused(
             RefusalCode::ServerFull,
-            "server does not have enough free memory for this batch; try again later or request fewer environments",
+            format!(
+                "batch needs {needed} bytes, which does not fit in the server's {} byte memory limit; try again later or request fewer environments",
+                config.max_memory
+            ),
         ));
     };
-    // Everything whose size depends on the batch is declared after `_batch_slot` and
-    // `_memory_guard`, so that its memory is freed before the memory and the place are given back,
-    // including while unwinding from a panic.
-    let desc = prepared.env_description().clone();
-    let mut batch = prepared.build(req.count, req.autoreset)?;
+    Ok(BatchGuards {
+        _user_batch: user_batch,
+        _user_memory: user_memory,
+        _server_batch: server_batch,
+        _server_memory: server_memory,
+    })
+}
 
-    {
-        let opened = OpenedReply {
-            env_version: desc.version,
-            observation_space: batch.observation_space().clone(),
-            action_space: batch.action_space().clone(),
-            settings: desc.settings,
-        };
-        let mut opened_out = Vec::new();
-        encode_opened(&opened, &mut opened_out)?;
-        conn.send(&opened_out)?;
+fn send_opened(
+    conn: &mut Connection,
+    desc: EnvDescription,
+    batch: &dyn Batch,
+) -> Result<(), Ending> {
+    let opened = OpenedReply {
+        env_version: desc.version,
+        observation_space: batch.observation_space().clone(),
+        action_space: batch.action_space().clone(),
+        settings: desc.settings,
+    };
+    let mut opened_out = Vec::new();
+    encode_opened(&opened, &mut opened_out)?;
+    conn.send(&opened_out)?;
+    Ok(())
+}
+
+/// Decodes one `Reset` or `Step`, runs it and packs the reply under the user's step gate.
+/// Releases the gate before returning so sending never holds up another batch.
+fn run_request(
+    kind: MessageKind,
+    wire_in: &[u8],
+    shape: &BatchShape,
+    actions: &mut ActionBuffer,
+    batch: &mut dyn Batch,
+    user: Option<&User>,
+    wire_out: &mut Vec<u8>,
+) -> Result<(), Ending> {
+    if kind == MessageKind::Reset {
+        let seed = decode_reset(wire_in)?;
+        let _step_guard = user.map(|u| u.budgets().steps().acquire());
+        encode_observations(batch.reset(seed)?, wire_out);
+    } else {
+        decode_step(wire_in, shape, actions)?;
+        let _step_guard = user.map(|u| u.budgets().steps().acquire());
+        encode_stepped(&batch.step(actions.as_actions())?, wire_out);
     }
+    Ok(())
+}
+
+fn serve_batch(
+    conn: &mut Connection,
+    config: &ServerConfig,
+    registry: &Registry,
+    budgets: &ServerBudgets,
+    access: &Access,
+    entry: &mut Entry,
+) -> Result<Infallible, Ending> {
+    let user = log_in(conn, config, budgets, access, entry)?;
+    let user = user.as_deref();
+    let req = receive_open(conn, registry, user)?;
+    let (prepared, shape, needed) = prepare_open(&req, config, registry)?;
+
+    let _batch_guards = claim_batch_guards(user, budgets, config, needed)?;
+    // Everything whose size depends on the batch is declared after `_batch_guards`, so that its
+    // memory is freed before the memory and the place are given back, including while unwinding
+    // from a panic.
+    let desc = prepared.env_description().clone();
+    let mut batch = {
+        let _step_guard = user.map(|u| u.budgets().steps().acquire());
+        prepared.build(req.count, req.autoreset)?
+    };
+
+    send_opened(conn, desc, &*batch)?;
 
     let mut wire_in = Vec::with_capacity(shape.largest_request());
     let mut wire_out = Vec::with_capacity(HEADER_LEN + shape.largest_reply());
@@ -599,13 +718,15 @@ fn serve_batch(
         wait_for_next_request(conn, config.idle_timeout, access, user)?;
         let allowed = [MessageKind::Reset, MessageKind::Step];
         let kind = conn.receive(&allowed, Some(&shape), &mut wire_in)?;
-        if kind == MessageKind::Reset {
-            let seed = decode_reset(&wire_in)?;
-            encode_observations(batch.reset(seed)?, &mut wire_out);
-        } else {
-            decode_step(&wire_in, &shape, &mut actions)?;
-            encode_stepped(&batch.step(actions.as_actions())?, &mut wire_out);
-        }
+        run_request(
+            kind,
+            &wire_in,
+            &shape,
+            &mut actions,
+            &mut *batch,
+            user,
+            &mut wire_out,
+        )?;
         conn.send(&wire_out)?;
     }
 }
@@ -632,7 +753,7 @@ fn check_limits(
 mod tests {
     use std::{
         io::Write,
-        sync::atomic::AtomicBool,
+        sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
     };
 
@@ -2231,18 +2352,6 @@ mod tests {
     }
 
     #[test]
-    fn test_budget_claim_does_not_wrap() {
-        let budget = Arc::new(Budget::new(u64::MAX));
-        let first = budget.try_claim(1).unwrap();
-        assert!(budget.try_claim(u64::MAX).is_none());
-        drop(first);
-        let full = budget.try_claim(u64::MAX).unwrap();
-        assert!(budget.try_claim(1).is_none());
-        drop(full);
-        assert_eq!(budget.in_use.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
     fn test_message_buffers_are_claimed_and_do_not_grow() {
         const COUNT: usize = 1;
 
@@ -3817,6 +3926,1207 @@ mod tests {
                 }
                 other => panic!("expected Idle refusal on large TLS step, got {other:?}"),
             }
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    mod user_limits_tests {
+        use std::{
+            fs,
+            sync::{
+                Condvar, Mutex,
+                atomic::{AtomicU64, AtomicUsize, Ordering},
+            },
+        };
+
+        use super::*;
+        use crate::remote::{
+            protocol::encode_login,
+            users::{add_users, remove_user},
+        };
+
+        const MIB: u64 = 1024 * 1024;
+
+        struct TempDir {
+            path: PathBuf,
+        }
+
+        impl TempDir {
+            fn new() -> Self {
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "rusty-gym-server-user-limits-test-{}-{id}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&path).unwrap();
+                TempDir { path }
+            }
+
+            fn file(&self, name: &str) -> PathBuf {
+                self.path.join(name)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn start_users_server(
+            config: ServerConfig,
+            registry: Registry,
+            login_timeout: Duration,
+            refresh_interval: Duration,
+        ) -> (SocketAddr, Arc<Users>, Arc<Lobby>) {
+            let mut server = Server::bind(config, registry).unwrap();
+            server.access.login_timeout = login_timeout;
+            server.access.refresh_interval = refresh_interval;
+            let addr = server.local_addr().unwrap();
+            let users = Arc::clone(server.access.users.as_ref().unwrap());
+            let lobby = Arc::clone(&server.lobby);
+            thread::spawn(move || server.run());
+            (addr, users, lobby)
+        }
+
+        fn connect_named_with_token(
+            addr: SocketAddr,
+            name: &str,
+            count: usize,
+            settings: Vec<(String, Value)>,
+            token: &str,
+        ) -> Result<RemoteBatch, ConnectionError> {
+            let mut spec = BatchSpec::named(name, count);
+            for (k, v) in settings {
+                spec = spec.set(k, v);
+            }
+            let remote_spec = spec.prepare_remote().unwrap();
+            let cfg = RemoteConfig {
+                timeout: TEST_TIMEOUT,
+                token: Some(Token::new(token).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg)
+        }
+
+        fn connect_cartpole_with_token(
+            addr: SocketAddr,
+            count: usize,
+            token: &str,
+        ) -> Result<RemoteBatch, ConnectionError> {
+            connect_named_with_token(addr, "CartPole", count, vec![], token)
+        }
+
+        fn raw_login(addr: SocketAddr, token: &str) -> Connection {
+            let mut conn = raw_connect(addr);
+            let mut out = Vec::new();
+            let mut body = Vec::new();
+            encode_login(token, &mut out);
+            conn.send(&out).unwrap();
+            assert_eq!(
+                conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::LoggedIn
+            );
+            assert!(body.is_empty());
+            conn
+        }
+
+        fn set_user_line_limits(path: &std::path::Path, user_name: &str, limits: &str) {
+            let text = fs::read_to_string(path).unwrap();
+            let mut out = String::new();
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some(user_name)
+                    && let Some(hash) = parts.next()
+                {
+                    if limits.is_empty() {
+                        out.push_str(&format!("{user_name} {hash}\n"));
+                    } else {
+                        out.push_str(&format!("{user_name} {hash} {limits}\n"));
+                    }
+                    continue;
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            fs::write(path, out).unwrap();
+        }
+
+        fn cartpole_memory_needed(count: usize) -> u64 {
+            let prepared = Registry::with_builtins()
+                .prepare_named("CartPole", &[])
+                .unwrap();
+            let shape = BatchShape::for_spaces(
+                count,
+                prepared.observation_space(),
+                prepared.action_space(),
+            )
+            .unwrap();
+            batch_memory_needed(&*prepared, &shape)
+        }
+
+        #[test]
+        fn test_user_connection_batch_and_memory_limits_isolate_users() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let created =
+                add_users(&users_path, &["alice".to_string(), "bob".to_string()]).unwrap();
+            let alice_token = created[0].1.clone();
+            let bob_token = created[1].1.clone();
+            set_user_line_limits(&users_path, "alice", "batches=1 memory-mib=1");
+            set_user_line_limits(&users_path, "bob", "batches=2 memory-mib=8");
+
+            let (addr, users, _) = start_users_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    max_batches: 8,
+                    max_connections: 16,
+                    max_memory: 32 * MIB,
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path.clone()),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                LOGIN_TIMEOUT,
+                Duration::from_secs(60),
+            );
+
+            // 1. Alice's batch limit of 1 refuses her 2nd batch while bob opens 2 and steps both.
+            let mut alice_batch = connect_cartpole_with_token(addr, 2, &alice_token).unwrap();
+            alice_batch.reset(Some(1)).unwrap();
+            match connect_cartpole_with_token(addr, 2, &alice_token)
+                .err()
+                .unwrap()
+            {
+                ConnectionError::Refused { code, message } => {
+                    assert_eq!(code, RefusalCode::UserLimit);
+                    assert!(message.contains("batches"), "{message}");
+                    assert!(message.contains('1'), "{message}");
+                }
+                other => panic!("expected UserLimit for batches, got {other:?}"),
+            }
+
+            let mut bob_a = connect_cartpole_with_token(addr, 2, &bob_token).unwrap();
+            let mut bob_b = connect_cartpole_with_token(addr, 2, &bob_token).unwrap();
+            bob_a.reset(Some(2)).unwrap();
+            bob_b.reset(Some(3)).unwrap();
+            bob_a.step(Actions::Discrete(&[0, 1])).unwrap();
+            bob_b.step(Actions::Discrete(&[1, 0])).unwrap();
+
+            // 2. Alice's connection limit is batches + 4 = 5: 1 open batch + 4 extra connections
+            // succeed, 6th gets UserLimit while bob still connects and lists.
+            let mut alice_conns = Vec::new();
+            for _ in 0..4 {
+                alice_conns.push(raw_login(addr, &alice_token));
+            }
+            {
+                let mut extra = raw_connect(addr);
+                let mut out = Vec::new();
+                encode_login(&alice_token, &mut out);
+                extra.send(&out).unwrap();
+                let refusal = expect_refusal_and_close(&mut extra, None, RefusalCode::UserLimit);
+                assert!(
+                    refusal.message.contains("connections"),
+                    "{}",
+                    refusal.message
+                );
+                assert!(refusal.message.contains('5'), "{}", refusal.message);
+            }
+            let bob_cfg = RemoteConfig {
+                timeout: TEST_TIMEOUT,
+                token: Some(Token::new(&bob_token).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            assert!(!list_environments(&bob_cfg).unwrap().is_empty());
+
+            // Dropping one of alice's connections frees a connection place.
+            alice_conns.pop();
+            let _replacement = retry_until(TEST_TIMEOUT, || {
+                let mut conn = raw_connect(addr);
+                let mut out = Vec::new();
+                let mut body = Vec::new();
+                encode_login(&alice_token, &mut out);
+                conn.send(&out).map_err(|e| format!("{e:?}"))?;
+                match conn.receive(ANY_KIND, None, &mut body) {
+                    Ok(MessageKind::LoggedIn) => Ok(conn),
+                    other => Err(format!("{other:?}")),
+                }
+            });
+            drop(_replacement);
+            alice_conns.clear();
+            drop(alice_batch);
+            drop(bob_a);
+            drop(bob_b);
+
+            // 3. Batch that could never fit in alice's memory gets UserLimit naming memory, limit
+            // and what the batch needs.
+            let over_1mib_count = 6_000;
+            let over_1mib_needed = cartpole_memory_needed(over_1mib_count);
+            assert!(over_1mib_needed > MIB && over_1mib_needed < 32 * MIB);
+            let (code, message) = retry_until(TEST_TIMEOUT, || {
+                match connect_cartpole_with_token(addr, over_1mib_count, &alice_token) {
+                    Err(ConnectionError::Refused { code, message })
+                        if message.contains("memory") =>
+                    {
+                        Ok((code, message))
+                    }
+                    Ok(_) => Err("unexpectedly opened".to_string()),
+                    Err(err) => Err(format!("{err:?}")),
+                }
+            });
+            assert_eq!(code, RefusalCode::UserLimit);
+            assert!(message.contains(&MIB.to_string()), "{message}");
+            assert!(message.contains(&over_1mib_needed.to_string()), "{message}");
+
+            // 4. Batch that fits once in alice's memory, and a second that does not fit now.
+            set_user_line_limits(&users_path, "alice", "batches=2 memory-mib=1");
+            users.refresh();
+            users.refresh();
+
+            let half_plus_count = 2_500;
+            let half_plus_needed = cartpole_memory_needed(half_plus_count);
+            assert!(half_plus_needed <= MIB && half_plus_needed * 2 > MIB);
+            let mut alice_big =
+                connect_cartpole_with_token(addr, half_plus_count, &alice_token).unwrap();
+            alice_big.reset(Some(4)).unwrap();
+
+            match connect_cartpole_with_token(addr, half_plus_count, &alice_token)
+                .err()
+                .unwrap()
+            {
+                ConnectionError::Refused { code, message } => {
+                    assert_eq!(code, RefusalCode::UserLimit);
+                    assert!(message.contains("memory"), "{message}");
+                    assert!(message.contains(&MIB.to_string()), "{message}");
+                    assert!(message.contains(&half_plus_needed.to_string()), "{message}");
+                }
+                other => panic!("expected UserLimit for memory, got {other:?}"),
+            }
+            // Bob still opens and steps the same size batch.
+            let mut bob_big =
+                connect_cartpole_with_token(addr, half_plus_count, &bob_token).unwrap();
+            bob_big.reset(Some(5)).unwrap();
+            drop(alice_big);
+            drop(bob_big);
+
+            // 5. BatchTooLarge for the server's own limits is checked before UserLimit, and the
+            // server's own connection limit returns ServerFull after login.
+            let small_server_path = dir.file("small_users.txt");
+            let small_alice = add_users(&small_server_path, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+            set_user_line_limits(&small_server_path, "alice", "batches=2 memory-mib=1");
+            let (small_addr, _, _) = start_users_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    max_connections: 2,
+                    max_memory: 2 * MIB,
+                    timeout: TEST_TIMEOUT,
+                    users: Some(small_server_path),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                LOGIN_TIMEOUT,
+                Duration::from_secs(60),
+            );
+            let over_server_count = 12_000;
+            assert!(cartpole_memory_needed(over_server_count) > 2 * MIB);
+            assert!(matches!(
+                connect_cartpole_with_token(small_addr, over_server_count, &small_alice).err(),
+                Some(ConnectionError::Refused {
+                    code: RefusalCode::BatchTooLarge,
+                    ..
+                })
+            ));
+
+            let _c1 = raw_login(small_addr, &small_alice);
+            let _c2 = raw_login(small_addr, &small_alice);
+            let mut c3 = raw_connect(small_addr);
+            let mut out = Vec::new();
+            encode_login(&small_alice, &mut out);
+            c3.send(&out).unwrap();
+            let refusal = expect_refusal_and_close(&mut c3, None, RefusalCode::ServerFull);
+            assert!(
+                refusal.message.contains("connections"),
+                "{}",
+                refusal.message
+            );
+            assert!(refusal.message.contains('2'), "{}", refusal.message);
+        }
+
+        // Environment whose second `build()` call panics, exercising panic unwinding inside
+        // `prepared.build` while the user's step gate, batch, memory and connection guards are
+        // all held.
+        static BUILD_PANIC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        settings! {
+            #[derive(Copy)]
+            struct BuildPanicConfig {}
+        }
+
+        struct BuildPanicEnv;
+
+        impl BuildPanicEnv {
+            const OBS_BYTES: usize = 90_000;
+        }
+
+        impl Environment for BuildPanicEnv {
+            type Action = Discrete;
+            type Observation = Array<u8>;
+
+            fn action_space(&self) -> ActionSpace {
+                ActionSpace::Discrete(2)
+            }
+
+            fn observation_space(&self) -> ObservationSpace {
+                ObservationSpace::single(
+                    "pixels",
+                    Space::Byte {
+                        shape: vec![Self::OBS_BYTES],
+                        low: vec![0],
+                        high: vec![255],
+                    },
+                )
+            }
+
+            fn reset_into(&mut self, _seed: Option<u64>, obs: &mut [u8]) {
+                obs.fill(0);
+            }
+
+            fn step_into(
+                &mut self,
+                _action: u32,
+                obs: &mut [u8],
+            ) -> Result<StepOutcome, StepError> {
+                obs.fill(0);
+                Ok(StepOutcome {
+                    reward: 0.0,
+                    terminated: false,
+                    truncated: false,
+                })
+            }
+        }
+
+        impl EnvConfig for BuildPanicConfig {
+            const NAME: &'static str = "BuildPanic";
+            const VERSION: u32 = 1;
+            type Env = BuildPanicEnv;
+
+            fn build(&self) -> Result<Self::Env, SettingError> {
+                if BUILD_PANIC_CALLS.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    panic!("intentional panic while building batch");
+                }
+                Ok(BuildPanicEnv)
+            }
+        }
+
+        settings! {
+            #[derive(Copy)]
+            struct HeavyStepPanicConfig {}
+        }
+
+        struct HeavyStepPanicEnv;
+
+        impl HeavyStepPanicEnv {
+            const OBS_BYTES: usize = 180_000;
+        }
+
+        impl Environment for HeavyStepPanicEnv {
+            type Action = Discrete;
+            type Observation = Array<u8>;
+
+            fn action_space(&self) -> ActionSpace {
+                ActionSpace::Discrete(2)
+            }
+
+            fn observation_space(&self) -> ObservationSpace {
+                ObservationSpace::single(
+                    "pixels",
+                    Space::Byte {
+                        shape: vec![Self::OBS_BYTES],
+                        low: vec![0],
+                        high: vec![255],
+                    },
+                )
+            }
+
+            fn reset_into(&mut self, _seed: Option<u64>, obs: &mut [u8]) {
+                obs.fill(0);
+            }
+
+            fn step_into(
+                &mut self,
+                _action: u32,
+                _obs: &mut [u8],
+            ) -> Result<StepOutcome, StepError> {
+                panic!("intentional panic while stepping batch");
+            }
+        }
+
+        impl EnvConfig for HeavyStepPanicConfig {
+            const NAME: &'static str = "HeavyStepPanic";
+            const VERSION: u32 = 1;
+            type Env = HeavyStepPanicEnv;
+
+            fn build(&self) -> Result<Self::Env, SettingError> {
+                Ok(HeavyStepPanicEnv)
+            }
+        }
+
+        #[test]
+        fn test_user_resources_return_on_close_panic_idle_and_withdrawal() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let created = add_users(&users_path, &["alice".to_string()]).unwrap();
+            let alice_token = created[0].1.clone();
+            set_user_line_limits(
+                &users_path,
+                "alice",
+                "batches=1 memory-mib=1 steps-at-once=1",
+            );
+
+            let mut registry = Registry::with_builtins();
+            registry.add::<BuildPanicConfig>().unwrap();
+            registry.add::<HeavyStepPanicConfig>().unwrap();
+
+            // CartPole count whose footprint takes more than half of 1 MiB, so any leaked byte
+            // prevents opening a replacement.
+            let heavy_count = 2_500;
+            let heavy_needed = cartpole_memory_needed(heavy_count);
+            assert!(heavy_needed <= MIB && heavy_needed * 2 > MIB);
+
+            let (addr, users, _) = start_users_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    max_batches: 2,
+                    max_connections: 10,
+                    max_memory: 2 * MIB,
+                    timeout: TEST_TIMEOUT,
+                    idle_timeout: Some(Duration::from_millis(250)),
+                    users: Some(users_path.clone()),
+                    ..ServerConfig::default()
+                },
+                registry,
+                LOGIN_TIMEOUT,
+                Duration::from_secs(60),
+            );
+            let alice_user = users.find(&alice_token).unwrap();
+
+            // Hold 4 extra connections so the 5th connection exercises alice's connection limit too.
+            let _extra_conns: Vec<_> = (0..4).map(|_| raw_login(addr, &alice_token)).collect();
+
+            // 1. Closing a batch returns connection, batch, memory and step pass.
+            let mut batch = connect_cartpole_with_token(addr, heavy_count, &alice_token).unwrap();
+            batch.reset(Some(1)).unwrap();
+            batch
+                .step(Actions::Discrete(&vec![0u32; heavy_count]))
+                .unwrap();
+            drop(batch);
+
+            let mut after_close = retry_until(TEST_TIMEOUT, || {
+                connect_cartpole_with_token(addr, heavy_count, &alice_token)
+            });
+            after_close.reset(Some(2)).unwrap();
+            drop(after_close);
+
+            // 2. Panicking while building a batch returns every place, byte and step pass.
+            BUILD_PANIC_CALLS.store(0, Ordering::SeqCst);
+            let build_err = retry_until(TEST_TIMEOUT, || {
+                BUILD_PANIC_CALLS.store(0, Ordering::SeqCst);
+                match connect_named_with_token(addr, "BuildPanic", 2, vec![], &alice_token) {
+                    Err(ConnectionError::Lost(kind)) => Ok(kind),
+                    Ok(_) => Err("unexpectedly opened".to_string()),
+                    Err(err) => Err(format!("{err:?}")),
+                }
+            });
+            assert_ne!(build_err, io::ErrorKind::Other);
+
+            let mut after_build_panic = retry_until(TEST_TIMEOUT, || {
+                connect_cartpole_with_token(addr, heavy_count, &alice_token)
+            });
+            after_build_panic.reset(Some(3)).unwrap();
+            after_build_panic
+                .step(Actions::Discrete(&vec![0u32; heavy_count]))
+                .unwrap();
+            drop(after_build_panic);
+
+            // 3. Panicking while stepping returns every place, byte and step pass.
+            let mut step_panic = retry_until(TEST_TIMEOUT, || {
+                connect_named_with_token(addr, "HeavyStepPanic", 1, vec![], &alice_token)
+            });
+            assert!(matches!(
+                step_panic.step(Actions::Discrete(&[0])).err(),
+                Some(BatchError::Connection(ConnectionError::Lost(_)))
+            ));
+            drop(step_panic);
+
+            let mut after_step_panic = retry_until(TEST_TIMEOUT, || {
+                connect_cartpole_with_token(addr, heavy_count, &alice_token)
+            });
+            after_step_panic.reset(Some(4)).unwrap();
+            after_step_panic
+                .step(Actions::Discrete(&vec![0u32; heavy_count]))
+                .unwrap();
+
+            // 4. Idle timeout returns every place, byte and step pass while client is still open.
+            let mut after_idle = retry_until(TEST_TIMEOUT, || {
+                connect_cartpole_with_token(addr, heavy_count, &alice_token)
+            });
+            after_idle.reset(Some(5)).unwrap();
+            after_idle
+                .step(Actions::Discrete(&vec![0u32; heavy_count]))
+                .unwrap();
+            assert!(matches!(
+                after_step_panic
+                    .step(Actions::Discrete(&vec![0u32; heavy_count]))
+                    .err(),
+                Some(BatchError::Connection(ConnectionError::Refused {
+                    code: RefusalCode::Idle,
+                    ..
+                }))
+            ));
+            drop(after_step_panic);
+            drop(after_idle);
+            drop(_extra_conns);
+
+            // Confirm alice's budgets are completely back to zero before testing withdrawal.
+            retry_until(TEST_TIMEOUT, || {
+                if alice_user.budgets().connections().in_use() == 0
+                    && alice_user.budgets().batches().in_use() == 0
+                    && alice_user.budgets().memory().in_use() == 0
+                    && alice_user.budgets().steps().active() == 0
+                {
+                    Ok(())
+                } else {
+                    Err("waiting for alice budgets to drain")
+                }
+            });
+
+            // 5. Withdrawal returns both the user's and the server's places, bytes and step pass.
+            let withdraw_path = dir.file("withdraw.txt");
+            let created =
+                add_users(&withdraw_path, &["alice".to_string(), "bob".to_string()]).unwrap();
+            let w_alice = created[0].1.clone();
+            let w_bob = created[1].1.clone();
+            let (w_addr, w_users, _) = start_users_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    max_batches: 1,
+                    max_connections: 1,
+                    max_memory: heavy_needed,
+                    timeout: TEST_TIMEOUT,
+                    users: Some(withdraw_path.clone()),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                LOGIN_TIMEOUT,
+                Duration::from_millis(25),
+            );
+            let old_alice = w_users.find(&w_alice).unwrap();
+            let mut alice_w = connect_cartpole_with_token(w_addr, heavy_count, &w_alice).unwrap();
+            alice_w.reset(Some(6)).unwrap();
+
+            remove_user(&withdraw_path, "alice").unwrap();
+            let mut bob_w = retry_until(TEST_TIMEOUT, || {
+                connect_cartpole_with_token(w_addr, heavy_count, &w_bob)
+            });
+            bob_w.reset(Some(7)).unwrap();
+            bob_w
+                .step(Actions::Discrete(&vec![0u32; heavy_count]))
+                .unwrap();
+
+            assert_eq!(old_alice.budgets().connections().in_use(), 0);
+            assert_eq!(old_alice.budgets().batches().in_use(), 0);
+            assert_eq!(old_alice.budgets().memory().in_use(), 0);
+            assert_eq!(old_alice.budgets().steps().active(), 0);
+            assert!(matches!(
+                alice_w
+                    .step(Actions::Discrete(&vec![0u32; heavy_count]))
+                    .err(),
+                Some(BatchError::Connection(ConnectionError::Refused {
+                    code: RefusalCode::LoginRefused,
+                    ..
+                }))
+            ));
+            drop(alice_w);
+            drop(bob_w);
+        }
+
+        #[test]
+        fn test_lobby_isolates_logged_in_users_and_reclaims_timed_out_strangers() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let created =
+                add_users(&users_path, &["alice".to_string(), "bob".to_string()]).unwrap();
+            let alice_token = created[0].1.clone();
+            let bob_token = created[1].1.clone();
+
+            let (addr, _, lobby) = start_users_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path.clone()),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                LOGIN_TIMEOUT,
+                Duration::from_secs(60),
+            );
+
+            // Alice already has an open batch and a logged-in connection before the lobby fills.
+            let mut alice_open = connect_cartpole_with_token(addr, 2, &alice_token).unwrap();
+            alice_open.reset(Some(1)).unwrap();
+            let mut alice_logged_in = raw_login(addr, &alice_token);
+
+            // 64 silent strangers from 127.0.0.1 fill the whole lobby (loopback is exempt from 8).
+            let mut strangers: Vec<TcpStream> =
+                (0..64).map(|_| TcpStream::connect(addr).unwrap()).collect();
+            retry_until(TEST_TIMEOUT, || {
+                if lobby.total() == 64 {
+                    Ok(())
+                } else {
+                    Err(format!("lobby total = {}", lobby.total()))
+                }
+            });
+
+            // A 65th connection is closed at once.
+            {
+                let mut overflow = raw_connect(addr);
+                let mut body = Vec::new();
+                assert!(matches!(
+                    overflow.receive(ANY_KIND, None, &mut body),
+                    Err(ReceiveError::Connection(ConnectionError::Lost(_)))
+                ));
+            }
+
+            // While the lobby is full, alice keeps stepping AND opens a batch on her already
+            // logged-in connection.
+            alice_open.step(Actions::Discrete(&[0, 1])).unwrap();
+            {
+                let mut out = Vec::new();
+                let mut body = Vec::new();
+                encode_open(&cartpole_open_req(2), &mut out).unwrap();
+                alice_logged_in.send(&out).unwrap();
+                assert_eq!(
+                    alice_logged_in.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Opened
+                );
+                let opened = decode_opened(&body).unwrap();
+                let shape =
+                    BatchShape::for_spaces(2, &opened.observation_space, &opened.action_space)
+                        .unwrap();
+                encode_reset(Some(2), &mut out);
+                alice_logged_in.send(&out).unwrap();
+                assert_eq!(
+                    alice_logged_in
+                        .receive(ANY_KIND, Some(&shape), &mut body)
+                        .unwrap(),
+                    MessageKind::Observations
+                );
+            }
+
+            // Once a stranger leaves, bob can log in and step.
+            strangers.pop();
+            let mut bob = retry_until(TEST_TIMEOUT, || {
+                connect_cartpole_with_token(addr, 2, &bob_token)
+            });
+            bob.reset(Some(3)).unwrap();
+            bob.step(Actions::Discrete(&[1, 0])).unwrap();
+
+            // Logging in on a lobby connection frees its lobby place immediately.
+            let logging_in_stream = TcpStream::connect(addr).unwrap();
+            retry_until(TEST_TIMEOUT, || {
+                if lobby.total() == 64 {
+                    Ok(())
+                } else {
+                    Err(format!("lobby total = {}", lobby.total()))
+                }
+            });
+            let mut conn = Connection::new(logging_in_stream, TEST_TIMEOUT).unwrap();
+            let mut out = Vec::new();
+            let mut body = Vec::new();
+            encode_login(&bob_token, &mut out);
+            conn.send(&out).unwrap();
+            assert_eq!(
+                conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::LoggedIn
+            );
+            let _after_login = retry_until(TEST_TIMEOUT, || {
+                connect_cartpole_with_token(addr, 2, &alice_token)
+            });
+            drop(strangers);
+
+            // Slow strangers lose their lobby places when `login_timeout` runs out.
+            let (timed_addr, _, timed_lobby) = start_users_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                Duration::from_millis(200),
+                Duration::from_secs(60),
+            );
+            let _slow_strangers: Vec<TcpStream> = (0..64)
+                .map(|_| TcpStream::connect(timed_addr).unwrap())
+                .collect();
+            retry_until(TEST_TIMEOUT, || {
+                if timed_lobby.total() == 64 {
+                    Ok(())
+                } else {
+                    Err(format!("timed lobby total = {}", timed_lobby.total()))
+                }
+            });
+            let mut alice_after_timeout = retry_until(Duration::from_secs(2), || {
+                connect_cartpole_with_token(timed_addr, 2, &alice_token)
+            });
+            alice_after_timeout.reset(Some(4)).unwrap();
+        }
+
+        #[test]
+        fn test_live_limit_changes_raise_and_lower() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let alice_token = add_users(&users_path, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+            let alice_line = fs::read_to_string(&users_path).unwrap();
+            fs::write(
+                &users_path,
+                format!("* batches=1 memory-mib=1 steps-at-once=1\n{alice_line}"),
+            )
+            .unwrap();
+
+            let count = 2_500;
+            let needed = cartpole_memory_needed(count);
+            assert!(needed <= MIB && needed * 2 > MIB);
+
+            let (addr, users, _) = start_users_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path.clone()),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                LOGIN_TIMEOUT,
+                Duration::from_secs(60),
+            );
+
+            let mut first = connect_cartpole_with_token(addr, count, &alice_token).unwrap();
+            first.reset(Some(1)).unwrap();
+            assert!(matches!(
+                connect_cartpole_with_token(addr, count, &alice_token).err(),
+                Some(ConnectionError::Refused {
+                    code: RefusalCode::UserLimit,
+                    ..
+                })
+            ));
+
+            // Raise limits through `*` while the server runs.
+            fs::write(
+                &users_path,
+                format!("* batches=2 memory-mib=2 steps-at-once=2\n{alice_line}"),
+            )
+            .unwrap();
+            users.refresh();
+            users.refresh();
+
+            let mut second = connect_cartpole_with_token(addr, count, &alice_token).unwrap();
+            second.reset(Some(2)).unwrap();
+
+            // Lower limits below what is in use: both open batches carry on, new ones are refused.
+            fs::write(
+                &users_path,
+                format!("* batches=1 memory-mib=1 steps-at-once=1\n{alice_line}"),
+            )
+            .unwrap();
+            users.refresh();
+            users.refresh();
+
+            first.step(Actions::Discrete(&vec![0u32; count])).unwrap();
+            second.step(Actions::Discrete(&vec![1u32; count])).unwrap();
+            match connect_cartpole_with_token(addr, count, &alice_token)
+                .err()
+                .unwrap()
+            {
+                ConnectionError::Refused { code, message } => {
+                    assert_eq!(code, RefusalCode::UserLimit);
+                    assert!(message.contains("batches"), "{message}");
+                    assert!(message.contains('1'), "{message}");
+                }
+                other => panic!("expected UserLimit after lowering, got {other:?}"),
+            }
+
+            // Dropping one batch still leaves 1 in use (at the limit of 1).
+            drop(second);
+            retry_until(TEST_TIMEOUT, || {
+                if users
+                    .find(&alice_token)
+                    .unwrap()
+                    .budgets()
+                    .batches()
+                    .in_use()
+                    == 1
+                {
+                    Ok(())
+                } else {
+                    Err("waiting for second batch to close")
+                }
+            });
+            assert!(matches!(
+                connect_cartpole_with_token(addr, count, &alice_token).err(),
+                Some(ConnectionError::Refused {
+                    code: RefusalCode::UserLimit,
+                    ..
+                })
+            ));
+
+            // Dropping the remaining batch allows opening one again.
+            drop(first);
+            let mut replacement = retry_until(TEST_TIMEOUT, || {
+                connect_cartpole_with_token(addr, count, &alice_token)
+            });
+            replacement.reset(Some(3)).unwrap();
+        }
+
+        // Shared probe used to test that two steps of one user never overlap when steps-at-once=1.
+        struct StepProbe {
+            in_step: AtomicUsize,
+            peak: AtomicUsize,
+            entered_total: AtomicUsize,
+            gate: Mutex<(bool, bool)>,
+            cond: Condvar,
+        }
+
+        static STEP_PROBE: std::sync::LazyLock<StepProbe> =
+            std::sync::LazyLock::new(|| StepProbe {
+                in_step: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                entered_total: AtomicUsize::new(0),
+                gate: Mutex::new((false, false)),
+                cond: Condvar::new(),
+            });
+
+        settings! {
+            #[derive(Copy)]
+            struct TrackedStepConfig {
+                pub hold: bool = false,
+                pub track: bool = false,
+            }
+        }
+
+        struct TrackedStepEnv {
+            hold: bool,
+            track: bool,
+        }
+
+        impl Environment for TrackedStepEnv {
+            type Action = Discrete;
+            type Observation = Discrete;
+
+            fn action_space(&self) -> ActionSpace {
+                ActionSpace::Discrete(2)
+            }
+
+            fn observation_space(&self) -> ObservationSpace {
+                ObservationSpace::single("state", Space::Discrete(2))
+            }
+
+            fn reset_into(&mut self, _seed: Option<u64>, state: &mut u32) {
+                *state = 0;
+            }
+
+            fn step_into(&mut self, _: u32, state: &mut u32) -> Result<StepOutcome, StepError> {
+                if self.track {
+                    let now = STEP_PROBE.in_step.fetch_add(1, Ordering::SeqCst) + 1;
+                    STEP_PROBE.peak.fetch_max(now, Ordering::SeqCst);
+                    STEP_PROBE.entered_total.fetch_add(1, Ordering::SeqCst);
+                }
+                if self.hold {
+                    let mut state_guard = STEP_PROBE.gate.lock().unwrap();
+                    state_guard.0 = true;
+                    STEP_PROBE.cond.notify_all();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !state_guard.1 {
+                        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        let (guard, _) = STEP_PROBE.cond.wait_timeout(state_guard, left).unwrap();
+                        state_guard = guard;
+                    }
+                }
+                if self.track {
+                    STEP_PROBE.in_step.fetch_sub(1, Ordering::SeqCst);
+                }
+                *state = 1;
+                Ok(StepOutcome {
+                    reward: 1.0,
+                    terminated: false,
+                    truncated: false,
+                })
+            }
+        }
+
+        impl EnvConfig for TrackedStepConfig {
+            const NAME: &'static str = "TrackedStep";
+            const VERSION: u32 = 1;
+            type Env = TrackedStepEnv;
+
+            fn build(&self) -> Result<Self::Env, SettingError> {
+                Ok(TrackedStepEnv {
+                    hold: self.hold,
+                    track: self.track,
+                })
+            }
+        }
+
+        // Large-reply environment used to block a non-reading client in `conn.send`.
+        static BIG_REPLY_STEPS: AtomicUsize = AtomicUsize::new(0);
+
+        settings! {
+            #[derive(Copy)]
+            struct BigReplyConfig {}
+        }
+
+        struct BigReplyEnv;
+
+        impl BigReplyEnv {
+            const OBS_BYTES: usize = 512 * 1024;
+        }
+
+        impl Environment for BigReplyEnv {
+            type Action = Discrete;
+            type Observation = Array<u8>;
+
+            fn action_space(&self) -> ActionSpace {
+                ActionSpace::Discrete(2)
+            }
+
+            fn observation_space(&self) -> ObservationSpace {
+                ObservationSpace::single(
+                    "pixels",
+                    Space::Byte {
+                        shape: vec![Self::OBS_BYTES],
+                        low: vec![0],
+                        high: vec![255],
+                    },
+                )
+            }
+
+            fn reset_into(&mut self, _seed: Option<u64>, obs: &mut [u8]) {
+                obs.fill(0);
+            }
+
+            fn step_into(
+                &mut self,
+                _action: u32,
+                obs: &mut [u8],
+            ) -> Result<StepOutcome, StepError> {
+                BIG_REPLY_STEPS.fetch_add(1, Ordering::SeqCst);
+                obs.fill(1);
+                Ok(StepOutcome {
+                    reward: 1.0,
+                    terminated: true,
+                    truncated: false,
+                })
+            }
+        }
+
+        impl EnvConfig for BigReplyConfig {
+            const NAME: &'static str = "BigReply";
+            const VERSION: u32 = 1;
+            type Env = BigReplyEnv;
+
+            fn build(&self) -> Result<Self::Env, SettingError> {
+                Ok(BigReplyEnv)
+            }
+        }
+
+        #[test]
+        fn test_step_gate_serialises_one_user_and_releases_before_sending() {
+            STEP_PROBE.in_step.store(0, Ordering::SeqCst);
+            STEP_PROBE.peak.store(0, Ordering::SeqCst);
+            STEP_PROBE.entered_total.store(0, Ordering::SeqCst);
+            *STEP_PROBE.gate.lock().unwrap() = (false, false);
+            BIG_REPLY_STEPS.store(0, Ordering::SeqCst);
+
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let created =
+                add_users(&users_path, &["alice".to_string(), "bob".to_string()]).unwrap();
+            let alice_token = created[0].1.clone();
+            let bob_token = created[1].1.clone();
+            set_user_line_limits(
+                &users_path,
+                "alice",
+                "batches=3 memory-mib=16 steps-at-once=1",
+            );
+            set_user_line_limits(
+                &users_path,
+                "bob",
+                "batches=2 memory-mib=16 steps-at-once=1",
+            );
+
+            let mut registry = Registry::with_builtins();
+            registry.add::<TrackedStepConfig>().unwrap();
+            registry.add::<BigReplyConfig>().unwrap();
+
+            let (addr, _, _) = start_users_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path),
+                    ..ServerConfig::default()
+                },
+                registry,
+                LOGIN_TIMEOUT,
+                Duration::from_secs(60),
+            );
+
+            // Part 1: Two batches of alice never step at the same time, while bob steps freely.
+            let mut alice_one = connect_named_with_token(
+                addr,
+                "TrackedStep",
+                1,
+                vec![
+                    ("hold".to_string(), Value::Flag(true)),
+                    ("track".to_string(), Value::Flag(true)),
+                ],
+                &alice_token,
+            )
+            .unwrap();
+            let mut alice_two = connect_named_with_token(
+                addr,
+                "TrackedStep",
+                1,
+                vec![
+                    ("hold".to_string(), Value::Flag(false)),
+                    ("track".to_string(), Value::Flag(true)),
+                ],
+                &alice_token,
+            )
+            .unwrap();
+            let mut bob_batch =
+                connect_named_with_token(addr, "TrackedStep", 1, vec![], &bob_token).unwrap();
+            alice_one.reset(Some(1)).unwrap();
+            alice_two.reset(Some(2)).unwrap();
+            bob_batch.reset(Some(3)).unwrap();
+
+            let t1 = thread::spawn(move || {
+                alice_one.step(Actions::Discrete(&[0])).unwrap();
+            });
+            {
+                let mut guard = STEP_PROBE.gate.lock().unwrap();
+                let deadline = Instant::now() + TEST_TIMEOUT;
+                while !guard.0 {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "batch 1 never entered step_into");
+                    let (g, _) = STEP_PROBE.cond.wait_timeout(guard, left).unwrap();
+                    guard = g;
+                }
+            }
+
+            let t2 = thread::spawn(move || {
+                alice_two.step(Actions::Discrete(&[0])).unwrap();
+            });
+
+            // Building a batch needs a pass too.
+            let token = alice_token.clone();
+            let t3 = thread::spawn(move || {
+                connect_cartpole_with_token(addr, 2, &token).unwrap();
+            });
+
+            // Bob is unaffected by alice's step gate.
+            bob_batch.step(Actions::Discrete(&[0])).unwrap();
+            // Give alice's second batch time to reach the gate and verify it stays blocked.
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(STEP_PROBE.entered_total.load(Ordering::SeqCst), 1);
+            assert!(!t3.is_finished());
+
+            {
+                let mut guard = STEP_PROBE.gate.lock().unwrap();
+                guard.1 = true;
+                STEP_PROBE.cond.notify_all();
+            }
+            t1.join().unwrap();
+            t2.join().unwrap();
+            t3.join().unwrap();
+            assert_eq!(STEP_PROBE.peak.load(Ordering::SeqCst), 1);
+            assert_eq!(STEP_PROBE.entered_total.load(Ordering::SeqCst), 2);
+            drop(bob_batch);
+
+            // Part 2: A client that stops reading replies blocks in `conn.send` without holding
+            // alice's step gate, so alice's other batch still steps immediately.
+            let raw_stream = TcpStream::connect(addr).unwrap();
+            let _ = SockRef::from(&raw_stream).set_recv_buffer_size(4096);
+            let mut stalled_client = Connection::new(raw_stream, TEST_TIMEOUT).unwrap();
+            let mut out = Vec::new();
+            let mut body = Vec::new();
+            encode_login(&alice_token, &mut out);
+            stalled_client.send(&out).unwrap();
+            assert_eq!(
+                stalled_client.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::LoggedIn
+            );
+            encode_open(
+                &OpenRequest {
+                    name: "BigReply".to_string(),
+                    env_version: Some(1),
+                    settings: vec![],
+                    count: 1,
+                    autoreset: Autoreset::SameStep,
+                },
+                &mut out,
+            )
+            .unwrap();
+            stalled_client.send(&out).unwrap();
+            assert_eq!(
+                stalled_client.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::Opened
+            );
+
+            // Pipeline 32 steps (~32 MiB of replies) and read nothing so the server blocks sending.
+            let mut pipelined = Vec::new();
+            let mut one_step = Vec::new();
+            encode_step(Actions::Discrete(&[0]), &mut one_step);
+            for _ in 0..32 {
+                pipelined.extend_from_slice(&one_step);
+            }
+            stalled_client.send(&pipelined).unwrap();
+
+            retry_until(TEST_TIMEOUT, || {
+                if BIG_REPLY_STEPS.load(Ordering::SeqCst) >= 1 {
+                    Ok(())
+                } else {
+                    Err("waiting for first BigReply step")
+                }
+            });
+            assert!(
+                BIG_REPLY_STEPS.load(Ordering::SeqCst) < 32,
+                "stalled client drained all 32 MiB without blocking"
+            );
+
+            // Alice's second batch steps immediately even though the first is blocked sending.
+            let mut other_batch = connect_cartpole_with_token(addr, 2, &alice_token).unwrap();
+            let start = Instant::now();
+            other_batch.reset(Some(9)).unwrap();
+            for _ in 0..5 {
+                other_batch.step(Actions::Discrete(&[0, 1])).unwrap();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "other batch was held up by non-reading client: {:?}",
+                start.elapsed()
+            );
+            assert!(
+                BIG_REPLY_STEPS.load(Ordering::SeqCst) < 32,
+                "stalled client should still be blocked in send"
+            );
+            drop(stalled_client);
+            drop(other_batch);
         }
     }
 }

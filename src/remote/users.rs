@@ -15,7 +15,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use aws_lc_rs::{digest, rand as crypto_rand};
 
-use crate::remote::watch::{Watch, warn};
+use crate::remote::{
+    limits::{UserBudgets, UserLimits},
+    watch::{Watch, warn},
+};
 
 const MAX_USERS_FILE_LEN: usize = 16 * 1024 * 1024;
 const MAX_USER_NAME_LEN: usize = 64;
@@ -23,6 +26,8 @@ const TOKEN_PREFIX: &str = "rgym_";
 const TOKEN_RANDOM_BYTES: usize = 32;
 const SHA256_BYTES: usize = 32;
 const SHA256_HEX_LEN: usize = SHA256_BYTES * 2;
+const MIB: u64 = 1024 * 1024;
+const LIMIT_OPTIONS: &str = "batches=N, memory-mib=N and steps-at-once=N";
 
 /// Errors returned when reading, validating or updating a users file.
 /// No variant carries a token or a token hash.
@@ -116,13 +121,15 @@ impl std::error::Error for UsersError {}
 pub(super) struct User {
     pub(super) name: String,
     removed: AtomicBool,
+    budgets: UserBudgets,
 }
 
 impl User {
-    fn new(name: String) -> Self {
+    fn new(name: String, limits: UserLimits) -> Self {
         User {
             name,
             removed: AtomicBool::new(false),
+            budgets: UserBudgets::new(limits),
         }
     }
 
@@ -131,9 +138,20 @@ impl User {
         self.removed.load(Ordering::Relaxed)
     }
 
+    /// Returns the resource budgets and step gate for this user.
+    pub(super) fn budgets(&self) -> &UserBudgets {
+        &self.budgets
+    }
+
     fn mark_removed(&self) {
         self.removed.store(true, Ordering::Relaxed);
     }
+}
+
+struct UserEntry {
+    name: String,
+    hash: [u8; SHA256_BYTES],
+    limits: UserLimits,
 }
 
 /// Live set of users shared by every connection on a server.
@@ -151,8 +169,8 @@ impl Users {
         let bytes = read_file_limited(&path)?;
         let entries = parse_users(&path, &bytes)?;
         let mut by_hash = HashMap::with_capacity(entries.len());
-        for (name, hash) in entries {
-            by_hash.insert(hash, Arc::new(User::new(name)));
+        for entry in entries {
+            by_hash.insert(entry.hash, Arc::new(User::new(entry.name, entry.limits)));
         }
         Ok(Users {
             path,
@@ -184,12 +202,15 @@ impl Users {
             |entries| {
                 let mut old_map = self.by_hash.write().unwrap_or_else(|err| err.into_inner());
                 let mut new_map = HashMap::with_capacity(entries.len());
-                for (name, hash) in entries {
-                    let user = match old_map.get(&hash) {
-                        Some(existing) if existing.name == name => Arc::clone(existing),
-                        _ => Arc::new(User::new(name)),
+                for entry in entries {
+                    let user = match old_map.get(&entry.hash) {
+                        Some(existing) if existing.name == entry.name => {
+                            existing.budgets.set_limits(entry.limits);
+                            Arc::clone(existing)
+                        }
+                        _ => Arc::new(User::new(entry.name, entry.limits)),
                     };
-                    new_map.insert(hash, user);
+                    new_map.insert(entry.hash, user);
                 }
                 for (old_hash, old_user) in &*old_map {
                     let kept = new_map
@@ -237,7 +258,7 @@ pub fn add_users(path: &Path, names: &[String]) -> Result<Vec<(String, String)>,
         Some(bytes) => {
             let entries = parse_users(path, bytes)?;
             let existing_names: HashSet<&str> =
-                entries.iter().map(|(name, _)| name.as_str()).collect();
+                entries.iter().map(|entry| entry.name.as_str()).collect();
             for name in names {
                 if existing_names.contains(name.as_str()) {
                     return Err(UsersError::DuplicateName { name: name.clone() });
@@ -289,7 +310,7 @@ pub fn remove_user(path: &Path, name: &str) -> Result<(), UsersError> {
     let bytes = read_open_file_limited(path, file)?;
     let entries = parse_users(path, &bytes)?;
 
-    if !entries.iter().any(|(entry_name, _)| entry_name == name) {
+    if !entries.iter().any(|entry| entry.name == name) {
         return Err(UsersError::NotFound {
             name: name.to_string(),
         });
@@ -402,7 +423,83 @@ fn read_open_file_limited(path: &Path, file: File) -> Result<Vec<u8>, UsersError
     Ok(bytes)
 }
 
-fn parse_users(path: &Path, bytes: &[u8]) -> Result<Vec<(String, [u8; SHA256_BYTES])>, UsersError> {
+/// Limits given on one line of the users file. What is left out comes from elsewhere.
+#[derive(Default)]
+struct LimitOverrides {
+    batches: Option<u32>,
+    memory_mib: Option<u32>,
+    steps_at_once: Option<u32>,
+}
+
+impl LimitOverrides {
+    fn apply_to(self, mut limits: UserLimits) -> UserLimits {
+        if let Some(number) = self.batches {
+            limits.max_batches = number as usize;
+        }
+        if let Some(number) = self.memory_mib {
+            limits.max_memory = u64::from(number) * MIB;
+        }
+        if let Some(number) = self.steps_at_once {
+            limits.max_steps_at_once = number as usize;
+        }
+        limits
+    }
+}
+
+fn invalid_line(path: &Path, line: usize, reason: impl Into<String>) -> UsersError {
+    UsersError::InvalidLine {
+        path: path.to_path_buf(),
+        line,
+        reason: reason.into(),
+    }
+}
+
+// Errors never repeat text from the line, because it could be a token.
+fn parse_limits<'a>(
+    path: &Path,
+    line: usize,
+    parts: impl Iterator<Item = &'a str>,
+) -> Result<LimitOverrides, UsersError> {
+    let mut limits = LimitOverrides::default();
+    for part in parts {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        let (name, slot) = match key {
+            "batches" => ("batches", &mut limits.batches),
+            "memory-mib" => ("memory-mib", &mut limits.memory_mib),
+            "steps-at-once" => ("steps-at-once", &mut limits.steps_at_once),
+            _ => {
+                return Err(invalid_line(
+                    path,
+                    line,
+                    format!("unknown text after the user; the options are {LIMIT_OPTIONS}"),
+                ));
+            }
+        };
+        // `parse` alone would also accept a plus sign.
+        let number = value
+            .parse()
+            .ok()
+            .filter(|&number: &u32| number > 0 && !value.starts_with('+'));
+        if number.is_none() {
+            return Err(invalid_line(
+                path,
+                line,
+                format!("{name} must be a whole number from 1 to {}", u32::MAX),
+            ));
+        }
+        if slot.is_some() {
+            return Err(invalid_line(
+                path,
+                line,
+                format!("{name} is given twice; keep one"),
+            ));
+        }
+        *slot = number;
+    }
+    Ok(limits)
+}
+
+fn parse_users(path: &Path, bytes: &[u8]) -> Result<Vec<UserEntry>, UsersError> {
     if bytes.len() > MAX_USERS_FILE_LEN {
         return Err(UsersError::TooLarge {
             path: path.to_path_buf(),
@@ -412,7 +509,8 @@ fn parse_users(path: &Path, bytes: &[u8]) -> Result<Vec<(String, [u8; SHA256_BYT
         path: path.to_path_buf(),
     })?;
 
-    let mut entries = Vec::new();
+    let mut default_limits: Option<UserLimits> = None;
+    let mut raw_entries = Vec::new();
     let mut seen_names = HashSet::new();
     let mut seen_hashes = HashSet::new();
 
@@ -425,60 +523,73 @@ fn parse_users(path: &Path, bytes: &[u8]) -> Result<Vec<(String, [u8; SHA256_BYT
 
         let mut parts = trimmed.split_whitespace();
         let name = parts.next().expect("non-empty trimmed line has a token");
-        let Some(hash_hex) = parts.next() else {
-            return Err(UsersError::InvalidLine {
-                path: path.to_path_buf(),
-                line,
-                reason: "missing token hash; put a name and a 64-digit lower-case hex SHA-256 hash on each line".to_string(),
-            });
-        };
-        if parts.next().is_some() {
-            return Err(UsersError::InvalidLine {
-                path: path.to_path_buf(),
-                line,
-                reason:
-                    "unexpected extra text on line; put only a name and a token hash on each line"
-                        .to_string(),
-            });
+        if name == "*" {
+            if default_limits.is_some() {
+                return Err(invalid_line(
+                    path,
+                    line,
+                    "duplicate default limits line '*'; keep at most one '*' line",
+                ));
+            }
+            let overrides = parse_limits(path, line, parts)?;
+            default_limits = Some(overrides.apply_to(UserLimits::default()));
+            continue;
         }
+
+        let Some(hash_hex) = parts.next() else {
+            return Err(invalid_line(
+                path,
+                line,
+                "missing token hash; put a name and a 64-digit lower-case hex SHA-256 hash on each line",
+            ));
+        };
 
         if !is_valid_name(name) {
-            return Err(UsersError::InvalidLine {
-                path: path.to_path_buf(),
+            return Err(invalid_line(
+                path,
                 line,
                 // The name is left out, because a token may be there by mistake.
-                reason: format!(
+                format!(
                     "invalid user name; use 1 to {MAX_USER_NAME_LEN} ASCII letters, digits, '-', '_' or '.'"
                 ),
-            });
+            ));
         }
         let Some(hash) = decode_hex_sha256(hash_hex) else {
-            return Err(UsersError::InvalidLine {
-                path: path.to_path_buf(),
+            return Err(invalid_line(
+                path,
                 line,
-                reason: "invalid token hash; use 64 lower-case hexadecimal digits".to_string(),
-            });
+                "invalid token hash; use 64 lower-case hexadecimal digits",
+            ));
         };
+        let overrides = parse_limits(path, line, parts)?;
 
         if !seen_names.insert(name.to_string()) {
-            return Err(UsersError::InvalidLine {
-                path: path.to_path_buf(),
+            return Err(invalid_line(
+                path,
                 line,
-                reason: format!("duplicate user name {name:?}; keep only one line for each user"),
-            });
+                format!("duplicate user name {name:?}; keep only one line for each user"),
+            ));
         }
         if !seen_hashes.insert(hash) {
-            return Err(UsersError::InvalidLine {
-                path: path.to_path_buf(),
+            return Err(invalid_line(
+                path,
                 line,
-                reason: "duplicate token hash; give each user a distinct token".to_string(),
-            });
+                "duplicate token hash; give each user a distinct token",
+            ));
         }
 
-        entries.push((name.to_string(), hash));
+        raw_entries.push((name.to_string(), hash, overrides));
     }
 
-    Ok(entries)
+    let base_limits = default_limits.unwrap_or_default();
+    Ok(raw_entries
+        .into_iter()
+        .map(|(name, hash, overrides)| UserEntry {
+            name,
+            hash,
+            limits: overrides.apply_to(base_limits),
+        })
+        .collect())
 }
 
 fn write_file_atomically(
@@ -697,14 +808,43 @@ mod tests {
 
         let cases = [
             ("# ok\n\nalice\n".to_string(), 3, "missing"),
-            (format!("alice {canary_hash} batches=4\n"), 1, "extra"),
-            (format!("alice {canary_hash} # inline\n"), 1, "extra"),
-            (format!("* {canary_hash}\n"), 1, "invalid user name"),
+            (
+                format!("alice {canary_hash} # inline\n"),
+                1,
+                "the options are batches=N",
+            ),
+            (format!("* {canary_hash}\n"), 1, "the options are batches=N"),
             // A token where the name should be, which must not reach the log.
             (
                 format!("rgym_{canary_hash} alice\n"),
                 1,
                 "invalid user name",
+            ),
+            // A token or hash where an option or option value should be.
+            (
+                format!("alice {canary_hash} rgym_{canary_hash}\n"),
+                1,
+                "the options are batches=N",
+            ),
+            (
+                format!("alice {canary_hash} batches=rgym_{canary_hash}\n"),
+                1,
+                "batches",
+            ),
+            (
+                format!("alice {canary_hash} rgym_{canary_hash}=1\n"),
+                1,
+                "the options are batches=N",
+            ),
+            (
+                format!("alice {canary_hash} {short_hash}=1\n"),
+                1,
+                "the options are batches=N",
+            ),
+            (
+                format!("alice {canary_hash} {canary_hash}=1\n"),
+                1,
+                "the options are batches=N",
             ),
             (
                 format!("{} {canary_hash}\n", "a".repeat(MAX_USER_NAME_LEN + 1)),
@@ -889,5 +1029,170 @@ mod tests {
         assert_eq!(errors.len(), 3);
         assert!(!alice_replaced.is_removed());
         assert!(!carol_arc.is_removed());
+    }
+
+    #[test]
+    fn test_limit_options_wildcard_and_preserving_edits() {
+        let dir = TempDir::new();
+        let path = dir.file("users.txt");
+        let alice_tok = "rgym_alice_limits_token";
+        let bob_tok = "rgym_bob_limits_token";
+        let carol_tok = "rgym_carol_limits_token";
+        let alice_hash = encode_hex(&sha256(alice_tok.as_bytes()));
+        let bob_hash = encode_hex(&sha256(bob_tok.as_bytes()));
+        let carol_hash = encode_hex(&sha256(carol_tok.as_bytes()));
+
+        // `*` appears after user lines, omits `steps-at-once`, and users set options in any order.
+        fs::write(
+            &path,
+            format!(
+                "# limits\n\
+                 alice {alice_hash}\n\
+                 bob {bob_hash} steps-at-once=5 batches=10\n\
+                 carol {carol_hash} memory-mib=64 steps-at-once=1 batches=2\n\
+                 * memory-mib=512 batches=6\n"
+            ),
+        )
+        .unwrap();
+
+        let users = Users::load(path.clone()).unwrap();
+        let defaults = UserLimits::default();
+
+        let alice = users.find(alice_tok).unwrap();
+        assert_eq!(alice.budgets().batches().limit(), 6);
+        assert_eq!(alice.budgets().connections().limit(), 10);
+        assert_eq!(alice.budgets().memory().limit(), 512 * MIB);
+        assert_eq!(alice.budgets().steps().limit(), defaults.max_steps_at_once);
+
+        let bob = users.find(bob_tok).unwrap();
+        assert_eq!(bob.budgets().batches().limit(), 10);
+        assert_eq!(bob.budgets().connections().limit(), 14);
+        assert_eq!(bob.budgets().memory().limit(), 512 * MIB);
+        assert_eq!(bob.budgets().steps().limit(), 5);
+
+        let carol = users.find(carol_tok).unwrap();
+        assert_eq!(carol.budgets().batches().limit(), 2);
+        assert_eq!(carol.budgets().connections().limit(), 6);
+        assert_eq!(carol.budgets().memory().limit(), 64 * MIB);
+        assert_eq!(carol.budgets().steps().limit(), 1);
+
+        // `add_users` and `remove_user` keep the `*` line and every other user's limits verbatim.
+        let dave_tok = add_users(&path, &["dave".to_string()]).unwrap()[0]
+            .1
+            .clone();
+        remove_user(&path, "carol").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("* memory-mib=512 batches=6\n"), "{text}");
+        assert!(
+            text.contains(&format!("bob {bob_hash} steps-at-once=5 batches=10\n")),
+            "{text}"
+        );
+        assert!(!text.contains("carol"), "{text}");
+        assert!(text.contains("dave "), "{text}");
+
+        // Refreshing loads dave with the `*` defaults.
+        users.refresh_with(|_| {});
+        users.refresh_with(|_| {});
+        let dave = users.find(&dave_tok).unwrap();
+        assert_eq!(dave.budgets().batches().limit(), 6);
+        assert_eq!(dave.budgets().memory().limit(), 512 * MIB);
+
+        // A bare `*` line is allowed and leaves all limits at `UserLimits::default()`.
+        let bare = dir.file("bare_star.txt");
+        fs::write(&bare, format!("*\nalice {alice_hash}\n")).unwrap();
+        let bare_users = Users::load(bare).unwrap();
+        let bare_alice = bare_users.find(alice_tok).unwrap();
+        assert_eq!(
+            bare_alice.budgets().batches().limit(),
+            defaults.max_batches as u64
+        );
+        assert_eq!(bare_alice.budgets().memory().limit(), defaults.max_memory);
+        assert_eq!(
+            bare_alice.budgets().steps().limit(),
+            defaults.max_steps_at_once
+        );
+    }
+
+    #[test]
+    fn test_invalid_limits_name_the_line_and_the_limit_but_repeat_no_text() {
+        let dir = TempDir::new();
+        let path = dir.file("users.txt");
+        let user = format!("alice {}", "1".repeat(64));
+        // A hash or a token may end up in the wrong place, so no error repeats what it found.
+        let secret = "deadbeef".repeat(8);
+        let range = "whole number from 1 to 4294967295";
+        for (contents, line, expected) in [
+            (format!("{user} batch=4\n"), 1, "the options are batches=N"),
+            (format!("{user} {secret}\n"), 1, "the options are batches=N"),
+            (
+                format!("{user} {secret}=4\n"),
+                1,
+                "the options are batches=N",
+            ),
+            (format!("{user} =4\n"), 1, "the options are batches=N"),
+            (
+                format!("{user} batches=4 batches=4\n"),
+                1,
+                "batches is given twice",
+            ),
+            (
+                "* memory-mib=1 memory-mib=2\n".into(),
+                1,
+                "memory-mib is given twice",
+            ),
+            ("*\n* batches=2\n".into(), 2, "duplicate default limits"),
+            (format!("\n{user} batches=0\n"), 2, range),
+            (format!("{user} memory-mib=0\n"), 1, range),
+            (format!("{user} steps-at-once=0\n"), 1, range),
+            (format!("{user} batches=-1\n"), 1, range),
+            (format!("{user} batches=+2\n"), 1, range),
+            (format!("{user} batches=\n"), 1, range),
+            (format!("{user} batches\n"), 1, range),
+            (format!("{user} batches={secret}\n"), 1, range),
+            (format!("{user} memory-mib=4294967296\n"), 1, range),
+        ] {
+            fs::write(&path, &contents).unwrap();
+            let message = Users::load(path.clone()).err().unwrap().to_string();
+            assert!(
+                message.contains(&format!(":{line}:")),
+                "{contents:?}: {message}"
+            );
+            assert!(message.contains(expected), "{contents:?}: {message}");
+            assert!(!message.contains("deadbeef"), "{message}");
+        }
+    }
+
+    #[test]
+    fn test_refresh_updates_limits_on_same_user_arc_keeping_in_use() {
+        let dir = TempDir::new();
+        let path = dir.file("users.txt");
+        let tok = "rgym_refresh_limits_token";
+        let hash = encode_hex(&sha256(tok.as_bytes()));
+
+        fs::write(&path, format!("* batches=2\nalice {hash} memory-mib=4\n")).unwrap();
+        let users = Users::load(path.clone()).unwrap();
+        let alice = users.find(tok).unwrap();
+
+        let _batch_guard = alice.budgets().batches().try_claim(2).unwrap();
+        let _mem_guard = alice.budgets().memory().try_claim(2 * MIB).unwrap();
+        assert!(alice.budgets().batches().try_claim(1).is_none());
+
+        // Raise limits through both `*` and alice's line, keeping the same Arc<User>.
+        fs::write(
+            &path,
+            format!("* batches=5\nalice {hash} memory-mib=8 steps-at-once=4\n"),
+        )
+        .unwrap();
+        users.refresh_with(|_| {});
+        users.refresh_with(|_| {});
+
+        let alice_after = users.find(tok).unwrap();
+        assert!(Arc::ptr_eq(&alice, &alice_after));
+        assert_eq!(alice.budgets().batches().limit(), 5);
+        assert_eq!(alice.budgets().connections().limit(), 9);
+        assert_eq!(alice.budgets().memory().limit(), 8 * MIB);
+        assert_eq!(alice.budgets().steps().limit(), 4);
+        assert_eq!(alice.budgets().batches().in_use(), 2);
+        assert_eq!(alice.budgets().memory().in_use(), 2 * MIB);
     }
 }

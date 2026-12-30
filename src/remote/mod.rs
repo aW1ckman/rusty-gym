@@ -2,6 +2,7 @@ use std::net::IpAddr;
 
 pub mod client;
 mod connection;
+mod limits;
 pub(crate) mod protocol;
 pub mod server;
 #[cfg_attr(not(feature = "tls"), path = "tls_off.rs")]

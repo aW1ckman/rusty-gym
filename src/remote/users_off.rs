@@ -8,6 +8,8 @@ use std::{
     sync::Arc,
 };
 
+use crate::remote::limits::UserBudgets;
+
 /// Error returned because this build cannot handle a list of users.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsersError;
@@ -33,6 +35,10 @@ pub(super) struct User(Infallible);
 
 impl User {
     pub(super) fn is_removed(&self) -> bool {
+        match self.0 {}
+    }
+
+    pub(super) fn budgets(&self) -> &UserBudgets {
         match self.0 {}
     }
 }
