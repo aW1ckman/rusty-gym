@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::core::batch::ConnectionError;
-use crate::remote::client::Tls;
+use crate::remote::{client::Tls, log::Log};
 
 /// Error returned because this build has no support for TLS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +43,7 @@ impl ServerTls {
         match self.0 {}
     }
 
-    pub(super) fn refresh(&self) {
+    pub(super) fn refresh(&self, _log: &Log) {
         match self.0 {}
     }
 }

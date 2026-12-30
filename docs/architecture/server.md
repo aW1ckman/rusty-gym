@@ -56,6 +56,7 @@ flowchart LR
 | `RemoteConfig`, `Tls`, `Token` | `src/remote/client.rs` | Server address, time limit, largest message, encryption and login |
 | `RemoteBatch` | `src/remote/client.rs` | Implements `Batch` over a connection, private to the crate |
 | `Server`, `ServerConfig` | `src/remote/server.rs` | Accepts connections and runs one batch for each |
+| `LogConfig`, `LogTarget` | `src/remote/server.rs` | Say where [the log](server-log.md) goes |
 | Server binary | `src/main.rs` | Reads the address and options, and starts `Server` |
 
 ## Shared interface
@@ -184,6 +185,7 @@ Threads suit this work because each client keeps its thread busy computing. In t
 | Largest message | 64 MiB | Limits memory for environments with large observations or many action values |
 | Time limit | 30 seconds | Frees connections that stall |
 | Idle limit | 1 hour | Frees batches whose client has forgotten them |
+| Log | stderr with a list of users, otherwise off | Shows an owner who uses the server. [The log design](server-log.md) covers it |
 
 The limits on environments and message size apply only to the server, so a very large batch can work in-process and be refused remotely. The server builds one environment to learn its spaces and its size, and checks the limits before it builds the rest. Clients choose the settings, so an environment still has to limit any setting that decides how much memory it takes, as MiniGrid limits its size. [The limits design](server-limits.md) explains how the memory of a batch is worked out, and why an idle batch ends.
 

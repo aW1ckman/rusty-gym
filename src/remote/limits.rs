@@ -3,14 +3,14 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use crate::remote::is_loopback;
+use crate::remote::{Network, is_loopback};
 
 pub(super) const DEFAULT_MAX_BATCHES: usize = 4;
 pub(super) const DEFAULT_MAX_MEMORY: u64 = 1024 * 1024 * 1024;
@@ -250,28 +250,9 @@ impl Drop for StepGuard<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum LobbyKey {
-    V4(Ipv4Addr),
-    V6Prefix(u64),
-}
-
-fn lobby_key(ip: IpAddr) -> Option<LobbyKey> {
-    if is_loopback(ip) {
-        return None;
-    }
-    Some(match ip {
-        IpAddr::V4(v4) => LobbyKey::V4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => LobbyKey::V4(v4),
-            None => LobbyKey::V6Prefix((u128::from(v6) >> 64) as u64),
-        },
-    })
-}
-
 struct LobbyState {
     total: usize,
-    by_key: HashMap<LobbyKey, usize>,
+    by_key: HashMap<Network, usize>,
 }
 
 /// Counts connections that have not logged in, enforcing both a total limit and a per-address
@@ -285,7 +266,7 @@ pub(super) struct Lobby {
 /// Releases one place in a [`Lobby`] when dropped, including while unwinding.
 pub(super) struct LobbyGuard {
     lobby: Arc<Lobby>,
-    key: Option<LobbyKey>,
+    key: Option<Network>,
 }
 
 impl Default for Lobby {
@@ -311,7 +292,7 @@ impl Lobby {
     /// Claims one lobby place for `ip`, or returns `None` if the lobby or the address limit is
     /// full. Loopback addresses count towards the total limit only.
     pub(super) fn enter(self: &Arc<Self>, ip: IpAddr) -> Option<LobbyGuard> {
-        let key = lobby_key(ip);
+        let key = (!is_loopback(ip)).then(|| Network::of(ip));
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.total >= self.max_total {
             return None;
@@ -370,7 +351,7 @@ impl Drop for LobbyGuard {
 #[cfg(test)]
 mod tests {
     use std::{
-        net::Ipv6Addr,
+        net::{Ipv4Addr, Ipv6Addr},
         sync::{
             Barrier,
             atomic::{AtomicUsize, Ordering},

@@ -1,8 +1,4 @@
-use std::{
-    fmt,
-    io::{self, Write},
-    sync::Mutex,
-};
+use std::{fmt, sync::Mutex};
 
 struct WatchState<T> {
     active: T,
@@ -104,12 +100,6 @@ impl<T: PartialEq> Watch<T> {
             .unwrap_or_else(|err| err.into_inner())
             .parse_count
     }
-}
-
-/// Writes a line to stderr. Unlike `eprintln!`, it does not panic if stderr is closed, which would
-/// end the thread that withdraws access.
-pub(super) fn warn(message: &str) {
-    let _ = writeln!(io::stderr(), "warning: {message}");
 }
 
 fn report_once(last_error: &mut Option<String>, message: String, report: &mut impl FnMut(&str)) {

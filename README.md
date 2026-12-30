@@ -427,7 +427,15 @@ In Rust, set `tls` and `token` in `RemoteConfig`, and turn on the `tls` feature 
 * batches=8 memory-mib=2048 steps-at-once=4
 ```
 
-This is not yet enough for a server that is open to the whole internet, mainly because the server keeps no log. [The access design](docs/architecture/server-access.md#what-must-exist-before-a-first-public-server) lists what is missing.
+A server with a list of users also keeps a log of logins, refusals and batches, so that you can see who uses it and whose access to withdraw. It goes to stderr. To keep it in files instead, name a directory that exists.
+
+```bash
+cargo run --release --features tls -- 0.0.0.0:7450 --users users.txt --cert cert.pem --key key.pem --log logs
+```
+
+The server writes one file a day and deletes each after 14 days, because the log holds the addresses of clients. Change that with `--log-days`, or leave the addresses out with `--log-without-addresses`. [The log design](docs/architecture/server-log.md) lists what is recorded, and what never is.
+
+This is not yet enough for a server that is open to the whole internet. [The access design](docs/architecture/server-access.md#what-must-exist-before-a-first-public-server) lists what is missing.
 
 ### Versions and lost connections
 

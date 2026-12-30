@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::remote::limits::UserBudgets;
+use crate::remote::{limits::UserBudgets, log::Log};
 
 /// Error returned because this build cannot handle a list of users.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +38,10 @@ impl User {
         match self.0 {}
     }
 
+    pub(super) fn name(&self) -> &str {
+        match self.0 {}
+    }
+
     pub(super) fn budgets(&self) -> &UserBudgets {
         match self.0 {}
     }
@@ -54,7 +58,11 @@ impl Users {
         match self.0 {}
     }
 
-    pub(super) fn refresh(&self) {
+    pub(super) fn count(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub(super) fn refresh(&self, _log: &Log) {
         match self.0 {}
     }
 }

@@ -18,10 +18,7 @@ use rustls::{
 };
 
 use crate::core::batch::ConnectionError;
-use crate::remote::{
-    client::Tls,
-    watch::{Watch, warn},
-};
+use crate::remote::{client::Tls, log::Log, watch::Watch};
 
 const MAX_PEM_FILE_LEN: usize = 1024 * 1024;
 
@@ -137,24 +134,28 @@ impl ServerTls {
     }
 
     /// Re-reads the certificate and key files and applies a new pair once two readings in a row
-    /// agree. Keeps the existing certificate on any error and writes each distinct reason to
-    /// stderr once.
-    pub(super) fn refresh(&self) {
-        self.refresh_with(|reason| {
-            warn(&format!("TLS certificate not reloaded: {reason}"));
-        });
+    /// agree. Keeps the existing certificate on any error. Records in `log` a new
+    /// certificate, and each distinct reason for an error once.
+    pub(super) fn refresh(&self, log: &Log) {
+        if self.refresh_with(|reason| log.certificate_refused(reason)) {
+            log.certificate_renewed();
+        }
     }
 
-    fn refresh_with(&self, report: impl FnMut(&str)) {
+    /// Returns whether a new certificate took effect.
+    fn refresh_with(&self, report: impl FnMut(&str)) -> bool {
+        let mut is_renewed = false;
         self.watch.refresh(
             || read_pair(&self.chain_path, &self.key_path),
             |(chain, key)| build_server_config(&self.chain_path, &self.key_path, chain, key),
             |new_config| {
                 let mut guard = self.config.write().unwrap_or_else(|err| err.into_inner());
                 *guard = Arc::new(new_config);
+                is_renewed = true;
             },
             report,
         );
+        is_renewed
     }
 }
 

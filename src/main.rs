@@ -11,7 +11,7 @@ use std::{
 use rusty_gym::{
     envs::registry::Registry,
     remote::{
-        server::{CertificateFiles, Server, ServerConfig},
+        server::{CertificateFiles, LogTarget, Server, ServerConfig},
         users,
     },
 };
@@ -34,11 +34,18 @@ Options:
   --users FILE        Require a login, with the users in FILE (needs --features tls)
   --cert FILE         Encrypt connections with the PEM certificate in FILE (needs --key and --features tls)
   --key FILE          Private key for --cert, in PEM form (needs --cert and --features tls)
+  --log WHERE         Record logins, refusals and batches: stderr, off or a directory for
+                      one file a day (default stderr with --users, otherwise off)
+  --log-days N        Delete files in the log directory after N days (default 14)
+  --log-without-addresses
+                      Leave the addresses of clients out of the log
   -h, --help          Show this message
 
 Commands (need --features tls):
   add-user FILE NAME...  Add one or more users to FILE and print each token once
   remove-user FILE NAME  Remove NAME from FILE";
+
+const DEFAULT_LOG_DAYS: u32 = 14;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -161,6 +168,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command, Strin
     let mut address = None;
     let mut cert = None;
     let mut key = None;
+    let mut log_days = None;
     let mut rest = std::iter::once(first).chain(args);
 
     while let Some(raw_arg) = rest.next() {
@@ -190,6 +198,27 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command, Strin
             "--key" => {
                 key = Some(file_path(&arg, rest.next())?);
             }
+            "--log" => {
+                let value = rest.next().ok_or_else(|| {
+                    format!("{arg} needs a value; pass stderr, off or a directory")
+                })?;
+                config.log.target = match value.to_str() {
+                    Some("stderr") => LogTarget::Stderr,
+                    Some("off") => LogTarget::Off,
+                    _ => LogTarget::Directory {
+                        path: PathBuf::from(value),
+                        days: DEFAULT_LOG_DAYS,
+                    },
+                };
+            }
+            "--log-days" => {
+                let days = whole_number(&arg, rest.next())?;
+                let days = u32::try_from(days).ok().filter(|&days| days > 0);
+                log_days = Some(days.ok_or_else(|| {
+                    format!("{arg} is zero or too large; pass a number such as 14")
+                })?);
+            }
+            "--log-without-addresses" => config.log.addresses = false,
             option if option.starts_with('-') => {
                 return Err(format!(
                     "unknown option {option}; run with --help for usage"
@@ -212,6 +241,17 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command, Strin
         }
         (None, None) => None,
     };
+
+    if let Some(wanted) = log_days {
+        match &mut config.log.target {
+            LogTarget::Directory { days, .. } => *days = wanted,
+            _ => {
+                return Err(
+                    "--log-days needs a directory; pass --log DIRECTORY as well".to_string()
+                );
+            }
+        }
+    }
 
     if let Some(address) = address {
         config.address = address;
@@ -432,6 +472,46 @@ mod tests {
         assert!(USAGE.contains("--key"));
         assert!(USAGE.contains("add-user"));
         assert!(USAGE.contains("remove-user"));
+    }
+
+    #[test]
+    fn test_options_choose_the_log() {
+        let log = |args: &[&str]| match parse(args) {
+            Ok(Command::Serve(config)) => config.log,
+            other => panic!("{args:?} gave {other:?}"),
+        };
+        assert_eq!(log(&[]).target, LogTarget::Auto);
+        assert!(log(&[]).addresses);
+        assert_eq!(log(&["--log", "stderr"]).target, LogTarget::Stderr);
+        assert_eq!(log(&["--log", "off"]).target, LogTarget::Off);
+        let directory = |path: &str, days| LogTarget::Directory {
+            path: PathBuf::from(path),
+            days,
+        };
+        assert_eq!(log(&["--log", "logs"]).target, directory("logs", 14));
+        assert_eq!(log(&["--log", "./off"]).target, directory("./off", 14));
+        for args in [
+            ["--log", "logs", "--log-days", "3"],
+            ["--log-days", "3", "--log", "logs"],
+        ] {
+            assert_eq!(log(&args).target, directory("logs", 3));
+        }
+        assert!(!log(&["--log-without-addresses"]).addresses);
+
+        for args in [
+            vec!["--log"],
+            vec!["--log", "logs", "--log-days"],
+            vec!["--log", "logs", "--log-days", "0"],
+            vec!["--log", "logs", "--log-days", "4294967296"],
+            vec!["--log-days", "3"],
+            vec!["--log", "stderr", "--log-days", "3"],
+        ] {
+            let message = parse(&args).unwrap_err();
+            assert!(message.contains("--log"), "{message}");
+        }
+        for option in ["--log WHERE", "--log-days N", "--log-without-addresses"] {
+            assert!(USAGE.contains(option));
+        }
     }
 
     #[test]
