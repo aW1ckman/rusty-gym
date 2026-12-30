@@ -134,6 +134,18 @@ impl Connection {
         Ok(())
     }
 
+    // Fails once no time is left, or if the socket refuses the limit.
+    fn limit_next_read(&self, deadline: &Deadline) -> Result<(), ConnectionError> {
+        let timeout = deadline.socket_timeout()?;
+        match self.stream.set_read_timeout(timeout) {
+            // macOS refuses every option once a connection is closed in both directions. What has
+            // arrived can still be read, such as the reason for closing, and such a read never
+            // waits.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            result => result.map_err(map_io_error),
+        }
+    }
+
     /// Waits until at least one byte can be read, without consuming it.
     /// `None` waits without a time limit; `Some(limit)` fails with [`ConnectionError::TimedOut`]
     /// once that time has passed. Fails with [`ConnectionError::Lost`] if the peer closes or the
@@ -148,10 +160,7 @@ impl Connection {
         };
         let mut byte = [0u8; 1];
         loop {
-            let timeout = deadline.socket_timeout()?;
-            self.stream
-                .set_read_timeout(timeout)
-                .map_err(map_io_error)?;
+            self.limit_next_read(&deadline)?;
             match self.stream.peek(&mut byte) {
                 Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::UnexpectedEof)),
                 Ok(_) => return Ok(()),
@@ -230,10 +239,7 @@ impl Connection {
         deadline: &Deadline,
     ) -> Result<(), ConnectionError> {
         while !buf.is_empty() {
-            let timeout = deadline.socket_timeout()?;
-            self.stream
-                .set_read_timeout(timeout)
-                .map_err(map_io_error)?;
+            self.limit_next_read(deadline)?;
             match self.stream.read(buf) {
                 Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::UnexpectedEof)),
                 Ok(n) => buf = &mut buf[n..],

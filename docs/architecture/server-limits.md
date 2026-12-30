@@ -70,7 +70,7 @@ The limit is only as good as `heap_size`. An environment that leaves it out coun
 
 `ServerConfig::idle_timeout` is one hour by default and can be turned off. It covers the wait for the first byte of the next request.
 
-When it runs out, the server sends `Failed` with the code idle and closes the connection. The trainer finds this on its next call, as an error that says the batch was idle for too long and what to do. A client therefore looks for a waiting `Failed` when its own send fails. This worked on Linux with messages of up to 64 MiB. Windows may discard the reason and report a lost connection, as it can for other refusals today.
+When it runs out, the server sends `Failed` with the code idle and closes the connection. The trainer finds this on its next call, as an error that says the batch was idle for too long and what to do. A client therefore looks for a waiting `Failed` when its own send fails. This worked on Linux with messages of up to 64 MiB. On macOS the client has to read without a time limit at that point, because the system refuses to set one on a closed connection. Windows may discard the reason and report a lost connection, as it can for other refusals today.
 
 The main trade-off of this design is here. A trainer that pauses for longer than the limit loses its episodes and has to open a new batch. The other choice was to end an idle batch only when another client needs its place. That would interrupt fewer trainers, but whether one survives a pause would depend on what other people do, and connections would have to reach into each other. If an hour proves too short in practice, look at that choice again.
 
