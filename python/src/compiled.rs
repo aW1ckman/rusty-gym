@@ -203,7 +203,7 @@ impl CompiledEnvironment {
         }
         Ok(result
             .err()
-            .map(|RuleError { rule, detail }| (rule, detail)))
+            .map(|RuleError { rule, detail, .. }| (rule, detail)))
     }
 }
 

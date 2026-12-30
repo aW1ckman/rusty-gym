@@ -108,6 +108,7 @@ pub struct BatchEnv<E: Environment> {
 /// `final_lengths` hold the total reward and step count of each finished episode, in the order of
 /// `final_indices`.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct BatchStep<'a> {
     pub observations: Observations<'a>,
     pub rewards: &'a [f32],
@@ -121,6 +122,7 @@ pub struct BatchStep<'a> {
 
 /// Errors returned when creating a batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BatchCreateError {
     Empty,
     /// Returned from a `BatchSpec` whose count does not fit in a `u32`; `BatchEnv::new` never
@@ -180,6 +182,7 @@ impl std::error::Error for BatchCreateError {}
 
 /// Errors returned when a remote batch cannot talk to its server.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConnectionError {
     Lost(io::ErrorKind),
     TimedOut,
@@ -225,6 +228,7 @@ impl std::error::Error for ConnectionError {}
 
 /// Errors returned when resetting or stepping a [`Batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BatchError {
     WrongActionKind,
     WrongActionCount {
@@ -294,6 +298,7 @@ impl std::error::Error for BatchError {
 
 /// Why a server refused a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RefusalCode {
     WrongVersion,
     UnknownEnvironment,

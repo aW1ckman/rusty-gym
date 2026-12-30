@@ -205,6 +205,7 @@ impl fmt::Debug for BatchSpec {
 
 /// Errors returned when validating or building a batch from a [`BatchSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BatchSpecError {
     UnknownEnvironment {
         name: String,

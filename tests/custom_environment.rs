@@ -7,7 +7,7 @@ use rusty_gym::core::{
     spaces::{ActionSpace, ObservationSpace, Space},
 };
 use rusty_gym::envs::{
-    registry::{EnvInfo, Registry, SettingInfo},
+    registry::Registry,
     setting::{SettingError, Value, check},
     spec::{BatchSpec, EnvConfig},
 };
@@ -260,53 +260,51 @@ fn test_custom_environment_matches_across_all_four_paths_and_lists_info() {
         .iter()
         .find(|e| e.name == "MiniMaze")
         .expect("MiniMaze must be listed");
+    assert_eq!(mini_info.version, 2);
+    let settings: Vec<_> = mini_info
+        .settings
+        .iter()
+        .map(|s| (s.name.as_str(), s.default.clone(), s.description.as_str()))
+        .collect();
     assert_eq!(
-        mini_info,
-        &EnvInfo {
-            name: "MiniMaze".to_string(),
-            version: 2,
-            settings: vec![
-                SettingInfo {
-                    name: "size".to_string(),
-                    default: Value::Whole(4),
-                    description:
-                        "Cells along each side of the square grid. Must be between 2 and 16."
-                            .to_string(),
-                },
-                SettingInfo {
-                    name: "max_steps".to_string(),
-                    default: Value::Whole(12),
-                    description: "Step limit before truncation.".to_string(),
-                },
-                SettingInfo {
-                    name: "step_reward".to_string(),
-                    default: Value::Real(-0.1),
-                    description: "Reward on each non-terminal step.".to_string(),
-                },
-                SettingInfo {
-                    name: "wrap".to_string(),
-                    default: Value::Flag(false),
-                    description: "Whether walking off an edge wraps to the opposite side."
-                        .to_string(),
-                },
-                SettingInfo {
-                    name: "tag".to_string(),
-                    default: Value::Text("maze".to_string()),
-                    description: "Label recorded in the first cell for testing text settings."
-                        .to_string(),
-                },
-                SettingInfo {
-                    name: "start".to_string(),
-                    default: Value::from((0i32, 0i32)),
-                    description: "Starting `(x, y)` cell.".to_string(),
-                },
-                SettingInfo {
-                    name: "goal".to_string(),
-                    default: Value::from((3i32, 3i32)),
-                    description: "Goal `(x, y)` cell, or `None` for the far corner.".to_string(),
-                },
-            ],
-        }
+        settings,
+        [
+            (
+                "size",
+                Value::Whole(4),
+                "Cells along each side of the square grid. Must be between 2 and 16."
+            ),
+            (
+                "max_steps",
+                Value::Whole(12),
+                "Step limit before truncation."
+            ),
+            (
+                "step_reward",
+                Value::Real(-0.1),
+                "Reward on each non-terminal step."
+            ),
+            (
+                "wrap",
+                Value::Flag(false),
+                "Whether walking off an edge wraps to the opposite side."
+            ),
+            (
+                "tag",
+                Value::Text("maze".to_string()),
+                "Label recorded in the first cell for testing text settings."
+            ),
+            (
+                "start",
+                Value::from((0i32, 0i32)),
+                "Starting `(x, y)` cell."
+            ),
+            (
+                "goal",
+                Value::from((3i32, 3i32)),
+                "Goal `(x, y)` cell, or `None` for the far corner."
+            ),
+        ]
     );
 
     // In-process environments() lists only the built-ins.

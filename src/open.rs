@@ -16,6 +16,7 @@ pub enum Location {
 
 /// Errors returned by [`open`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OpenError {
     Spec(BatchSpecError),
     Connection(ConnectionError),

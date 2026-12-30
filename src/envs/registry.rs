@@ -18,6 +18,7 @@ use crate::remote::protocol::{
 
 /// Description of one setting of a registered environment.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SettingInfo {
     pub name: String,
     pub default: Value,
@@ -26,6 +27,7 @@ pub struct SettingInfo {
 
 /// Description of a registered environment, its version and its settings.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct EnvInfo {
     pub name: String,
     pub version: u32,

@@ -540,6 +540,7 @@ impl Batch {
             | BatchError::NonFiniteAction { .. } => PyValueError::new_err(err.to_string()),
             BatchError::Connection(_) => PyConnectionError::new_err(err.to_string()),
             BatchError::EnvironmentFailed { message } => PyRuntimeError::new_err(message),
+            err => PyRuntimeError::new_err(err.to_string()),
         }
     }
 }
@@ -614,6 +615,7 @@ fn open_error(err: OpenError, tls_off: bool) -> PyErr {
             message.clone()
         }),
         OpenError::Connection(err) => connection_error(err, tls_off),
+        err => PyRuntimeError::new_err(err.to_string()),
     }
 }
 

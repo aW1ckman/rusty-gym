@@ -16,7 +16,7 @@ Add the library to `Cargo.toml`.
 
 ```toml
 [dependencies]
-rusty-gym = { git = "https://github.com/aW1ckman/rusty-gym" }
+rusty-gym = "0.1"
 ```
 
 This example steps 1,024 CartPoles for 500 steps, and pushes every cart to the right.
@@ -130,7 +130,7 @@ let spec = BatchSpec::new(
 );
 ```
 
-The settings apply to every environment in the batch and stay the same while it is open. They work the same way on a server. A value that cannot work is refused with a message that says what is allowed. [The settings design](docs/architecture/settings.md) lists every setting with its default and range.
+The settings apply to every environment in the batch and stay the same while it is open. They work the same way on a server. A value that cannot work is refused with a message that says what is allowed. [The settings design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/settings.md) lists every setting with its default and range.
 
 ## Add your own environment in Rust
 
@@ -234,7 +234,7 @@ Server::bind(ServerConfig::default(), registry)?.run()
 
 Clients open it by name and need none of its code, as in `Batch("Repeat", 1024, address="127.0.0.1:7450", numbers=6)`. From Python, an environment written in Rust always runs on a server, which can be on the same machine.
 
-[examples/maze.rs](examples/maze.rs) is a larger example that also serves itself. Try it with `cargo run --example maze -- serve 127.0.0.1:7450`. [The environments design](docs/architecture/environments.md) explains the choices behind this, and covers images, continuous actions and mixed observations.
+[examples/maze.rs](https://github.com/aW1ckman/rusty-gym/blob/main/examples/maze.rs) is a larger example that also serves itself. Try it with `cargo run --example maze -- serve 127.0.0.1:7450`. [The environments design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/environments.md) explains the choices behind this, and covers images, continuous actions and mixed observations.
 
 ## Add your own environment in Python
 
@@ -289,7 +289,7 @@ observations = batch.reset(seed=42)
 
 `VectorEnv` takes it too. `reset` and `step` can use what Numba supports, which is numbers, arrays, loops and most of NumPy's functions. Draw random numbers with `uniform`, `integers` and `normal`, because NumPy's own would not repeat from a seed. The first batch waits while Numba compiles, usually for under a second.
 
-An environment written in Python runs only in the process that defines it, and not on a server. [The Python environments design](docs/architecture/python-environments.md) has an example with a grid, and explains settings, mistakes and speed.
+An environment written in Python runs only in the process that defines it, and not on a server. [The Python environments design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/python-environments.md) has an example with a grid, and explains settings, mistakes and speed.
 
 ## Restart modes
 
@@ -405,7 +405,7 @@ This prints a token for each of them, once. Give each person theirs in private. 
 cargo run --release --features tls -- 0.0.0.0:7450 --users users.txt --cert cert.pem --key key.pem
 ```
 
-[The access design](docs/architecture/server-access.md#certificates) explains where the certificate comes from, with a command that makes one if the server has no domain name. In Python, a user passes the token and turns on `tls`.
+[The access design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/server-access.md#certificates) explains where the certificate comes from, with a command that makes one if the server has no domain name. In Python, a user passes the token and turns on `tls`.
 
 ```py
 from rusty_gym import Batch, Token
@@ -433,9 +433,9 @@ A server with a list of users also keeps a log of logins, refusals and batches, 
 cargo run --release --features tls -- 0.0.0.0:7450 --users users.txt --cert cert.pem --key key.pem --log logs
 ```
 
-The server writes one file a day and deletes each after 14 days, because the log holds the addresses of clients. Change that with `--log-days`, or leave the addresses out with `--log-without-addresses`. [The log design](docs/architecture/server-log.md) lists what is recorded, and what never is.
+The server writes one file a day and deletes each after 14 days, because the log holds the addresses of clients. Change that with `--log-days`, or leave the addresses out with `--log-without-addresses`. [The log design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/server-log.md) lists what is recorded, and what never is.
 
-This is not yet enough for a server that is open to the whole internet. [The access design](docs/architecture/server-access.md#what-must-exist-before-a-first-public-server) lists what is missing.
+This is not yet enough for a server that is open to the whole internet. [The access design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/server-access.md#what-must-exist-before-a-first-public-server) lists what is missing.
 
 ### Versions and lost connections
 
@@ -456,7 +456,7 @@ Run in-process where you can. A server adds a delay to every step, which matters
 
 Calling from Python adds about 1 µs to each step of a small batch.
 
-[The server design](docs/architecture/server.md) explains how these figures were measured, how the client and server talk, and what the server limits. [The Python design](docs/architecture/python.md) covers the bindings.
+[The server design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/server.md) explains how these figures were measured, how the client and server talk, and what the server limits. [The Python design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/python.md) covers the bindings.
 
 ## Work on the project
 
@@ -487,6 +487,6 @@ A new `y` can therefore arrive often. To avoid surprises, allow only changes of 
 
 ## Licence
 
-You may use rusty-gym under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer. Work that you contribute is offered under both, unless you say otherwise.
+You may use rusty-gym under the [MIT licence](https://github.com/aW1ckman/rusty-gym/blob/main/LICENSE-MIT) or the [Apache License 2.0](https://github.com/aW1ckman/rusty-gym/blob/main/LICENSE-APACHE), whichever you prefer. Work that you contribute is offered under both, unless you say otherwise.
 
 MiniGridEmpty and MiniGridDoorKey are rewritten in Rust from [MiniGrid](https://github.com/Farama-Foundation/Minigrid), which is under the Apache License 2.0. Pendulum follows the version in [Gymnasium](https://github.com/Farama-Foundation/Gymnasium), which is under the MIT licence.

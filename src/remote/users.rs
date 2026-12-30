@@ -33,6 +33,7 @@ const LIMIT_OPTIONS: &str = "batches=N, memory-mib=N and steps-at-once=N";
 /// Errors returned when reading, validating or updating a users file.
 /// No variant carries a token or a token hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UsersError {
     Io {
         path: PathBuf,

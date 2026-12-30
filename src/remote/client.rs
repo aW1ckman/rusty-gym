@@ -37,6 +37,7 @@ const MAX_TOKEN_FILE_LEN: u64 = 64 * 1024;
 /// Errors returned when reading or checking a [`Token`].
 /// No variant contains any part of the token text.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TokenError {
     Empty,
     TooLong,

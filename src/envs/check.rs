@@ -36,6 +36,7 @@ const LIMITS: &str = "the name, settings, descriptions and defaults fit the limi
 
 /// A rule that an environment breaks, and what happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RuleError {
     pub rule: &'static str,
     pub detail: String,
