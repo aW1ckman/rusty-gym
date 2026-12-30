@@ -34,7 +34,17 @@ except ImportError as err:
 __all__ = ["Environment", "RuleError", "check_environment", "integers", "normal", "uniform"]
 
 # `Batch` and `VectorEnv` take settings beside these arguments.
-_RESERVED_NAMES = {"self", "env", "count", "num_envs", "address", "timeout", "autoreset"}
+_RESERVED_NAMES = {
+    "self",
+    "env",
+    "count",
+    "num_envs",
+    "address",
+    "timeout",
+    "tls",
+    "token",
+    "autoreset",
+}
 _U32_MAX = 2**32 - 1
 _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1

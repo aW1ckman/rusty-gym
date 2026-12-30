@@ -38,7 +38,9 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: cargo test
-      # Runs even if the Rust tests fail, so that one run shows every problem.
+      # The next steps run even if this one fails, so that one run shows every problem.
+      - run: cargo test --features tls
+        if: ${{ !cancelled() }}
       - run: uv run pytest
         if: ${{ !cancelled() }}
 
@@ -53,6 +55,8 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       # As above, a failed check does not stop the next one.
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --features tls -- -D warnings
+        if: ${{ !cancelled() }}
       - run: cargo fmt --all -- --check
         if: ${{ !cancelled() }}
       - run: uvx ruff format --check --line-length 100 python

@@ -1,6 +1,11 @@
 use std::{
-    io,
+    env,
+    ffi::OsString,
+    fmt,
+    fs::File,
+    io::{self, Read},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -18,29 +23,159 @@ use crate::envs::{
 };
 use crate::remote::{
     connection::{Connection, Deadline, ReceiveError, map_io_error},
+    is_loopback,
     protocol::{
-        BatchShape, MessageError, MessageKind, OpenRequest, Refusal, StepBuffers, decode_failed,
-        decode_listing, decode_observations, decode_opened, decode_stepped, encode_list,
-        encode_open, encode_reset, encode_step,
+        BatchShape, MAX_TOKEN_LEN, MessageError, MessageKind, OpenRequest, Refusal, StepBuffers,
+        decode_failed, decode_listing, decode_observations, decode_opened, decode_stepped,
+        encode_list, encode_login, encode_open, encode_reset, encode_step,
     },
+    tls::ClientTls,
 };
 
-/// Address, time limit and message size limit for a remote batch.
-/// `timeout` covers each call as a whole, including connecting.
+const MAX_TOKEN_FILE_LEN: u64 = 64 * 1024;
+
+/// Errors returned when reading or checking a [`Token`].
+/// No variant contains any part of the token text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenError {
+    Empty,
+    TooLong,
+    NotPrintable,
+    Variable { name: String },
+    File { path: PathBuf, kind: io::ErrorKind },
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenError::Empty => write!(f, "token is empty; pass a non-empty token"),
+            TokenError::TooLong => write!(
+                f,
+                "token exceeds {MAX_TOKEN_LEN} bytes; pass a shorter token"
+            ),
+            TokenError::NotPrintable => write!(
+                f,
+                "token contains spaces or non-printable characters; use printable ASCII characters without spaces"
+            ),
+            TokenError::Variable { name } => write!(
+                f,
+                "environment variable {name:?} is not set; set it to your token"
+            ),
+            TokenError::File { path, kind } => write!(
+                f,
+                "cannot read token file {} ({kind}); check the path and permissions",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+/// Secret that says who a client is. Never shown by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(hidden)")
+    }
+}
+
+impl Token {
+    /// Creates a token from `text` after trimming surrounding white space.
+    /// Expects 1 to 512 printable ASCII characters without spaces.
+    /// Fails with [`TokenError::Empty`], [`TokenError::TooLong`] or [`TokenError::NotPrintable`].
+    pub fn new(text: &str) -> Result<Self, TokenError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(TokenError::Empty);
+        }
+        if trimmed.len() > MAX_TOKEN_LEN {
+            return Err(TokenError::TooLong);
+        }
+        if !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(TokenError::NotPrintable);
+        }
+        Ok(Token(trimmed.to_string()))
+    }
+
+    /// Reads a token from the environment variable `name`.
+    /// Fails with [`TokenError::Variable`] if `name` is not set, or any error from [`Token::new`].
+    pub fn from_env(name: &str) -> Result<Self, TokenError> {
+        Self::from_env_with(name, |var| env::var_os(var))
+    }
+
+    fn from_env_with(
+        name: &str,
+        lookup: impl FnOnce(&str) -> Option<OsString>,
+    ) -> Result<Self, TokenError> {
+        let value = lookup(name).ok_or_else(|| TokenError::Variable {
+            name: name.to_string(),
+        })?;
+        let text = value.to_str().ok_or(TokenError::NotPrintable)?;
+        Token::new(text)
+    }
+
+    /// Reads a token from the file at `path`, trimming surrounding white space.
+    /// Fails with [`TokenError::File`] if the file cannot be read, or any error from
+    /// [`Token::new`].
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TokenError> {
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|err| TokenError::File {
+            path: path.to_path_buf(),
+            kind: err.kind(),
+        })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_TOKEN_FILE_LEN + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| TokenError::File {
+                path: path.to_path_buf(),
+                kind: err.kind(),
+            })?;
+        if bytes.len() as u64 > MAX_TOKEN_FILE_LEN {
+            return Err(TokenError::TooLong);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| TokenError::NotPrintable)?;
+        Token::new(text)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// How a client protects a connection, and which servers it trusts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tls {
+    Off,
+    /// Trust the public certificate authorities in Mozilla's list.
+    PublicAuthorities,
+    /// Trust only the certificates in this PEM text, such as an owner's own.
+    Certificate(Vec<u8>),
+}
+
+/// Address, time limit, message size limit, encryption and optional login token for a remote batch.
+/// `timeout` covers each call as a whole, including connecting, encryption and logging in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteConfig {
     pub address: String,
     pub timeout: Duration,
     pub max_message_len: usize,
+    pub tls: Tls,
+    pub token: Option<Token>,
 }
 
 impl RemoteConfig {
-    /// Creates a configuration for `address` with a 30-second timeout and a 64 MiB message limit.
+    /// Creates a configuration for `address` with a 30-second timeout, a 64 MiB message limit, no
+    /// encryption and no login token.
     pub fn new(address: impl Into<String>) -> Self {
         RemoteConfig {
             address: address.into(),
             timeout: Duration::from_secs(30),
             max_message_len: 64 * 1024 * 1024,
+            tls: Tls::Off,
+            token: None,
         }
     }
 }
@@ -58,21 +193,36 @@ pub(crate) struct RemoteBatch {
     step_buffers: StepBuffers,
 }
 
-fn connect_with_timeout(
-    address: &str,
-    timeout: Duration,
-) -> Result<(Connection, Deadline), ConnectionError> {
-    let addrs: Vec<SocketAddr> = address
-        .to_socket_addrs()
-        .map_err(|err| ConnectionError::Lost(err.kind()))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(ConnectionError::Lost(io::ErrorKind::NotFound));
+// Extracts the host part of `host:port`, removing brackets from an IPv6 address.
+fn host_from_address(address: &str) -> Option<&str> {
+    if let Some(rest) = address.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        if host.is_empty() || port.is_empty() {
+            return None;
+        }
+        Some(host)
+    } else {
+        let (host, port) = address.rsplit_once(':')?;
+        if host.is_empty() || port.is_empty() || host.contains(':') {
+            return None;
+        }
+        Some(host)
     }
+}
 
+fn connect_with_timeout(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+    require_loopback: bool,
+) -> Result<(Connection, Deadline), ConnectionError> {
     let deadline = Deadline::from_timeout(timeout);
     let mut last_err = None;
-    for addr in addrs {
+    for &addr in addrs {
+        if require_loopback && !is_loopback(addr.ip()) {
+            return Err(ConnectionError::Insecure {
+                message: "cannot send a token without encryption to a non-loopback address; turn on tls, or connect to a loopback address on this machine".to_string(),
+            });
+        }
         let attempt_timeout = match deadline.remaining() {
             Ok(Some(left)) => left,
             Ok(None) => timeout,
@@ -91,6 +241,50 @@ fn connect_with_timeout(
     }
 
     Err(last_err.unwrap_or(ConnectionError::Lost(io::ErrorKind::NotFound)))
+}
+
+// Connects, completes the TLS handshake if configured, and logs in when a token is configured,
+// all under one call deadline.
+fn connect_and_login(
+    config: &RemoteConfig,
+    wire_in: &mut Vec<u8>,
+) -> Result<(Connection, Deadline), ConnectionError> {
+    let client_tls = match &config.tls {
+        Tls::Off => None,
+        tls => Some(ClientTls::new(tls)?),
+    };
+
+    let addrs: Vec<SocketAddr> = config
+        .address
+        .to_socket_addrs()
+        .map_err(|err| ConnectionError::Lost(err.kind()))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ConnectionError::Lost(io::ErrorKind::NotFound));
+    }
+
+    let tls_session = match &client_tls {
+        Some(client_tls) => {
+            let host = host_from_address(&config.address)
+                .ok_or(ConnectionError::Lost(io::ErrorKind::InvalidInput))?;
+            Some(client_tls.new_session(host)?)
+        }
+        None => None,
+    };
+
+    let require_loopback = config.token.is_some() && config.tls == Tls::Off;
+    let (mut conn, deadline) = connect_with_timeout(&addrs, config.timeout, require_loopback)?;
+
+    if let Some(session) = tls_session {
+        conn.handshake_by(session, &deadline)?;
+    }
+    if let Some(token) = &config.token {
+        let mut login_out = Vec::new();
+        encode_login(token.as_str(), &mut login_out);
+        conn.send_by(&login_out, &deadline)?;
+        receive_reply(&mut conn, MessageKind::LoggedIn, None, wire_in, &deadline)?;
+    }
+    Ok((conn, deadline))
 }
 
 // What a server sends does not matter to the caller beyond being wrong.
@@ -124,14 +318,28 @@ fn receive_reply(
     Err(ConnectionError::Refused { code, message })
 }
 
-/// Connects to a server, requests its list of environments and closes the connection.
-/// Fails with a [`ConnectionError`] if connecting fails, the server refuses the request, the
-/// reply is invalid or the timeout expires.
-pub(crate) fn list_environments(config: &RemoteConfig) -> Result<Vec<EnvInfo>, ConnectionError> {
-    let (mut conn, deadline) = connect_with_timeout(&config.address, config.timeout)?;
+// Reads a `Failed` that the server sent without being asked, if that is what comes next.
+fn waiting_refusal(
+    conn: &mut Connection,
+    body: &mut Vec<u8>,
+    deadline: &Deadline,
+) -> Option<ConnectionError> {
+    conn.receive_by(&[MessageKind::Failed], None, body, deadline)
+        .ok()?;
+    let Refusal { code, message } = decode_failed(body).ok()?;
+    Some(ConnectionError::Refused { code, message })
+}
 
+/// Connects to a server, logs in if configured, requests its list of environments and closes the
+/// connection.
+/// Fails with a [`ConnectionError`] if the connection would send a token unencrypted to another
+/// machine, connecting fails, the server refuses the request, the reply is invalid or the timeout
+/// expires.
+pub(crate) fn list_environments(config: &RemoteConfig) -> Result<Vec<EnvInfo>, ConnectionError> {
     let mut wire_out = Vec::new();
     let mut wire_in = Vec::new();
+    let (mut conn, deadline) = connect_and_login(config, &mut wire_in)?;
+
     encode_list(&mut wire_out);
     conn.send_by(&wire_out, &deadline)?;
     receive_reply(
@@ -202,9 +410,9 @@ impl RemoteBatch {
             message: err.to_string(),
         })?;
 
-        let (mut conn, deadline) = connect_with_timeout(&config.address, config.timeout)?;
-
         let mut wire_in = Vec::new();
+        let (mut conn, deadline) = connect_and_login(config, &mut wire_in)?;
+
         conn.send_by(&wire_out, &deadline)?;
 
         receive_reply(
@@ -274,16 +482,20 @@ impl RemoteBatch {
     fn exchange(&mut self, expected: MessageKind) -> Result<(), ConnectionError> {
         let conn = self.state.as_mut().map_err(|err| err.clone())?;
         let deadline = conn.deadline();
+        // A server that ended the batch sent Failed and closed before this request. Windows throws
+        // that away once the request reaches the closed connection, so look before sending.
+        if cfg!(windows)
+            && conn.has_unread()
+            && let Some(refused) = waiting_refusal(conn, &mut self.wire_in, &deadline)
+        {
+            return Err(refused);
+        }
         if let Err(err) = conn.send_by(&self.wire_out, &deadline) {
-            // A server that ended an idle batch sends Failed and closes before the client sends
-            // its next request. A large send then fails with Lost while that Failed message is
-            // still waiting to be read, so check for it once before reporting the lost connection.
+            // Elsewhere, a large send fails with Lost while that Failed is still waiting.
             if matches!(err, ConnectionError::Lost(_))
-                && let Ok(MessageKind::Failed) =
-                    conn.receive_by(&[MessageKind::Failed], None, &mut self.wire_in, &deadline)
-                && let Ok(Refusal { code, message }) = decode_failed(&self.wire_in)
+                && let Some(refused) = waiting_refusal(conn, &mut self.wire_in, &deadline)
             {
-                return Err(ConnectionError::Refused { code, message });
+                return Err(refused);
             }
             return Err(err);
         }
@@ -357,9 +569,13 @@ impl Batch for RemoteBatch {
 #[cfg(test)]
 mod tests {
     use std::{
+        fs,
         io::{Read, Write},
-        net::TcpListener,
-        sync::mpsc,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -371,9 +587,11 @@ mod tests {
         setting::{Settings, Value},
         spec::BatchSpec,
     };
+    use crate::open::{Location, OpenError};
     use crate::remote::protocol::{
-        ANY_KIND, HEADER_LEN, MAX_TEXT_LEN, OpenedReply, Refusal, decode_open, encode_failed,
-        encode_observations, encode_opened, encode_stepped,
+        ANY_KIND, HEADER_LEN, MAX_TEXT_LEN, OpenedReply, Refusal, decode_list, decode_login,
+        decode_open, encode_failed, encode_listing, encode_logged_in, encode_observations,
+        encode_opened, encode_stepped,
     };
 
     fn spawn_fake_server<F>(handler: F) -> (SocketAddr, thread::JoinHandle<()>)
@@ -940,17 +1158,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    fn assert_idle_refusal(err: &BatchError, expected: &BatchError) {
-        if cfg!(windows) {
-            assert!(
-                err == expected || matches!(err, BatchError::Connection(ConnectionError::Lost(_))),
-                "expected Idle refusal or Lost on Windows, got {err:?}"
-            );
-        } else {
-            assert_eq!(err, expected);
-        }
-    }
-
     #[test]
     fn test_refusal_sent_before_next_request_is_reported() {
         let refusal = Refusal {
@@ -981,7 +1188,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
 
             let err = batch.step(Actions::Discrete(&[0, 1])).unwrap_err();
-            assert_idle_refusal(&err, &expected);
+            assert_eq!(err, expected);
             assert_eq!(batch.step(Actions::Discrete(&[0, 1])), Err(err.clone()));
             assert_eq!(batch.reset(None), Err(err));
             server.join().unwrap();
@@ -1017,7 +1224,7 @@ mod tests {
 
             let actions = vec![0.0f32; COUNT * ACTION_WIDTH];
             let err = batch.step(Actions::Continuous(&actions)).unwrap_err();
-            assert_idle_refusal(&err, &expected);
+            assert_eq!(err, expected);
             assert_eq!(batch.step(Actions::Continuous(&actions)), Err(err.clone()));
             assert_eq!(batch.reset(None), Err(err));
             server.join().unwrap();
@@ -1055,6 +1262,833 @@ mod tests {
             ));
             assert_eq!(batch.reset(None), Err(err));
             server.join().unwrap();
+        }
+    }
+
+    struct TempFile {
+        path: PathBuf,
+    }
+
+    impl TempFile {
+        fn new(bytes: &[u8]) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rusty-gym-token-test-{}-{id}.txt",
+                std::process::id()
+            ));
+            fs::write(&path, bytes).unwrap();
+            TempFile { path }
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn test_token_validation_and_sources() {
+        // Valid edge lengths and surrounding white space trimming.
+        let one = Token::new("a").unwrap();
+        assert_eq!(one.as_str(), "a");
+        let max = Token::new(&"x".repeat(MAX_TOKEN_LEN)).unwrap();
+        assert_eq!(max.as_str().len(), MAX_TOKEN_LEN);
+        let trimmed = Token::new(" \t\r\n!~AZ09_-.\r\n ").unwrap();
+        assert_eq!(trimmed.as_str(), "!~AZ09_-.");
+        assert_eq!(format!("{trimmed:?}"), "Token(hidden)");
+
+        // Invalid strings.
+        assert_eq!(Token::new(""), Err(TokenError::Empty));
+        assert_eq!(Token::new("   \t\r\n  "), Err(TokenError::Empty));
+        assert_eq!(
+            Token::new(&"x".repeat(MAX_TOKEN_LEN + 1)),
+            Err(TokenError::TooLong)
+        );
+        for bad in [
+            "a b", "a\tb", "a\nb", "a\rb", "a\x00b", "a\x1fb", "a\x7fb", "café",
+        ] {
+            assert_eq!(Token::new(bad), Err(TokenError::NotPrintable), "{bad:?}");
+        }
+
+        // Environment variable lookup.
+        assert_eq!(
+            Token::from_env("RUSTY_GYM_TEST_UNSET_TOKEN_VAR_98765"),
+            Err(TokenError::Variable {
+                name: "RUSTY_GYM_TEST_UNSET_TOKEN_VAR_98765".to_string(),
+            })
+        );
+        assert_eq!(
+            Token::from_env("CARGO_PKG_NAME").unwrap().as_str(),
+            env!("CARGO_PKG_NAME")
+        );
+        assert_eq!(
+            Token::from_env_with("X", |_| Some(OsString::from("  tok_123 \n")))
+                .unwrap()
+                .as_str(),
+            "tok_123"
+        );
+        assert_eq!(
+            Token::from_env_with("X", |_| Some(OsString::from("   "))),
+            Err(TokenError::Empty)
+        );
+        assert_eq!(
+            Token::from_env_with("X", |_| Some(OsString::from("a b"))),
+            Err(TokenError::NotPrintable)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert_eq!(
+                Token::from_env_with("X", |_| Some(OsString::from_vec(vec![0xff, b'a']))),
+                Err(TokenError::NotPrintable)
+            );
+        }
+
+        // File lookup.
+        let valid_file = TempFile::new(b"  rgym_abc123 \n");
+        assert_eq!(
+            Token::from_file(&valid_file.path).unwrap().as_str(),
+            "rgym_abc123"
+        );
+
+        let empty_file = TempFile::new(b" \n\t ");
+        assert_eq!(Token::from_file(&empty_file.path), Err(TokenError::Empty));
+
+        let long_file = TempFile::new(&vec![b'a'; MAX_TOKEN_LEN + 1]);
+        assert_eq!(Token::from_file(&long_file.path), Err(TokenError::TooLong));
+
+        let huge_file = TempFile::new(&vec![b'a'; MAX_TOKEN_FILE_LEN as usize + 1]);
+        assert_eq!(Token::from_file(&huge_file.path), Err(TokenError::TooLong));
+
+        let space_file = TempFile::new(b"tok 123\n");
+        assert_eq!(
+            Token::from_file(&space_file.path),
+            Err(TokenError::NotPrintable)
+        );
+
+        let binary_file = TempFile::new(&[0xff, 0xfe, b'\n']);
+        assert_eq!(
+            Token::from_file(&binary_file.path),
+            Err(TokenError::NotPrintable)
+        );
+
+        let missing = std::env::temp_dir().join("rusty-gym-missing-token-file-98765.txt");
+        assert_eq!(
+            Token::from_file(&missing),
+            Err(TokenError::File {
+                path: missing,
+                kind: io::ErrorKind::NotFound,
+            })
+        );
+    }
+
+    #[test]
+    fn test_is_loopback_handles_ipv4_ipv6_and_mapped() {
+        for loopback in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(127, 42, 0, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            IpAddr::V6(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped()),
+        ] {
+            assert!(is_loopback(loopback), "expected loopback for {loopback}");
+        }
+        for remote in [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()),
+            IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()),
+        ] {
+            assert!(!is_loopback(remote), "expected non-loopback for {remote}");
+        }
+    }
+
+    #[test]
+    fn test_token_is_refused_for_non_loopback_without_connecting() {
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let token = Token::new("secret-token").unwrap();
+        let spec = BatchSpec::new(CartPoleConfig::default(), 2);
+        let remote_spec = spec.prepare_remote().unwrap();
+
+        for address in [
+            format!("0.0.0.0:{port}"),
+            "192.0.2.1:7450".to_string(),
+            "[2001:db8::1]:7450".to_string(),
+            "[::ffff:192.0.2.1]:7450".to_string(),
+        ] {
+            let cfg = RemoteConfig {
+                token: Some(token.clone()),
+                ..RemoteConfig::new(address.clone())
+            };
+            let start = Instant::now();
+            let open_err = RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg)
+                .err()
+                .unwrap();
+            assert!(
+                matches!(open_err, ConnectionError::Insecure { .. }),
+                "address {address}: got {open_err:?}"
+            );
+            let list_err = list_environments(&cfg).unwrap_err();
+            assert!(
+                matches!(list_err, ConnectionError::Insecure { .. }),
+                "address {address}: got {list_err:?}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "non-loopback check took too long for {address}: {:?}",
+                start.elapsed()
+            );
+        }
+
+        // Confirm nothing connected to the 0.0.0.0 listener.
+        let accept = listener.accept();
+        assert!(
+            matches!(accept, Err(ref err) if err.kind() == io::ErrorKind::WouldBlock),
+            "expected no connection to listener, got {accept:?}"
+        );
+    }
+
+    #[test]
+    fn test_login_runs_before_list_and_open_within_one_deadline() {
+        let token = Token::new("rgym_client_test_token").unwrap();
+
+        // List with Login.
+        {
+            let expected = token.as_str().to_string();
+            let (addr, server) = spawn_fake_server(move |stream| {
+                let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+                let mut body = Vec::new();
+                let mut out = Vec::new();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Login
+                );
+                assert_eq!(decode_login(&body).unwrap(), expected);
+                encode_logged_in(&mut out);
+                conn.send(&out).unwrap();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::List
+                );
+                decode_list(&body).unwrap();
+                encode_listing(&[], &mut out).unwrap();
+                conn.send(&out).unwrap();
+            });
+            let cfg = RemoteConfig {
+                timeout: Duration::from_secs(5),
+                token: Some(token.clone()),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            assert_eq!(list_environments(&cfg).unwrap(), vec![]);
+            server.join().unwrap();
+        }
+
+        // Open with Login sharing a single call deadline across both exchanges.
+        {
+            let expected = token.as_str().to_string();
+            let (addr, server) = spawn_fake_server(move |stream| {
+                let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+                let mut body = Vec::new();
+                let mut out = Vec::new();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Login
+                );
+                assert_eq!(decode_login(&body).unwrap(), expected);
+                thread::sleep(Duration::from_millis(260));
+                encode_logged_in(&mut out);
+                if conn.send(&out).is_err() {
+                    return;
+                }
+                if conn.receive(ANY_KIND, None, &mut body).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(260));
+                encode_opened(&cartpole_opened_reply(), &mut out).unwrap();
+                let _ = conn.send(&out);
+            });
+            let spec = BatchSpec::new(CartPoleConfig::default(), 2);
+            let remote_spec = spec.prepare_remote().unwrap();
+            let cfg = RemoteConfig {
+                timeout: Duration::from_millis(400),
+                token: Some(token),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            assert_eq!(
+                RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg).err(),
+                Some(ConnectionError::TimedOut)
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_unknown_refusal_code_keeps_its_message() {
+        let refusal = Refusal {
+            code: RefusalCode::Unknown(99),
+            message: "account suspended by a newer server; contact the owner".to_string(),
+        };
+        let reply = refusal.clone();
+        let (addr, server) = spawn_fake_server(move |stream| {
+            let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+            let mut body = Vec::new();
+            let mut out = Vec::new();
+            assert_eq!(
+                conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                MessageKind::Open
+            );
+            encode_failed(&reply, &mut out);
+            conn.send(&out).unwrap();
+        });
+
+        let err = connect_cartpole(addr, 2, Duration::from_secs(5))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            ConnectionError::Refused {
+                code: RefusalCode::Unknown(99),
+                message: refusal.message.clone(),
+            }
+        );
+        assert!(err.to_string().contains(&refusal.message), "{err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_distinctive_token_never_leaks_in_debug_or_errors() {
+        const CANARY: &str = "CANARY_SECRET_9f8e7d6c";
+        let pieces = ["CANARY", "SECRET", "9f8e7d6c", CANARY];
+        let check_hidden = |label: &str, text: &str| {
+            for piece in pieces {
+                assert!(
+                    !text.contains(piece),
+                    "token fragment {piece:?} leaked in {label}: {text}"
+                );
+            }
+        };
+
+        let valid = Token::new(CANARY).unwrap();
+        check_hidden("Token Debug", &format!("{valid:?}"));
+
+        let cfg = RemoteConfig {
+            token: Some(valid.clone()),
+            ..RemoteConfig::new("192.0.2.1:7450")
+        };
+        check_hidden("RemoteConfig Debug", &format!("{cfg:?}"));
+        let loc = Location::Remote(cfg.clone());
+        check_hidden("Location Debug", &format!("{loc:?}"));
+
+        // Token::new errors
+        let too_long = format!("{CANARY}{}", "x".repeat(MAX_TOKEN_LEN));
+        let with_space = format!("{CANARY} extra");
+        let with_non_ascii = format!("{CANARY}é");
+        for bad in [&too_long, &with_space, &with_non_ascii] {
+            let err = Token::new(bad).unwrap_err();
+            check_hidden("Token::new Display", &err.to_string());
+            check_hidden("Token::new Debug", &format!("{err:?}"));
+        }
+
+        // Token::from_env errors
+        for bad in [&too_long, &with_space] {
+            let err = Token::from_env_with("MY_TOKEN", |_| Some(OsString::from(bad))).unwrap_err();
+            check_hidden("Token::from_env Display", &err.to_string());
+            check_hidden("Token::from_env Debug", &format!("{err:?}"));
+        }
+
+        // Token::from_file errors
+        for bytes in [too_long.as_bytes(), with_space.as_bytes()] {
+            let file = TempFile::new(bytes);
+            let err = Token::from_file(&file.path).unwrap_err();
+            check_hidden("Token::from_file Display", &err.to_string());
+            check_hidden("Token::from_file Debug", &format!("{err:?}"));
+        }
+
+        // ConnectionError::Insecure and OpenError
+        let insecure = list_environments(&cfg).unwrap_err();
+        check_hidden("Insecure Display", &insecure.to_string());
+        check_hidden("Insecure Debug", &format!("{insecure:?}"));
+        let open_err = OpenError::Connection(insecure);
+        check_hidden("OpenError Display", &open_err.to_string());
+        check_hidden("OpenError Debug", &format!("{open_err:?}"));
+    }
+
+    #[test]
+    fn test_host_from_address() {
+        assert_eq!(host_from_address("127.0.0.1:7450"), Some("127.0.0.1"));
+        assert_eq!(host_from_address("localhost:7450"), Some("localhost"));
+        assert_eq!(
+            host_from_address("gym.example.org:7450"),
+            Some("gym.example.org")
+        );
+        assert_eq!(host_from_address("[::1]:7450"), Some("::1"));
+        assert_eq!(host_from_address("[2001:db8::1]:7450"), Some("2001:db8::1"));
+        assert_eq!(host_from_address("127.0.0.1"), None);
+        assert_eq!(host_from_address(":7450"), None);
+        assert_eq!(host_from_address("[::1]"), None);
+        assert_eq!(host_from_address("::1:7450"), None);
+        assert_eq!(host_from_address("[]:7450"), None);
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn test_tls_config_requires_tls_feature() {
+        for tls in [
+            Tls::PublicAuthorities,
+            Tls::Certificate(b"ignored".to_vec()),
+        ] {
+            let cfg = RemoteConfig {
+                tls,
+                ..RemoteConfig::new("127.0.0.1:1")
+            };
+            let err = list_environments(&cfg).unwrap_err();
+            match &err {
+                ConnectionError::Insecure { message } => {
+                    assert!(message.contains("--features tls"), "{message}");
+                }
+                other => panic!("expected Insecure, got {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    mod tls_tests {
+        use std::sync::Arc;
+
+        use super::*;
+        use crate::remote::tls::ServerTls;
+
+        fn fixture(name: &str) -> PathBuf {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/tls")
+                .join(name)
+        }
+
+        fn spawn_tls_fake_server(
+            chain: &str,
+            key: &str,
+            handler: impl FnOnce(TcpStream, Arc<ServerTls>) + Send + 'static,
+        ) -> (SocketAddr, thread::JoinHandle<()>) {
+            let tls = Arc::new(ServerTls::load(fixture(chain), fixture(key)).unwrap());
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handler(stream, tls);
+            });
+            (addr, handle)
+        }
+
+        fn accept_and_handshake(stream: TcpStream, tls: Arc<ServerTls>) {
+            let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+            let deadline = conn.deadline();
+            let session = tls.new_session().unwrap();
+            let _ = conn.handshake_by(session, &deadline);
+        }
+
+        #[test]
+        fn test_tls_bad_certificates_and_empty_pem_report_distinct_insecure_errors() {
+            // PEM without a certificate fails before connecting.
+            let empty_err = list_environments(&RemoteConfig {
+                tls: Tls::Certificate(b"no certificate here".to_vec()),
+                ..RemoteConfig::new("127.0.0.1:1")
+            })
+            .unwrap_err();
+            match &empty_err {
+                ConnectionError::Insecure { message } => {
+                    assert!(message.contains("no certificate"), "{message}");
+                }
+                other => panic!("expected Insecure for empty PEM, got {other:?}"),
+            }
+
+            // Untrusted self-signed cert with PublicAuthorities.
+            let (addr, server) =
+                spawn_tls_fake_server("server.pem", "server.key", accept_and_handshake);
+            let err = list_environments(&RemoteConfig {
+                timeout: Duration::from_secs(5),
+                tls: Tls::PublicAuthorities,
+                ..RemoteConfig::new(addr.to_string())
+            })
+            .unwrap_err();
+            match &err {
+                ConnectionError::Insecure { message } => {
+                    assert!(message.contains("not trusted"), "{message}");
+                }
+                other => panic!("expected untrusted Insecure, got {other:?}"),
+            }
+            server.join().unwrap();
+
+            // Untrusted cert when client trusts a different certificate.
+            let (addr, server) =
+                spawn_tls_fake_server("server.pem", "server.key", accept_and_handshake);
+            let err = list_environments(&RemoteConfig {
+                timeout: Duration::from_secs(5),
+                tls: Tls::Certificate(fs::read(fixture("renewed.pem")).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            })
+            .unwrap_err();
+            match &err {
+                ConnectionError::Insecure { message } => {
+                    assert!(message.contains("not trusted"), "{message}");
+                }
+                other => panic!("expected untrusted Insecure, got {other:?}"),
+            }
+            server.join().unwrap();
+
+            // Certificate for another name (gym.example.org vs 127.0.0.1).
+            let (addr, server) =
+                spawn_tls_fake_server("other_name.pem", "other_name.key", accept_and_handshake);
+            let err = list_environments(&RemoteConfig {
+                timeout: Duration::from_secs(5),
+                tls: Tls::Certificate(fs::read(fixture("other_name.pem")).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            })
+            .unwrap_err();
+            match &err {
+                ConnectionError::Insecure { message } => {
+                    assert!(message.contains("not valid for this address"), "{message}");
+                }
+                other => panic!("expected wrong-name Insecure, got {other:?}"),
+            }
+            server.join().unwrap();
+
+            // Expired certificate.
+            let (addr, server) =
+                spawn_tls_fake_server("expired.pem", "expired.key", accept_and_handshake);
+            let err = list_environments(&RemoteConfig {
+                timeout: Duration::from_secs(5),
+                tls: Tls::Certificate(fs::read(fixture("expired.pem")).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            })
+            .unwrap_err();
+            match &err {
+                ConnectionError::Insecure { message } => {
+                    assert!(message.contains("expired"), "{message}");
+                }
+                other => panic!("expected expired Insecure, got {other:?}"),
+            }
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn test_token_is_never_sent_before_certificate_is_verified() {
+            const CANARY: &str = "CANARY_TOKEN_MUST_NOT_TRAVEL_42";
+
+            // Spy TLS server: records every wire byte and attempts to decrypt any application
+            // data from the client for untrusted, wrong-name and expired certificates.
+            for (server_cert, server_key, client_cert) in [
+                ("server.pem", "server.key", "renewed.pem"),
+                ("other_name.pem", "other_name.key", "other_name.pem"),
+                ("expired.pem", "expired.key", "expired.pem"),
+            ] {
+                let (addr, server) =
+                    spawn_tls_fake_server(server_cert, server_key, move |mut stream, tls| {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut session = tls.new_session().unwrap();
+                        let mut raw_seen = Vec::new();
+                        let mut decrypted = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            while session.wants_write() {
+                                if session.write_tls(&mut stream).is_err() {
+                                    break;
+                                }
+                            }
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    raw_seen.extend_from_slice(&buf[..n]);
+                                    let mut slice = &buf[..n];
+                                    while !slice.is_empty() {
+                                        if session.read_tls(&mut slice).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    let _ = session.process_new_packets();
+                                    let mut plain = [0u8; 256];
+                                    while let Ok(k) = session.read_plaintext(&mut plain) {
+                                        if k == 0 {
+                                            break;
+                                        }
+                                        decrypted.extend_from_slice(&plain[..k]);
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            decrypted.is_empty(),
+                            "client sent decrypted bytes before verifying {server_cert}"
+                        );
+                        assert!(
+                            !raw_seen.windows(6).any(|w| w == b"CANARY"),
+                            "token appeared on wire for {server_cert}"
+                        );
+                    });
+
+                let cfg = RemoteConfig {
+                    timeout: Duration::from_secs(5),
+                    tls: Tls::Certificate(fs::read(fixture(client_cert)).unwrap()),
+                    token: Some(Token::new(CANARY).unwrap()),
+                    ..RemoteConfig::new(addr.to_string())
+                };
+                let err = list_environments(&cfg).unwrap_err();
+                match &err {
+                    ConnectionError::Insecure { message } => {
+                        assert!(!message.contains("CANARY"), "{message}");
+                    }
+                    other => panic!("expected Insecure for {server_cert}, got {other:?}"),
+                }
+                server.join().unwrap();
+            }
+
+            // Plain server sending Failed: client never sends token and never falls back to plain.
+            let (addr, server) = spawn_fake_server(|mut stream| {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+
+                let mut out = Vec::new();
+                encode_failed(
+                    &Refusal {
+                        code: RefusalCode::InvalidRequest,
+                        message: "bad header".to_string(),
+                    },
+                    &mut out,
+                );
+                let _ = stream.write_all(&out);
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                while let Ok(k) = stream.read(&mut buf) {
+                    if k == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..k]);
+                }
+                assert!(
+                    !seen.windows(6).any(|w| w == b"CANARY"),
+                    "token appeared on wire against plain server"
+                );
+            });
+
+            let cfg = RemoteConfig {
+                timeout: Duration::from_secs(5),
+                tls: Tls::Certificate(fs::read(fixture("server.pem")).unwrap()),
+                token: Some(Token::new(CANARY).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            let err = list_environments(&cfg).unwrap_err();
+            match &err {
+                ConnectionError::Insecure { message } => {
+                    assert!(message.contains("does not encrypt"), "{message}");
+                    assert!(!message.contains("CANARY"), "{message}");
+                }
+                other => panic!("expected Insecure against plain server, got {other:?}"),
+            }
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn test_token_with_tls_is_not_blocked_by_loopback_rule() {
+            // An address that is reserved for documentation, so that nobody answers. Without TLS
+            // the client refuses before it tries.
+            for (tls, blocked) in [(Tls::PublicAuthorities, false), (Tls::Off, true)] {
+                let err = list_environments(&RemoteConfig {
+                    timeout: Duration::from_millis(100),
+                    tls,
+                    token: Some(Token::new("rgym_test_token").unwrap()),
+                    ..RemoteConfig::new("192.0.2.1:7450")
+                })
+                .unwrap_err();
+                assert_eq!(
+                    matches!(err, ConnectionError::Insecure { .. }),
+                    blocked,
+                    "{err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_tls_slow_server_handshake_and_mid_record_reply_time_out() {
+            let pem = fs::read(fixture("server.pem")).unwrap();
+
+            // 1. Server sends TLS handshake one byte at a time, faster than any single read limit.
+            {
+                let (addr, server) =
+                    spawn_tls_fake_server("server.pem", "server.key", |mut stream, tls| {
+                        let mut session = tls.new_session().unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        while !session.wants_write() {
+                            if session.read_tls(&mut stream).unwrap() == 0 {
+                                return;
+                            }
+                            session.process_new_packets().unwrap();
+                        }
+                        let mut flight = Vec::new();
+                        while session.wants_write() {
+                            session.write_tls(&mut flight).unwrap();
+                        }
+                        assert!(flight.len() > 200);
+                        for &byte in &flight {
+                            if stream.write_all(&[byte]).is_err() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                    });
+
+                let start = Instant::now();
+                let err = list_environments(&RemoteConfig {
+                    timeout: Duration::from_millis(300),
+                    tls: Tls::Certificate(pem.clone()),
+                    ..RemoteConfig::new(addr.to_string())
+                })
+                .unwrap_err();
+                assert_eq!(err, ConnectionError::TimedOut);
+                assert!(
+                    start.elapsed() < Duration::from_millis(1500),
+                    "slow handshake took too long: {:?}",
+                    start.elapsed()
+                );
+                server.join().unwrap();
+            }
+
+            // 2. Server trickles encrypted reply record one byte at a time.
+            {
+                const COUNT: usize = 32;
+                let (addr, server) =
+                    spawn_tls_fake_server("server.pem", "server.key", move |stream, tls| {
+                        let mut raw = stream.try_clone().unwrap();
+                        let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+                        let deadline = conn.deadline();
+                        conn.handshake_by(tls.new_session().unwrap(), &deadline)
+                            .unwrap();
+                        let shape = handshake_opened(&mut conn, COUNT);
+                        let mut body = Vec::new();
+                        assert_eq!(
+                            conn.receive(ANY_KIND, Some(&shape), &mut body).unwrap(),
+                            MessageKind::Reset
+                        );
+
+                        let space = cartpole_space();
+                        let store = vec![0.5f32; COUNT * 4];
+                        let mut plain = Vec::new();
+                        encode_observations(Observations::new(&space, &store), &mut plain);
+
+                        // Encrypt into a buffer using the server's TLS session, then trickle it.
+                        let mut session = conn.take_tls_for_test().unwrap();
+                        let mut written = 0;
+                        while written < plain.len() {
+                            written += session.write_plaintext(&plain[written..]).unwrap();
+                        }
+                        let mut record = Vec::new();
+                        while session.wants_write() {
+                            session.write_tls(&mut record).unwrap();
+                        }
+                        assert!(record.len() > 200);
+                        for &byte in &record {
+                            if raw.write_all(&[byte]).is_err() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                    });
+
+                let spec = BatchSpec::new(CartPoleConfig::default(), COUNT);
+                let remote_spec = spec.prepare_remote().unwrap();
+                let cfg = RemoteConfig {
+                    timeout: Duration::from_millis(350),
+                    tls: Tls::Certificate(pem.clone()),
+                    ..RemoteConfig::new(addr.to_string())
+                };
+                let mut batch =
+                    RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg).unwrap();
+
+                let start = Instant::now();
+                let res = batch.reset(None);
+                assert_eq!(res, Err(BatchError::Connection(ConnectionError::TimedOut)));
+                assert!(
+                    start.elapsed() < Duration::from_millis(1500),
+                    "trickled TLS reply took too long: {:?}",
+                    start.elapsed()
+                );
+                assert_eq!(
+                    batch.reset(None),
+                    Err(BatchError::Connection(ConnectionError::TimedOut))
+                );
+                drop(batch);
+                server.join().unwrap();
+            }
+
+            // 3. Server stops halfway through an encrypted reply record.
+            {
+                const COUNT: usize = 32;
+                let (done_tx, done_rx) = mpsc::channel();
+                let (addr, server) =
+                    spawn_tls_fake_server("server.pem", "server.key", move |stream, tls| {
+                        let mut raw = stream.try_clone().unwrap();
+                        let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+                        let deadline = conn.deadline();
+                        conn.handshake_by(tls.new_session().unwrap(), &deadline)
+                            .unwrap();
+                        let shape = handshake_opened(&mut conn, COUNT);
+                        let mut body = Vec::new();
+                        assert_eq!(
+                            conn.receive(ANY_KIND, Some(&shape), &mut body).unwrap(),
+                            MessageKind::Reset
+                        );
+
+                        let space = cartpole_space();
+                        let store = vec![0.5f32; COUNT * 4];
+                        let mut plain = Vec::new();
+                        encode_observations(Observations::new(&space, &store), &mut plain);
+
+                        let mut session = conn.take_tls_for_test().unwrap();
+                        let mut written = 0;
+                        while written < plain.len() {
+                            written += session.write_plaintext(&plain[written..]).unwrap();
+                        }
+                        let mut record = Vec::new();
+                        while session.wants_write() {
+                            session.write_tls(&mut record).unwrap();
+                        }
+                        raw.write_all(&record[..record.len() / 2]).unwrap();
+                        let _ = done_rx.recv();
+                    });
+
+                let spec = BatchSpec::new(CartPoleConfig::default(), COUNT);
+                let remote_spec = spec.prepare_remote().unwrap();
+                let cfg = RemoteConfig {
+                    timeout: Duration::from_millis(300),
+                    tls: Tls::Certificate(pem),
+                    ..RemoteConfig::new(addr.to_string())
+                };
+                let mut batch =
+                    RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg).unwrap();
+
+                let start = Instant::now();
+                assert_eq!(
+                    batch.reset(None),
+                    Err(BatchError::Connection(ConnectionError::TimedOut))
+                );
+                assert!(start.elapsed() < Duration::from_millis(1500));
+                let _ = done_tx.send(());
+                drop(batch);
+                server.join().unwrap();
+            }
         }
     }
 }

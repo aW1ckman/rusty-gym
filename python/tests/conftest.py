@@ -66,7 +66,16 @@ def programs() -> dict[str, str]:
     exactly within one build. Tests start them directly, because on Windows `cargo run` stays
     between the test and the program, so killing it need not stop the program at once.
     """
-    command = [CARGO, "build", "--quiet", "--release", "--message-format", "json"]
+    command = [
+        CARGO,
+        "build",
+        "--quiet",
+        "--release",
+        "--features",
+        "tls",
+        "--message-format",
+        "json",
+    ]
     command += ["--manifest-path", str(ROOT / "Cargo.toml")]
     command += [
         "--bin",
@@ -96,8 +105,8 @@ def start_server():
     """Returns a function that starts a server and returns its process and address."""
     servers = []
 
-    def start(program: str = "rusty-gym") -> tuple[subprocess.Popen[str], str]:
-        command = [programs()[program], "127.0.0.1:0"]
+    def start(program: str = "rusty-gym", *args: str) -> tuple[subprocess.Popen[str], str]:
+        command = [programs()[program], "127.0.0.1:0", *args]
         server = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
         servers.append(server)
         address = server.stdout.readline().split()[-1]

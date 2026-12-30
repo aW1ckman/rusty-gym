@@ -383,13 +383,53 @@ To accept other machines, give an address.
 cargo run --release -- 0.0.0.0:7450
 ```
 
-The server has no login or encryption, so do this only on a network where you trust everyone, and never on the public internet. Anyone who can reach the server can use it, and one client can take all of its places. That includes the other users of a shared machine, even when the server listens only on `127.0.0.1`. In turn, connect only to servers you trust.
+Started like this, the server has no login or encryption, so do it only on a network where you trust everyone. Anyone who can reach the server can use it, and one client can take all of its places. That includes the other users of a shared machine, even when the server listens only on `127.0.0.1`. In turn, connect only to servers you trust.
 
 The server refuses a batch when all of its batches together would need more than 4 GiB of memory, and it ends a batch that has had no request for an hour. Change these limits with options.
 
 ```bash
 cargo run --release -- 0.0.0.0:7450 --max-memory-mib 8192 --idle-minutes 120
 ```
+
+### Ask for a login
+
+A server can give each person a token and encrypt every connection. This needs a build with the `tls` feature, which needs a C compiler. First add the people who may use it.
+
+```bash
+cargo run --release --features tls -- add-user users.txt alice bob
+```
+
+This prints a token for each of them, once. Give each person theirs in private. Then start the server with the list and a certificate for its name.
+
+```bash
+cargo run --release --features tls -- 0.0.0.0:7450 --users users.txt --cert cert.pem --key key.pem
+```
+
+[The access design](docs/architecture/server-access.md#certificates) explains where the certificate comes from, with a command that makes one if the server has no domain name. In Python, a user passes the token and turns on `tls`.
+
+```py
+from rusty_gym import Batch, Token
+
+batch = Batch(
+    "CartPole",
+    1024,
+    address="gym.example.org:7450",
+    tls=True,  # or the path of cert.pem, if the owner made it
+    token=Token.from_env("RUSTY_GYM_TOKEN"),
+)
+```
+
+In Rust, set `tls` and `token` in `RemoteConfig`, and turn on the `tls` feature of the library. Keep tokens out of scripts and command lines, where others can see them.
+
+`remove-user users.txt alice` takes access away within about 15 seconds and ends that user's batches. Each user may have 4 batches, 1 GiB of memory and 2 steps at once. Change these limits in `users.txt`, for one user at the end of their line, or for everyone on a line that starts with `*`.
+
+```text
+* batches=8 memory-mib=2048 steps-at-once=4
+```
+
+This is not yet enough for a server that is open to the whole internet, mainly because the server keeps no log. [The access design](docs/architecture/server-access.md#what-must-exist-before-a-first-public-server) lists what is missing.
+
+### Versions and lost connections
 
 Build the client and server from the same version of rusty-gym, because the server refuses a client whose message version differs.
 
@@ -419,6 +459,8 @@ cargo test
 ```bash
 cargo clippy --workspace --all-targets
 ```
+
+Add `--features tls` to both, to cover login and encryption as well.
 
 The Python tests need [uv](https://docs.astral.sh/uv/), which builds the package first.
 

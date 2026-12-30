@@ -16,10 +16,12 @@
 //! | `Reset` | 2 | one byte `0` for no seed, or one byte `1` followed by the seed as `u64` |
 //! | `Step` | 3 | one `u32` per environment for discrete actions, or `action_len` `f32` values per environment for continuous actions |
 //! | `List` | 4 | marker `b"RGYM"` (4 bytes), version `u32` |
+//! | `Login` | 5 | marker `b"RGYM"` (4 bytes), version `u32`, UTF-8 token filling the rest of the body (at most 512 bytes) |
 //! | `Opened` | 129 | env version `u32`, observation space, action space, settings count `u32`, settings (`name`, `Value`) |
 //! | `Observations` | 130 | each observation part in order: `Real` as `f32`, `Byte` as `u8`, `Discrete` as `u32` |
 //! | `Stepped` | 131 | observations by part, rewards `f32`, terminated flags, truncated flags, number of finished environments `u32`, their indices `u32`, their final observations by part, their returns `f32`, their lengths `u32` |
 //! | `Listing` | 132 | environment count `u32`, then for each: name, version `u32`, settings count `u32`, settings (`name`, default `Value`, description) |
+//! | `LoggedIn` | 133 | empty |
 //! | `Failed` | 255 | refusal code `u32`, then a UTF-8 message filling the rest of the body |
 //!
 //! # Value encoding
@@ -46,11 +48,16 @@
 //! | 8 | `WrongSettingType` |
 //! | 9 | `WrongEnvironmentVersion` |
 //! | 10 | `Idle` |
+//! | 11 | `LoginRequired` |
+//! | 12 | `LoginRefused` |
+//! | 13 | `UserLimit` |
+//!
+//! Any other number decodes to `Unknown(number)` and keeps the message.
 //!
 //! # Stability
 //!
-//! The marker `b"RGYM"`, the position of the version in `Open` and `List`, the layout of `Failed`
-//! and the number of each refusal code never change.
+//! The marker `b"RGYM"`, the position of the version in `Open`, `List` and `Login`, the layout of
+//! `Failed` and the number of each refusal code never change.
 
 mod bytes;
 mod description;
@@ -74,8 +81,9 @@ pub(super) use step::{
     encode_reset, encode_step, encode_stepped,
 };
 
-pub(super) const VERSION: u32 = 6;
+pub(super) const VERSION: u32 = 7;
 pub(super) const HEADER_LEN: usize = 5;
+pub(super) const MAX_TOKEN_LEN: usize = 512;
 pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
 pub(super) const MAX_OPEN_MESSAGE: usize = 64 * 1024;
 pub(crate) const MAX_LISTING_MESSAGE: usize = 1024 * 1024;
@@ -91,7 +99,8 @@ pub(crate) const MAX_TEXT_LEN: usize = 4 * 1024;
 pub(crate) const MAX_LIST_LEN: usize = 64;
 pub(crate) const MAX_LIST_DEPTH: usize = 4;
 
-const LIST_BODY_LEN: usize = 8;
+const VERSION_PREFIX_LEN: usize = 8;
+const MAX_LOGIN_MESSAGE: usize = VERSION_PREFIX_LEN + MAX_TOKEN_LEN;
 const MARKER: &[u8; 4] = b"RGYM";
 
 /// Tag identifying the kind of a wire message.
@@ -102,10 +111,12 @@ pub(super) enum MessageKind {
     Reset = 2,
     Step = 3,
     List = 4,
+    Login = 5,
     Opened = 129,
     Observations = 130,
     Stepped = 131,
     Listing = 132,
+    LoggedIn = 133,
     Failed = 255,
 }
 
@@ -115,10 +126,12 @@ pub(super) const ANY_KIND: &[MessageKind] = &[
     MessageKind::Reset,
     MessageKind::Step,
     MessageKind::List,
+    MessageKind::Login,
     MessageKind::Opened,
     MessageKind::Observations,
     MessageKind::Stepped,
     MessageKind::Listing,
+    MessageKind::LoggedIn,
     MessageKind::Failed,
 ];
 
@@ -129,10 +142,12 @@ impl MessageKind {
             2 => Ok(MessageKind::Reset),
             3 => Ok(MessageKind::Step),
             4 => Ok(MessageKind::List),
+            5 => Ok(MessageKind::Login),
             129 => Ok(MessageKind::Opened),
             130 => Ok(MessageKind::Observations),
             131 => Ok(MessageKind::Stepped),
             132 => Ok(MessageKind::Listing),
+            133 => Ok(MessageKind::LoggedIn),
             255 => Ok(MessageKind::Failed),
             _ => Err(MessageError::Malformed(
                 "unknown message kind; send a valid protocol message",
@@ -214,9 +229,25 @@ impl Header {
             }
             MessageKind::List => {
                 // The exact length is checked after the version, which decides what it should be.
-                if self.len < LIST_BODY_LEN || self.len > MAX_TEXT_MESSAGE {
+                if self.len < VERSION_PREFIX_LEN || self.len > MAX_TEXT_MESSAGE {
                     return Err(MessageError::Malformed(
                         "List body has an impossible length; send marker and protocol version",
+                    ));
+                }
+                Ok(())
+            }
+            MessageKind::Login => {
+                if self.len < VERSION_PREFIX_LEN || self.len > MAX_LOGIN_MESSAGE {
+                    return Err(MessageError::Malformed(
+                        "Login body has an impossible length; send marker, protocol version and token",
+                    ));
+                }
+                Ok(())
+            }
+            MessageKind::LoggedIn => {
+                if self.len != 0 {
+                    return Err(MessageError::Malformed(
+                        "LoggedIn body must be empty; send no fields",
                     ));
                 }
                 Ok(())
@@ -301,6 +332,58 @@ impl Header {
     }
 }
 
+/// Checks the protocol marker and version at the start of a request body.
+/// Fails with [`MessageError::Malformed`] if `body` is shorter than 8 bytes or lacks the marker,
+/// or with [`MessageError::WrongVersion`] if the version does not match [`VERSION`].
+pub(super) fn check_version(body: &[u8]) -> Result<(), MessageError> {
+    let mut reader = Reader::new(body);
+    if reader.take(MARKER.len())? != MARKER {
+        return Err(MessageError::Malformed(
+            "missing protocol marker; connect with a rusty-gym client",
+        ));
+    }
+    let version = reader.read_u32()?;
+    if version != VERSION {
+        return Err(MessageError::WrongVersion { got: version });
+    }
+    Ok(())
+}
+
+/// Encodes a `Login` request carrying `token` into `out`, clearing any previous contents.
+/// Panics if `token` exceeds [`MAX_TOKEN_LEN`] bytes.
+pub(super) fn encode_login(token: &str, out: &mut Vec<u8>) {
+    assert!(
+        token.len() <= MAX_TOKEN_LEN,
+        "token length ({}) exceeds MAX_TOKEN_LEN ({MAX_TOKEN_LEN})",
+        token.len()
+    );
+    begin_message(out, VERSION_PREFIX_LEN + token.len());
+    out.extend_from_slice(MARKER);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(token.as_bytes());
+    finish_message(MessageKind::Login, out);
+}
+
+/// Decodes a `Login` request body into the token text, verifying length, marker, version and
+/// UTF-8 without checking the form of the token.
+/// Fails with `WrongVersion` or `Malformed`.
+pub(super) fn decode_login(body: &[u8]) -> Result<&str, MessageError> {
+    if body.len() > MAX_LOGIN_MESSAGE {
+        return Err(MessageError::Malformed(
+            "Login body exceeds maximum size; send a shorter token",
+        ));
+    }
+    check_version(body)?;
+    std::str::from_utf8(&body[VERSION_PREFIX_LEN..])
+        .map_err(|_| MessageError::Malformed("token is not valid UTF-8; send valid UTF-8"))
+}
+
+/// Encodes a `LoggedIn` reply into `out`, clearing any previous contents.
+pub(super) fn encode_logged_in(out: &mut Vec<u8>) {
+    begin_message(out, 0);
+    finish_message(MessageKind::LoggedIn, out);
+}
+
 // These numbers are part of the fixed wire format and must never change.
 fn refusal_code_to_u32(code: RefusalCode) -> u32 {
     match code {
@@ -314,22 +397,29 @@ fn refusal_code_to_u32(code: RefusalCode) -> u32 {
         RefusalCode::WrongSettingType => 8,
         RefusalCode::WrongEnvironmentVersion => 9,
         RefusalCode::Idle => 10,
+        RefusalCode::LoginRequired => 11,
+        RefusalCode::LoginRefused => 12,
+        RefusalCode::UserLimit => 13,
+        RefusalCode::Unknown(number) => number,
     }
 }
 
-fn refusal_code_from_u32(raw: u32) -> Option<RefusalCode> {
+fn refusal_code_from_u32(raw: u32) -> RefusalCode {
     match raw {
-        1 => Some(RefusalCode::WrongVersion),
-        2 => Some(RefusalCode::UnknownEnvironment),
-        3 => Some(RefusalCode::InvalidSettings),
-        4 => Some(RefusalCode::BatchTooLarge),
-        5 => Some(RefusalCode::ServerFull),
-        6 => Some(RefusalCode::InvalidRequest),
-        7 => Some(RefusalCode::UnknownSetting),
-        8 => Some(RefusalCode::WrongSettingType),
-        9 => Some(RefusalCode::WrongEnvironmentVersion),
-        10 => Some(RefusalCode::Idle),
-        _ => None,
+        1 => RefusalCode::WrongVersion,
+        2 => RefusalCode::UnknownEnvironment,
+        3 => RefusalCode::InvalidSettings,
+        4 => RefusalCode::BatchTooLarge,
+        5 => RefusalCode::ServerFull,
+        6 => RefusalCode::InvalidRequest,
+        7 => RefusalCode::UnknownSetting,
+        8 => RefusalCode::WrongSettingType,
+        9 => RefusalCode::WrongEnvironmentVersion,
+        10 => RefusalCode::Idle,
+        11 => RefusalCode::LoginRequired,
+        12 => RefusalCode::LoginRefused,
+        13 => RefusalCode::UserLimit,
+        other => RefusalCode::Unknown(other),
     }
 }
 
@@ -355,8 +445,9 @@ pub(super) fn encode_failed(refusal: &Refusal, out: &mut Vec<u8>) {
 }
 
 /// Decodes a `Failed` reply body into a [`Refusal`].
-/// Fails with `Malformed` if the body is shorter than 4 bytes, exceeds [`MAX_TEXT_MESSAGE`],
-/// carries an unknown refusal code or contains invalid UTF-8.
+/// Any unrecognised code number decodes to [`RefusalCode::Unknown`] and keeps its message.
+/// Fails with `Malformed` if the body is shorter than 4 bytes, exceeds [`MAX_TEXT_MESSAGE`] or
+/// contains invalid UTF-8.
 pub(super) fn decode_failed(body: &[u8]) -> Result<Refusal, MessageError> {
     if body.len() > MAX_TEXT_MESSAGE {
         return Err(MessageError::Malformed(
@@ -365,10 +456,7 @@ pub(super) fn decode_failed(body: &[u8]) -> Result<Refusal, MessageError> {
     }
 
     let mut reader = Reader::new(body);
-    let raw_code = reader.read_u32()?;
-    let code = refusal_code_from_u32(raw_code).ok_or(MessageError::Malformed(
-        "unknown refusal code; send a defined refusal code",
-    ))?;
+    let code = refusal_code_from_u32(reader.read_u32()?);
     let message = std::str::from_utf8(reader.bytes).map_err(|_| {
         MessageError::Malformed("refusal message is not valid UTF-8; send valid UTF-8")
     })?;
@@ -403,6 +491,9 @@ mod tests {
         open_named_req: OpenRequest,
         open_named_bytes: Vec<u8>,
         list_bytes: Vec<u8>,
+        login_token: String,
+        login_bytes: Vec<u8>,
+        logged_in_bytes: Vec<u8>,
         opened_reply: OpenedReply,
         opened_bytes: Vec<u8>,
         listing: Vec<EnvInfo>,
@@ -447,7 +538,7 @@ mod tests {
         let open_bytes = vec![
             56, 0, 0, 0, 1, // header: len=56, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            6, 0, 0, 0, // version=6
+            7, 0, 0, 0, // version=7
             4, 0, 0, 0, b'M', b'a', b'z', b'e', // name="Maze"
             1, 2, 0, 0, 0, // env_version=Some(2)
             2, 0, 0, 0, // 2 settings
@@ -470,7 +561,7 @@ mod tests {
         let open_named_bytes = vec![
             26, 0, 0, 0, 1, // header: len=26, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            6, 0, 0, 0, // version=6
+            7, 0, 0, 0, // version=7
             4, 0, 0, 0, b'P', b'o', b'n', b'g', // name="Pong"
             0,    // env_version=None
             0, 0, 0, 0, // 0 settings
@@ -481,7 +572,19 @@ mod tests {
         let list_bytes = vec![
             8, 0, 0, 0, 4, // header: len=8, kind=List(4)
             b'R', b'G', b'Y', b'M', // marker
-            6, 0, 0, 0, // version=6
+            7, 0, 0, 0, // version=7
+        ];
+
+        let login_token = "tok".to_string();
+        let login_bytes = vec![
+            11, 0, 0, 0, 5, // header: len=11, kind=Login(5)
+            b'R', b'G', b'Y', b'M', // marker
+            7, 0, 0, 0, // version=7
+            b't', b'o', b'k', // token
+        ];
+
+        let logged_in_bytes = vec![
+            0, 0, 0, 0, 133, // header: len=0, kind=LoggedIn(133)
         ];
 
         let opened_reply = OpenedReply {
@@ -569,6 +672,9 @@ mod tests {
             open_named_req,
             open_named_bytes,
             list_bytes,
+            login_token,
+            login_bytes,
+            logged_in_bytes,
             opened_reply,
             opened_bytes,
             listing,
@@ -616,6 +722,20 @@ mod tests {
         let (header, body) = decode_header_and_body(&ex.list_bytes);
         assert_eq!(header.kind, MessageKind::List);
         assert_eq!(decode_list(body), Ok(()));
+
+        // Login
+        encode_login(&ex.login_token, &mut out);
+        assert_eq!(out, ex.login_bytes);
+        let (header, body) = decode_header_and_body(&ex.login_bytes);
+        assert_eq!(header.kind, MessageKind::Login);
+        assert_eq!(decode_login(body), Ok(ex.login_token.as_str()));
+
+        // LoggedIn
+        encode_logged_in(&mut out);
+        assert_eq!(out, ex.logged_in_bytes);
+        let (header, body) = decode_header_and_body(&ex.logged_in_bytes);
+        assert_eq!(header.kind, MessageKind::LoggedIn);
+        assert!(body.is_empty());
 
         // Reset (None)
         encode_reset(None, &mut out);
@@ -747,6 +867,13 @@ mod tests {
         for cut in 0..4 {
             assert!(decode_failed(&failed_body[..cut]).is_err());
         }
+
+        let login_body = &ex.login_bytes[HEADER_LEN..];
+        for cut in 0..VERSION_PREFIX_LEN {
+            assert!(decode_login(&login_body[..cut]).is_err());
+        }
+        // An empty token is still a valid Login message because messages ignore token form.
+        assert_eq!(decode_login(&login_body[..VERSION_PREFIX_LEN]), Ok(""));
     }
 
     #[test]
@@ -754,7 +881,7 @@ mod tests {
         let ex = fixed_examples();
         let mut step_buf = StepBuffers::new(&ex.shape);
 
-        // Wrong marker on Open and List
+        // Wrong marker on Open, List and Login
         let mut bad_marker = ex.open_bytes[HEADER_LEN..].to_vec();
         bad_marker[0] = b'X';
         assert!(matches!(
@@ -767,8 +894,14 @@ mod tests {
             decode_list(&bad_list_marker),
             Err(MessageError::Malformed(_))
         ));
+        let mut bad_login_marker = ex.login_bytes[HEADER_LEN..].to_vec();
+        bad_login_marker[0] = b'X';
+        assert!(matches!(
+            decode_login(&bad_login_marker),
+            Err(MessageError::Malformed(_))
+        ));
 
-        // Wrong version on Open and List
+        // Wrong version on Open, List and Login
         let mut bad_version = Vec::new();
         bad_version.extend_from_slice(MARKER);
         bad_version.extend_from_slice(&99u32.to_le_bytes());
@@ -776,11 +909,37 @@ mod tests {
             decode_list(&bad_version),
             Err(MessageError::WrongVersion { got: 99 })
         );
+        assert_eq!(
+            decode_login(&bad_version),
+            Err(MessageError::WrongVersion { got: 99 })
+        );
         bad_version.extend_from_slice(&[0xff, 0xfe, 0x01]);
         assert_eq!(
             decode_open(&bad_version),
             Err(MessageError::WrongVersion { got: 99 })
         );
+
+        // Non-UTF-8 token on Login
+        let mut bad_login_utf8 = Vec::new();
+        bad_login_utf8.extend_from_slice(MARKER);
+        bad_login_utf8.extend_from_slice(&VERSION.to_le_bytes());
+        bad_login_utf8.extend_from_slice(&[0xff, 0xfe]);
+        assert!(matches!(
+            decode_login(&bad_login_utf8),
+            Err(MessageError::Malformed(_))
+        ));
+
+        // Hand-written Login exceeding MAX_TOKEN_LEN
+        let mut long_login = Vec::new();
+        long_login.extend_from_slice(MARKER);
+        long_login.extend_from_slice(&VERSION.to_le_bytes());
+        long_login.extend(std::iter::repeat_n(b'a', MAX_TOKEN_LEN));
+        assert_eq!(decode_login(&long_login).unwrap().len(), MAX_TOKEN_LEN);
+        long_login.push(b'a');
+        assert!(matches!(
+            decode_login(&long_login),
+            Err(MessageError::Malformed(_))
+        ));
 
         // Non-UTF-8 environment name
         let mut bad_utf8 = Vec::new();
@@ -909,18 +1068,8 @@ mod tests {
             Err(MessageError::Malformed(_))
         ));
 
-        // Unknown refusal code
-        for raw_code in [0u32, 11u32] {
-            let mut bad_code = raw_code.to_le_bytes().to_vec();
-            bad_code.extend_from_slice(b"oops");
-            assert!(matches!(
-                decode_failed(&bad_code),
-                Err(MessageError::Malformed(_))
-            ));
-        }
-
         // Unknown message kind
-        for bad_kind in [0u8, 5u8, 128u8, 133u8, 254u8] {
+        for bad_kind in [0u8, 6u8, 128u8, 134u8, 254u8] {
             let header = [0, 0, 0, 0, bad_kind];
             assert!(matches!(
                 Header::decode(&header),
@@ -959,7 +1108,7 @@ mod tests {
             }
         }
 
-        // List: exact 8 bytes
+        // List: at least 8 bytes, at most MAX_TEXT_MESSAGE
         for s in [None, Some(&shape)] {
             assert!(check(MessageKind::List, 8, s).is_ok());
             assert!(matches!(
@@ -968,6 +1117,25 @@ mod tests {
             ));
             assert!(matches!(
                 check(MessageKind::List, MAX_TEXT_MESSAGE + 1, s),
+                Err(MessageError::Malformed(_))
+            ));
+        }
+
+        // Login: 8..=8 + MAX_TOKEN_LEN bytes; LoggedIn: empty
+        for s in [None, Some(&shape)] {
+            assert!(check(MessageKind::Login, VERSION_PREFIX_LEN, s).is_ok());
+            assert!(check(MessageKind::Login, MAX_LOGIN_MESSAGE, s).is_ok());
+            assert!(matches!(
+                check(MessageKind::Login, VERSION_PREFIX_LEN - 1, s),
+                Err(MessageError::Malformed(_))
+            ));
+            assert!(matches!(
+                check(MessageKind::Login, MAX_LOGIN_MESSAGE + 1, s),
+                Err(MessageError::Malformed(_))
+            ));
+            assert!(check(MessageKind::LoggedIn, 0, s).is_ok());
+            assert!(matches!(
+                check(MessageKind::LoggedIn, 1, s),
                 Err(MessageError::Malformed(_))
             ));
         }
@@ -1039,11 +1207,14 @@ mod tests {
             (8, RefusalCode::WrongSettingType),
             (9, RefusalCode::WrongEnvironmentVersion),
             (10, RefusalCode::Idle),
+            (11, RefusalCode::LoginRequired),
+            (12, RefusalCode::LoginRefused),
+            (13, RefusalCode::UserLimit),
         ];
         let mut wire = Vec::new();
         for (number, code) in codes {
             assert_eq!(refusal_code_to_u32(code), number);
-            assert_eq!(refusal_code_from_u32(number), Some(code));
+            assert_eq!(refusal_code_from_u32(number), code);
             let refusal = Refusal {
                 code,
                 message: format!("code {number}"),
@@ -1053,8 +1224,21 @@ mod tests {
             assert_eq!(header.kind, MessageKind::Failed);
             assert_eq!(decode_failed(body).unwrap(), refusal);
         }
-        assert_eq!(refusal_code_from_u32(0), None);
-        assert_eq!(refusal_code_from_u32(11), None);
+        for unknown in [0u32, 14, 999, u32::MAX] {
+            let refusal = Refusal {
+                code: RefusalCode::Unknown(unknown),
+                message: format!("future reason {unknown}"),
+            };
+            assert_eq!(refusal_code_to_u32(refusal.code), unknown);
+            assert_eq!(
+                refusal_code_from_u32(unknown),
+                RefusalCode::Unknown(unknown)
+            );
+            encode_failed(&refusal, &mut wire);
+            let (header, body) = decode_header_and_body(&wire);
+            assert_eq!(header.kind, MessageKind::Failed);
+            assert_eq!(decode_failed(body).unwrap(), refusal);
+        }
     }
 
     #[test]
@@ -1084,10 +1268,11 @@ mod tests {
     fn test_random_bytes_never_panic() {
         const TOTAL: usize = 20_000;
         let ex = fixed_examples();
-        let valid_bodies: [&[u8]; 10] = [
+        let valid_bodies: [&[u8]; 11] = [
             &ex.open_bytes[HEADER_LEN..],
             &ex.open_named_bytes[HEADER_LEN..],
             &ex.list_bytes[HEADER_LEN..],
+            &ex.login_bytes[HEADER_LEN..],
             &ex.opened_bytes[HEADER_LEN..],
             &ex.listing_bytes[HEADER_LEN..],
             &ex.reset_none_bytes[HEADER_LEN..],
@@ -1129,6 +1314,7 @@ mod tests {
             }
             let _ = decode_open(&body);
             let _ = decode_list(&body);
+            let _ = decode_login(&body);
             let _ = decode_opened(&body);
             let _ = decode_listing(&body);
             let _ = decode_reset(&body);

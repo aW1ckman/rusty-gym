@@ -15,4 +15,4 @@ doctest = false
 numpy = "0.30"
 pyo3 = "0.30"
 rand = "0.10.5"
-rusty-gym = { path = ".." }
+rusty-gym = { path = "..", features = ["tls"] }

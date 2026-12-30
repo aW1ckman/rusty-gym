@@ -1,11 +1,12 @@
 """Presents a batch as a Gymnasium vector environment. Needs Gymnasium installed."""
 
+import os
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from . import Batch, BatchStep, Space
+from . import Batch, BatchStep, Space, Token
 
 if TYPE_CHECKING:
     from .numba import Environment as NumbaEnvironment
@@ -70,11 +71,20 @@ class VectorEnv(vector.VectorEnv[Observation, ArrayLike, NDArray[Any]]):
         *,
         address: str | None = None,
         timeout: float = 30.0,
+        tls: bool | str | os.PathLike[str] = False,
+        token: Token | None = None,
         autoreset: Literal["next_step", "same_step"] = "next_step",
         **settings: Any,
     ) -> None:
         self._batch = Batch(
-            env, num_envs, address=address, timeout=timeout, autoreset=autoreset, **settings
+            env,
+            num_envs,
+            address=address,
+            timeout=timeout,
+            tls=tls,
+            token=token,
+            autoreset=autoreset,
+            **settings,
         )
         self.num_envs = self._batch.env_count
         mode = (

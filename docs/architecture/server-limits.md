@@ -70,7 +70,7 @@ The limit is only as good as `heap_size`. An environment that leaves it out coun
 
 `ServerConfig::idle_timeout` is one hour by default and can be turned off. It covers the wait for the first byte of the next request.
 
-When it runs out, the server sends `Failed` with the code idle and closes the connection. The trainer finds this on its next call, as an error that says the batch was idle for too long and what to do. A client therefore looks for a waiting `Failed` when its own send fails. This worked on Linux with messages of up to 64 MiB. On macOS the client has to read without a time limit at that point, because the system refuses to set one on a closed connection. Windows may discard the reason and report a lost connection, as it can for other refusals today.
+When it runs out, the server sends `Failed` with the code idle and closes the connection. The trainer finds this on its next call, as an error that says the batch was idle for too long and what to do. A client therefore looks for a waiting `Failed` when its own send fails. This worked on Linux with messages of up to 64 MiB. On macOS the client has to read without a time limit at that point, because the system refuses to set one on a closed connection. Windows discards the reason once a request reaches the closed connection, so there the client looks for a waiting `Failed` before it sends. A reason that arrives in the instant between looking and sending is still lost, and the client then reports a lost connection.
 
 The main trade-off of this design is here. A trainer that pauses for longer than the limit loses its episodes and has to open a new batch. The other choice was to end an idle batch only when another client needs its place. That would interrupt fewer trainers, but whether one survives a pause would depend on what other people do, and connections would have to reach into each other. If an hour proves too short in practice, look at that choice again.
 
@@ -104,9 +104,9 @@ The program takes two options, so that an owner need not write Rust to change th
 
 ## What stays possible
 
-These limits protect against mistakes and forgotten clients. They do not stop a client that means harm, because it can hold every place by sending a small request now and then. A limit for each client address would stop that from one machine. It is left out because every client on one computer, or behind one SSH tunnel, shares an address, so it would also stop ordinary use. The server must therefore not be open to the public, or to any network whose users do not trust each other.
+These limits protect against mistakes and forgotten clients. They do not stop a client that means harm, because it can hold every place by sending a small request now and then. A limit for each client address would stop that from one machine. It is left out because every client on one computer, or behind one SSH tunnel, shares an address, so it would also stop ordinary use. A server without a login must therefore not be open to the public, or to any network whose users do not trust each other.
 
-Public hosting would need three things that this design leaves out. Login would say who a client is, encryption would keep others from reading or taking over a connection, and limits for each user would stop one account from holding everything. They need a design of their own, which can build on the memory budget here.
+[The access design](server-access.md) adds login, encryption and limits for each user, which build on the budgets here. An owner has to turn them on.
 
 The README and the server's warning say this. The README also says that every user of a shared machine can reach a server on `127.0.0.1`, and that a client should connect only to a server it trusts.
 

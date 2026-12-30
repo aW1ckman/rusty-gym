@@ -1599,6 +1599,20 @@ def test_environment_init_and_batch_argument_errors():
     with pytest.raises(ValueError, match="'self' is an argument of Batch"):
         Environment("NS", settings=NamedSelf, **base)
 
+    @dataclass
+    class NamedTls:
+        tls: bool = False
+
+    with pytest.raises(ValueError, match="'tls' is an argument of Batch"):
+        Environment("NT", settings=NamedTls, **base)
+
+    @dataclass
+    class NamedToken:
+        token: int = 1
+
+    with pytest.raises(ValueError, match="'token' is an argument of Batch"):
+        Environment("NK", settings=NamedToken, **base)
+
     env = Environment("Props", **base)
     with pytest.raises(AttributeError):
         env.name = "Other"  # type: ignore[misc]
@@ -1629,6 +1643,10 @@ def test_environment_init_and_batch_argument_errors():
         Batch(tracked, 1, autoreset="never")
     with pytest.raises(ValueError, match="timeout"):
         Batch(tracked, 1, timeout=-1.0)
+    with pytest.raises(TypeError, match="tls"):
+        Batch(tracked, 1, tls=123)
+    with pytest.raises(TypeError, match="Token.from_env"):
+        Batch(tracked, 1, token="not-a-token")
     assert compiled == []
 
 

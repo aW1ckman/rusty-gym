@@ -364,6 +364,9 @@ mod tests {
                 message: "too many environments; request fewer".to_string(),
             },
             ConnectionError::InvalidReply,
+            ConnectionError::Insecure {
+                message: "cannot send a token without encryption".to_string(),
+            },
         ];
         for conn_err in conn_cases {
             let open_conn = OpenError::Connection(conn_err.clone());
@@ -384,5 +387,79 @@ mod tests {
             "{err}"
         );
         assert!(!err.to_string().contains("refused"), "{err}");
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn test_tls_matches_in_process_and_lists_environments() {
+        use std::{fs, path::PathBuf};
+
+        use crate::remote::{client::Tls, server::CertificateFiles};
+
+        const COUNT: usize = 6;
+        const STEPS: usize = 200;
+        const SEED: u64 = 11;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/tls");
+        let server = Server::bind(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                timeout: Duration::from_secs(5),
+                certificate: Some(CertificateFiles {
+                    chain: dir.join("server.pem"),
+                    key: dir.join("server.key"),
+                }),
+                ..ServerConfig::default()
+            },
+            Registry::with_builtins(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || server.run());
+
+        let pem = fs::read(dir.join("server.pem")).unwrap();
+        let tls_loc = Location::Remote(RemoteConfig {
+            timeout: Duration::from_secs(5),
+            tls: Tls::Certificate(pem),
+            ..RemoteConfig::new(addr.to_string())
+        });
+
+        assert_eq!(
+            environments(&Location::InProcess).unwrap(),
+            environments(&tls_loc).unwrap()
+        );
+
+        let specs = [
+            BatchSpec::new(CartPoleConfig::default(), COUNT),
+            BatchSpec::new(GridWorldConfig::default(), COUNT),
+            BatchSpec::new(PongConfig::default(), COUNT),
+        ];
+        for base in specs {
+            for autoreset in [Autoreset::SameStep, Autoreset::NextStep] {
+                let mut spec = base.clone();
+                spec.autoreset = autoreset;
+                let mut local = open(&spec, &Location::InProcess).unwrap();
+                let mut remote = open(&spec, &tls_loc).unwrap();
+
+                assert_eq!(local.env(), remote.env());
+                assert_eq!(
+                    local.reset(Some(SEED)).unwrap(),
+                    remote.reset(Some(SEED)).unwrap()
+                );
+
+                let &ActionSpace::Discrete(num_actions) = local.action_space() else {
+                    panic!("expected discrete action space");
+                };
+                for step_idx in 0..STEPS {
+                    let actions: Vec<u32> = (0..COUNT)
+                        .map(|env_idx| ((step_idx + env_idx) as u32) % num_actions)
+                        .collect();
+                    assert_eq!(
+                        local.step(Actions::Discrete(&actions)).unwrap(),
+                        remote.step(Actions::Discrete(&actions)).unwrap()
+                    );
+                }
+            }
+        }
     }
 }
