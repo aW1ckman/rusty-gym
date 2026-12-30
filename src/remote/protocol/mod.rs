@@ -45,6 +45,7 @@
 //! | 7 | `UnknownSetting` |
 //! | 8 | `WrongSettingType` |
 //! | 9 | `WrongEnvironmentVersion` |
+//! | 10 | `Idle` |
 //!
 //! # Stability
 //!
@@ -73,7 +74,7 @@ pub(super) use step::{
     encode_reset, encode_step, encode_stepped,
 };
 
-pub(super) const VERSION: u32 = 5;
+pub(super) const VERSION: u32 = 6;
 pub(super) const HEADER_LEN: usize = 5;
 pub(super) const MAX_TEXT_MESSAGE: usize = 64 * 1024;
 pub(super) const MAX_OPEN_MESSAGE: usize = 64 * 1024;
@@ -312,6 +313,7 @@ fn refusal_code_to_u32(code: RefusalCode) -> u32 {
         RefusalCode::UnknownSetting => 7,
         RefusalCode::WrongSettingType => 8,
         RefusalCode::WrongEnvironmentVersion => 9,
+        RefusalCode::Idle => 10,
     }
 }
 
@@ -326,6 +328,7 @@ fn refusal_code_from_u32(raw: u32) -> Option<RefusalCode> {
         7 => Some(RefusalCode::UnknownSetting),
         8 => Some(RefusalCode::WrongSettingType),
         9 => Some(RefusalCode::WrongEnvironmentVersion),
+        10 => Some(RefusalCode::Idle),
         _ => None,
     }
 }
@@ -444,7 +447,7 @@ mod tests {
         let open_bytes = vec![
             56, 0, 0, 0, 1, // header: len=56, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            5, 0, 0, 0, // version=5
+            6, 0, 0, 0, // version=6
             4, 0, 0, 0, b'M', b'a', b'z', b'e', // name="Maze"
             1, 2, 0, 0, 0, // env_version=Some(2)
             2, 0, 0, 0, // 2 settings
@@ -467,7 +470,7 @@ mod tests {
         let open_named_bytes = vec![
             26, 0, 0, 0, 1, // header: len=26, kind=Open(1)
             b'R', b'G', b'Y', b'M', // marker
-            5, 0, 0, 0, // version=5
+            6, 0, 0, 0, // version=6
             4, 0, 0, 0, b'P', b'o', b'n', b'g', // name="Pong"
             0,    // env_version=None
             0, 0, 0, 0, // 0 settings
@@ -478,7 +481,7 @@ mod tests {
         let list_bytes = vec![
             8, 0, 0, 0, 4, // header: len=8, kind=List(4)
             b'R', b'G', b'Y', b'M', // marker
-            5, 0, 0, 0, // version=5
+            6, 0, 0, 0, // version=6
         ];
 
         let opened_reply = OpenedReply {
@@ -907,7 +910,7 @@ mod tests {
         ));
 
         // Unknown refusal code
-        for raw_code in [0u32, 10u32] {
+        for raw_code in [0u32, 11u32] {
             let mut bad_code = raw_code.to_le_bytes().to_vec();
             bad_code.extend_from_slice(b"oops");
             assert!(matches!(
@@ -1035,13 +1038,23 @@ mod tests {
             (7, RefusalCode::UnknownSetting),
             (8, RefusalCode::WrongSettingType),
             (9, RefusalCode::WrongEnvironmentVersion),
+            (10, RefusalCode::Idle),
         ];
+        let mut wire = Vec::new();
         for (number, code) in codes {
             assert_eq!(refusal_code_to_u32(code), number);
             assert_eq!(refusal_code_from_u32(number), Some(code));
+            let refusal = Refusal {
+                code,
+                message: format!("code {number}"),
+            };
+            encode_failed(&refusal, &mut wire);
+            let (header, body) = decode_header_and_body(&wire);
+            assert_eq!(header.kind, MessageKind::Failed);
+            assert_eq!(decode_failed(body).unwrap(), refusal);
         }
         assert_eq!(refusal_code_from_u32(0), None);
-        assert_eq!(refusal_code_from_u32(10), None);
+        assert_eq!(refusal_code_from_u32(11), None);
     }
 
     #[test]

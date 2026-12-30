@@ -37,6 +37,7 @@ pub struct ServerConfig {
     pub max_message_len: usize,
     pub max_memory: u64,
     pub timeout: Duration,
+    pub idle_timeout: Option<Duration>,
 }
 
 impl Default for ServerConfig {
@@ -49,6 +50,7 @@ impl Default for ServerConfig {
             max_message_len: 64 * 1024 * 1024,
             max_memory: 4 * 1024 * 1024 * 1024,
             timeout: Duration::from_secs(30),
+            idle_timeout: Some(Duration::from_secs(3600)),
         }
     }
 }
@@ -115,13 +117,19 @@ pub struct Server {
 impl Server {
     /// Binds a server to `config.address` serving the environments in `registry`, without
     /// starting to accept connections.
-    /// Fails with [`io::ErrorKind::InvalidInput`] if `config.timeout` is zero, or with any error
-    /// from binding the TCP listener.
+    /// Fails with [`io::ErrorKind::InvalidInput`] if `config.timeout` is zero or
+    /// `config.idle_timeout` is `Some` of zero, or with any error from binding the TCP listener.
     pub fn bind(config: ServerConfig, registry: Registry) -> io::Result<Self> {
         if config.timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "server timeout must be greater than zero; pass a positive duration",
+            ));
+        }
+        if config.idle_timeout.is_some_and(|limit| limit.is_zero()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server idle_timeout must be greater than zero; pass a positive duration or None for no limit",
             ));
         }
 
@@ -388,7 +396,19 @@ fn serve_batch(
     let mut wire_out = Vec::with_capacity(HEADER_LEN + shape.largest_reply());
     let mut actions = ActionBuffer::new(&shape);
     loop {
-        conn.wait_for_message()?;
+        match conn.wait_for_message(config.idle_timeout) {
+            Ok(()) => {}
+            Err(ConnectionError::TimedOut) => {
+                let waited = config.idle_timeout.unwrap_or_default();
+                return Err(Ending::refused(
+                    RefusalCode::Idle,
+                    format!(
+                        "batch waited {waited:?} without a request; open a new batch, or raise the idle limit of the server"
+                    ),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        }
         let allowed = [MessageKind::Reset, MessageKind::Step];
         if conn.receive(&allowed, Some(&shape), &mut wire_in)? == MessageKind::Reset {
             let seed = decode_reset(&wire_in)?;
@@ -1778,6 +1798,106 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    // The help text of the server program and the documents name these limits.
+    #[test]
+    fn test_default_limits_are_fixed() {
+        let config = ServerConfig::default();
+        assert_eq!(config.max_memory, 4 * 1024 * 1024 * 1024);
+        assert_eq!(config.idle_timeout, Some(Duration::from_secs(60 * 60)));
+        assert_eq!(
+            RemoteConfig::new("").max_message_len,
+            config.max_message_len
+        );
+    }
+
+    #[test]
+    fn test_zero_idle_timeout_is_rejected() {
+        let err = Server::bind(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                idle_timeout: Some(Duration::ZERO),
+                ..ServerConfig::default()
+            },
+            Registry::with_builtins(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("None"), "{err}");
+
+        assert!(
+            Server::bind(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    idle_timeout: None,
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_idle_batch_receives_refusal_and_closes() {
+        const IDLE_LIMIT: Duration = Duration::from_millis(200);
+        let addr = start_server(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            timeout: TEST_TIMEOUT,
+            idle_timeout: Some(IDLE_LIMIT),
+            ..ServerConfig::default()
+        });
+
+        let (mut conn, shape) = open_raw_cartpole(addr, 2);
+        let refusal = expect_refusal_and_close(&mut conn, Some(&shape), RefusalCode::Idle);
+        assert!(refusal.message.contains("200ms"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("idle limit"),
+            "{}",
+            refusal.message
+        );
+    }
+
+    #[test]
+    fn test_idle_batch_frees_place_while_first_stays_connected() {
+        const IDLE_LIMIT: Duration = Duration::from_secs(1);
+        let addr = start_server(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            max_batches: 1,
+            max_connections: 4,
+            timeout: TEST_TIMEOUT,
+            idle_timeout: Some(IDLE_LIMIT),
+            ..ServerConfig::default()
+        });
+
+        let first = connect_remote_cartpole(addr, 2).unwrap();
+        let mut second = retry_until(TEST_TIMEOUT, || connect_remote_cartpole(addr, 2));
+        assert!(second.reset(Some(1)).is_ok());
+        drop(first);
+    }
+
+    #[test]
+    fn test_active_batch_survives_past_idle_timeout() {
+        const IDLE_LIMIT: Duration = Duration::from_secs(1);
+        let addr = start_server(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            timeout: TEST_TIMEOUT,
+            idle_timeout: Some(IDLE_LIMIT),
+            ..ServerConfig::default()
+        });
+
+        let mut batch = connect_remote_cartpole(addr, 2).unwrap();
+        batch.reset(Some(1)).unwrap();
+        let start = Instant::now();
+        let mut steps = 0usize;
+        while start.elapsed() < Duration::from_millis(1500) {
+            thread::sleep(Duration::from_millis(50));
+            batch.step(Actions::Discrete(&[0, 1])).unwrap();
+            steps += 1;
+        }
+        assert!(steps >= 5);
     }
 
     #[test]

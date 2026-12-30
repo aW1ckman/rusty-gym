@@ -274,7 +274,19 @@ impl RemoteBatch {
     fn exchange(&mut self, expected: MessageKind) -> Result<(), ConnectionError> {
         let conn = self.state.as_mut().map_err(|err| err.clone())?;
         let deadline = conn.deadline();
-        conn.send_by(&self.wire_out, &deadline)?;
+        if let Err(err) = conn.send_by(&self.wire_out, &deadline) {
+            // A server that ended an idle batch sends Failed and closes before the client sends
+            // its next request. A large send then fails with Lost while that Failed message is
+            // still waiting to be read, so check for it once before reporting the lost connection.
+            if matches!(err, ConnectionError::Lost(_))
+                && let Ok(MessageKind::Failed) =
+                    conn.receive_by(&[MessageKind::Failed], None, &mut self.wire_in, &deadline)
+                && let Ok(Refusal { code, message }) = decode_failed(&self.wire_in)
+            {
+                return Err(ConnectionError::Refused { code, message });
+            }
+            return Err(err);
+        }
         receive_reply(
             conn,
             expected,
@@ -791,6 +803,28 @@ mod tests {
         server.join().unwrap();
     }
 
+    // Describes an environment whose actions are wide enough for a request of several MiB.
+    fn handshake_wide(conn: &mut Connection, action_width: usize) {
+        let mut body = Vec::new();
+        assert_eq!(
+            conn.receive(ANY_KIND, None, &mut body).unwrap(),
+            MessageKind::Open
+        );
+        let reply = OpenedReply {
+            env_version: 1,
+            observation_space: ObservationSpace::single("state", Space::Discrete(2)),
+            action_space: ActionSpace::Continuous {
+                low: vec![-1.0; action_width],
+                high: vec![1.0; action_width],
+                labels: vec![],
+            },
+            settings: vec![],
+        };
+        let mut out = Vec::new();
+        encode_opened(&reply, &mut out).unwrap();
+        conn.send(&out).unwrap();
+    }
+
     #[test]
     fn test_step_timeout_covers_send_and_receive_together() {
         const COUNT: usize = 512;
@@ -800,24 +834,7 @@ mod tests {
         let (addr, server) = spawn_fake_server(|stream| {
             let mut raw = stream.try_clone().unwrap();
             let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
-            let mut body = Vec::new();
-            assert_eq!(
-                conn.receive(ANY_KIND, None, &mut body).unwrap(),
-                MessageKind::Open
-            );
-            let reply = OpenedReply {
-                env_version: 1,
-                observation_space: ObservationSpace::single("state", Space::Discrete(2)),
-                action_space: ActionSpace::Continuous {
-                    low: vec![-1.0; ACTION_WIDTH],
-                    high: vec![1.0; ACTION_WIDTH],
-                    labels: vec![],
-                },
-                settings: vec![],
-            };
-            let mut out = Vec::new();
-            encode_opened(&reply, &mut out).unwrap();
-            conn.send(&out).unwrap();
+            handshake_wide(&mut conn, ACTION_WIDTH);
 
             // Read the 32 MiB Step slowly (~384 ms), then wait ~350 ms before replying.
             // Each half fits inside the 600 ms limit on its own, but together they exceed it.
@@ -848,6 +865,7 @@ mod tests {
                 final_returns: &[],
                 final_lengths: &[],
             };
+            let mut out = Vec::new();
             encode_stepped(&stepped, &mut out);
             let _ = conn.send(&out);
         });
@@ -863,14 +881,10 @@ mod tests {
         let mut batch = RemoteBatch::connect(&named, COUNT, Autoreset::SameStep, &cfg).unwrap();
         let actions = vec![0.0f32; COUNT * ACTION_WIDTH];
 
-        let start = Instant::now();
-        let res = batch.step(Actions::Continuous(&actions));
-        let elapsed = start.elapsed();
-
-        assert_eq!(res, Err(BatchError::Connection(ConnectionError::TimedOut)));
-        assert!(
-            elapsed < Duration::from_millis(2000),
-            "step took too long to time out: {elapsed:?}"
+        // With a limit for each half, the reply would arrive in time and the step would succeed.
+        assert_eq!(
+            batch.step(Actions::Continuous(&actions)),
+            Err(BatchError::Connection(ConnectionError::TimedOut))
         );
 
         drop(batch);
@@ -925,5 +939,123 @@ mod tests {
         assert_eq!(batch.env_count(), COUNT);
 
         server.join().unwrap();
+    }
+
+    fn assert_idle_refusal(err: &BatchError, expected: &BatchError) {
+        if cfg!(windows) {
+            assert!(
+                err == expected || matches!(err, BatchError::Connection(ConnectionError::Lost(_))),
+                "expected Idle refusal or Lost on Windows, got {err:?}"
+            );
+        } else {
+            assert_eq!(err, expected);
+        }
+    }
+
+    #[test]
+    fn test_refusal_sent_before_next_request_is_reported() {
+        let refusal = Refusal {
+            code: RefusalCode::Idle,
+            message: "batch waited 200ms without a request; open a new batch".to_string(),
+        };
+        let expected = BatchError::Connection(ConnectionError::Refused {
+            code: refusal.code,
+            message: refusal.message.clone(),
+        });
+
+        // Small request whose send can succeed after the server has sent Failed and closed.
+        {
+            let server_refusal = refusal.clone();
+            let (closed_tx, closed_rx) = mpsc::channel();
+            let (addr, server) = spawn_fake_server(move |stream| {
+                let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+                let _shape = handshake_opened(&mut conn, 2);
+                let mut out = Vec::new();
+                encode_failed(&server_refusal, &mut out);
+                conn.send(&out).unwrap();
+                drop(conn);
+                let _ = closed_tx.send(());
+            });
+
+            let mut batch = connect_cartpole(addr, 2, Duration::from_secs(5)).unwrap();
+            closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(Duration::from_millis(20));
+
+            let err = batch.step(Actions::Discrete(&[0, 1])).unwrap_err();
+            assert_idle_refusal(&err, &expected);
+            assert_eq!(batch.step(Actions::Discrete(&[0, 1])), Err(err.clone()));
+            assert_eq!(batch.reset(None), Err(err));
+            server.join().unwrap();
+        }
+
+        // Large request of several MiB whose send fails with Lost while Failed is waiting.
+        {
+            const COUNT: usize = 256;
+            const ACTION_WIDTH: usize = 8_000;
+            let server_refusal = refusal.clone();
+            let (closed_tx, closed_rx) = mpsc::channel();
+            let (addr, server) = spawn_fake_server(move |stream| {
+                let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+                handshake_wide(&mut conn, ACTION_WIDTH);
+                let mut out = Vec::new();
+                encode_failed(&server_refusal, &mut out);
+                conn.send(&out).unwrap();
+                drop(conn);
+                let _ = closed_tx.send(());
+            });
+
+            let named = RemoteSpec::Named {
+                name: "Wide".to_string(),
+                settings: vec![],
+            };
+            let cfg = RemoteConfig {
+                timeout: Duration::from_secs(5),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            let mut batch = RemoteBatch::connect(&named, COUNT, Autoreset::SameStep, &cfg).unwrap();
+            closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(Duration::from_millis(20));
+
+            let actions = vec![0.0f32; COUNT * ACTION_WIDTH];
+            let err = batch.step(Actions::Continuous(&actions)).unwrap_err();
+            assert_idle_refusal(&err, &expected);
+            assert_eq!(batch.step(Actions::Continuous(&actions)), Err(err.clone()));
+            assert_eq!(batch.reset(None), Err(err));
+            server.join().unwrap();
+        }
+
+        // Large request when the server closed without sending Failed still reports Lost.
+        {
+            const COUNT: usize = 256;
+            const ACTION_WIDTH: usize = 8_000;
+            let (closed_tx, closed_rx) = mpsc::channel();
+            let (addr, server) = spawn_fake_server(move |stream| {
+                let mut conn = Connection::new(stream, Duration::from_secs(5)).unwrap();
+                handshake_wide(&mut conn, ACTION_WIDTH);
+                drop(conn);
+                let _ = closed_tx.send(());
+            });
+
+            let named = RemoteSpec::Named {
+                name: "Wide".to_string(),
+                settings: vec![],
+            };
+            let cfg = RemoteConfig {
+                timeout: Duration::from_secs(5),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            let mut batch = RemoteBatch::connect(&named, COUNT, Autoreset::SameStep, &cfg).unwrap();
+            closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(Duration::from_millis(20));
+
+            let actions = vec![0.0f32; COUNT * ACTION_WIDTH];
+            let err = batch.step(Actions::Continuous(&actions)).unwrap_err();
+            assert!(matches!(
+                err,
+                BatchError::Connection(ConnectionError::Lost(_))
+            ));
+            assert_eq!(batch.reset(None), Err(err));
+            server.join().unwrap();
+        }
     }
 }

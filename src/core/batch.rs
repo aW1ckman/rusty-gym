@@ -305,6 +305,7 @@ pub enum RefusalCode {
     UnknownSetting,
     WrongSettingType,
     WrongEnvironmentVersion,
+    Idle,
 }
 
 /// Validates environment 0's spaces and checks that they match `E::Action` and `E::Observation`.

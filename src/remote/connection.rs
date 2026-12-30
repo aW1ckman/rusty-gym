@@ -116,12 +116,24 @@ impl Connection {
         Ok(())
     }
 
-    /// Waits without a time limit until at least one byte can be read, without consuming it.
-    /// Fails with [`ConnectionError::Lost`] if the peer closes or the socket errors.
-    pub(super) fn wait_for_message(&mut self) -> Result<(), ConnectionError> {
-        self.stream.set_read_timeout(None).map_err(map_io_error)?;
+    /// Waits until at least one byte can be read, without consuming it.
+    /// `None` waits without a time limit; `Some(limit)` fails with [`ConnectionError::TimedOut`]
+    /// once that time has passed. Fails with [`ConnectionError::Lost`] if the peer closes or the
+    /// socket errors.
+    pub(super) fn wait_for_message(
+        &mut self,
+        limit: Option<Duration>,
+    ) -> Result<(), ConnectionError> {
+        let deadline = match limit {
+            Some(limit) => Deadline::from_timeout(limit),
+            None => Deadline::None,
+        };
         let mut byte = [0u8; 1];
         loop {
+            let remaining = deadline.remaining()?;
+            self.stream
+                .set_read_timeout(remaining)
+                .map_err(map_io_error)?;
             match self.stream.peek(&mut byte) {
                 Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::UnexpectedEof)),
                 Ok(_) => return Ok(()),
