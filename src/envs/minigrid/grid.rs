@@ -251,6 +251,10 @@ impl GridWorldState {
         self.terminated || self.truncated
     }
 
+    pub(super) fn heap_size(&self) -> usize {
+        self.cells.capacity() * std::mem::size_of::<Cell>()
+    }
+
     pub(super) fn get(&self, x: usize, y: usize) -> Cell {
         self.cells[x * self.size + y]
     }

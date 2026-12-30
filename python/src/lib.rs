@@ -84,6 +84,7 @@ impl EnvInfo {
 
 /// Lists the built-in environments, or the environments registered on the server at `address`.
 ///
+/// `timeout` limits the call as a whole, including connecting, in seconds.
 /// Returns a dictionary mapping each environment name to its `EnvInfo`.
 /// Raises ValueError if `timeout` is out of range, and ConnectionError if the server cannot be
 /// reached or sends an invalid reply.
@@ -96,7 +97,10 @@ fn environments<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let timeout = arguments::timeout(timeout)?;
     let location = match address {
-        Some(address) => Location::Remote(RemoteConfig { address, timeout }),
+        Some(address) => Location::Remote(RemoteConfig {
+            timeout,
+            ..RemoteConfig::new(address)
+        }),
         None => Location::InProcess,
     };
     let infos = py
@@ -119,7 +123,7 @@ fn environments<'py>(
 /// `Batch("GridWorld", 64)` is valid. `settings` returns a dictionary of every setting with its
 /// value, and `Batch(env, count, **other.settings)` opens a batch like another one.
 /// The batch runs in this process, or on the server at `address`, such as "127.0.0.1:7450".
-/// `timeout` limits each exchange with the server, in seconds.
+/// `timeout` limits each call to the server as a whole, including connecting, in seconds.
 ///
 /// `autoreset` chooses when a finished environment restarts. With "same_step", the default,
 /// `observations` already holds the start of the next episode, and every row is a real step.
@@ -196,7 +200,10 @@ impl Batch {
                 let spec = arguments::batch_spec(&env_name, count, autoreset, settings)?;
                 let timeout = arguments::timeout(timeout)?;
                 let location = match address {
-                    Some(address) => Location::Remote(RemoteConfig { address, timeout }),
+                    Some(address) => Location::Remote(RemoteConfig {
+                        timeout,
+                        ..RemoteConfig::new(address)
+                    }),
                     None => Location::InProcess,
                 };
                 let batch = py.detach(|| open(&spec, &location)).map_err(open_error)?;

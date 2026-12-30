@@ -187,10 +187,10 @@ impl BatchShape {
         BatchShape::from_parts(env_count, parts, action)
     }
 
-    /// Allocates empty observation storage with capacity for `env_count` rows.
+    /// Creates empty observation storage with no capacity for the parts in this shape.
     pub(in crate::remote) fn part_store(&self) -> DynamicStore {
         DynamicStore::with_capacity(
-            self.env_count,
+            0,
             self.parts.iter().map(|&part| match part {
                 PartShape::Real { len } => PartKind::Real(len),
                 PartShape::Byte { len } => PartKind::Byte(len),
@@ -208,6 +208,17 @@ impl BatchShape {
     /// A `Step` can be larger than any reply, because one continuous action holds many values.
     pub(in crate::remote) fn largest_message(&self) -> usize {
         self.largest_reply().max(self.step_body_len())
+    }
+
+    /// Returns the body size in bytes of the largest request for an open batch (`Reset` or `Step`).
+    pub(in crate::remote) fn largest_request(&self) -> usize {
+        // A seeded `Reset` body is 9 bytes, which can be larger than a 1-env discrete `Step`.
+        self.step_body_len().max(9)
+    }
+
+    /// Returns the bytes held by an [`ActionBuffer`] for this batch.
+    pub(in crate::remote) fn action_buffer_bytes(&self) -> usize {
+        self.step_body_len()
     }
 
     /// Returns the body size in bytes of a `Stepped` message when every environment finished.
@@ -232,18 +243,17 @@ impl BatchShape {
 }
 
 impl StepBuffers {
-    /// Allocates buffers sized for `shape`.
+    /// Creates empty step buffers with no capacity for `shape`.
     pub(in crate::remote) fn new(shape: &BatchShape) -> Self {
-        let env_count = shape.env_count;
         StepBuffers {
             observations: shape.part_store(),
-            rewards: Vec::with_capacity(env_count),
-            terminated: Vec::with_capacity(env_count),
-            truncated: Vec::with_capacity(env_count),
-            final_indices: Vec::with_capacity(env_count),
+            rewards: Vec::new(),
+            terminated: Vec::new(),
+            truncated: Vec::new(),
+            final_indices: Vec::new(),
             final_observations: shape.part_store(),
-            final_returns: Vec::with_capacity(env_count),
-            final_lengths: Vec::with_capacity(env_count),
+            final_returns: Vec::new(),
+            final_lengths: Vec::new(),
         }
     }
 
@@ -268,6 +278,7 @@ impl StepBuffers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::layout::PartVecMut;
 
     #[test]
     fn test_shapes_that_do_not_fit_are_rejected() {
@@ -354,5 +365,38 @@ mod tests {
         let shape = BatchShape::for_spaces(10, &space, &action).unwrap();
         assert!(shape.largest_reply() < 1000);
         assert_eq!(shape.largest_message(), 10 * 1000 * 4);
+    }
+
+    // A client makes these from what a server describes, before any observation has arrived.
+    #[test]
+    fn test_client_buffers_start_without_memory() {
+        let space = ObservationSpace::new([
+            (
+                "image",
+                Space::Byte {
+                    shape: vec![100],
+                    low: vec![0],
+                    high: vec![255],
+                },
+            ),
+            ("direction", Space::Discrete(4)),
+        ]);
+        let shape = BatchShape::for_spaces(10, &space, &ActionSpace::Discrete(2)).unwrap();
+        let mut buffers = StepBuffers::new(&shape);
+        for store in [
+            &mut shape.part_store(),
+            &mut buffers.observations,
+            &mut buffers.final_observations,
+        ] {
+            for part in store.parts_mut() {
+                let capacity = match part {
+                    PartVecMut::Real(values) => values.capacity(),
+                    PartVecMut::Byte(values) => values.capacity(),
+                    PartVecMut::Discrete(values) => values.capacity(),
+                };
+                assert_eq!(capacity, 0);
+            }
+        }
+        assert_eq!(buffers.rewards.capacity(), 0);
     }
 }

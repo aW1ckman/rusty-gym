@@ -131,6 +131,10 @@ impl Environment for MiniGridEmpty {
         self.world.observation_space()
     }
 
+    fn heap_size(&self) -> usize {
+        self.world.heap_size()
+    }
+
     fn reset_into(&mut self, seed: Option<u64>, observation: (&mut [u8], &mut u32)) {
         self.world.assert_obs_len(observation.0);
         if let Some(seed) = seed {

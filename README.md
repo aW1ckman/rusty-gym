@@ -383,7 +383,15 @@ To accept other machines, give an address.
 cargo run --release -- 0.0.0.0:7450
 ```
 
-The server has no login or encryption, so do this only on a network you trust. Build the client and server from the same version of rusty-gym, because the server refuses a client whose message version differs.
+The server has no login or encryption, so do this only on a network where you trust everyone, and never on the public internet. Anyone who can reach the server can use it, and one client can take all of its places. That includes the other users of a shared machine, even when the server listens only on `127.0.0.1`. In turn, connect only to servers you trust.
+
+The server refuses a batch when all of its batches together would need more than 4 GiB of memory, and it ends a batch that has had no request for an hour. Change these limits with options.
+
+```bash
+cargo run --release -- 0.0.0.0:7450 --max-memory-mib 8192 --idle-minutes 120
+```
+
+Build the client and server from the same version of rusty-gym, because the server refuses a client whose message version differs.
 
 If the connection fails, the batch ends and every later call returns the same error, which is a `ConnectionError` in Python. Open a new batch to carry on.
 

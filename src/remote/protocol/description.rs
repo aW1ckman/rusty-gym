@@ -11,7 +11,7 @@ use crate::envs::{
 use crate::remote::protocol::{
     HEADER_LEN, LIST_BODY_LEN, MARKER, MAX_DIMS, MAX_LIST_DEPTH, MAX_LIST_LEN, MAX_LISTING_ENVS,
     MAX_LISTING_MESSAGE, MAX_NAME_LEN, MAX_OPEN_MESSAGE, MAX_OPENED_MESSAGE, MAX_PARTS,
-    MAX_SETTINGS, MAX_TEXT_LEN, MessageError, MessageKind, VERSION,
+    MAX_SETTINGS, MAX_TEXT_LEN, MAX_VALUES, MessageError, MessageKind, VERSION,
     bytes::{
         Reader, begin_message, checked_u32, finish_message, read_f32_slice, u32_to_usize,
         write_f32_slice,
@@ -104,7 +104,18 @@ impl<'a> Writer<'a> {
         self.write_bytes(text.as_bytes())
     }
 
-    fn write_value(&mut self, value: &Value, depth: usize) -> Result<(), MessageError> {
+    fn write_value(
+        &mut self,
+        value: &Value,
+        depth: usize,
+        values: &mut usize,
+    ) -> Result<(), MessageError> {
+        if *values >= MAX_VALUES {
+            return Err(MessageError::Malformed(
+                "settings hold too many values; use at most 16384",
+            ));
+        }
+        *values += 1;
         match value {
             Value::None => self.write_u8(0),
             Value::Flag(flag) => {
@@ -137,7 +148,7 @@ impl<'a> Writer<'a> {
                 self.write_u8(5)?;
                 self.write_u32(checked_u32(items.len())?)?;
                 for item in items {
-                    self.write_value(item, depth + 1)?;
+                    self.write_value(item, depth + 1, values)?;
                 }
                 Ok(())
             }
@@ -151,9 +162,10 @@ impl<'a> Writer<'a> {
             ));
         }
         self.write_u32(checked_u32(settings.len())?)?;
+        let mut values = 0;
         for (name, value) in settings {
             self.write_name(name)?;
-            self.write_value(value, 0)?;
+            self.write_value(value, 0, &mut values)?;
         }
         Ok(())
     }
@@ -275,7 +287,13 @@ impl Reader<'_> {
         self.read_bounded_str(MAX_TEXT_LEN, "text exceeds 4096 bytes; send shorter text")
     }
 
-    fn read_value(&mut self, depth: usize) -> Result<Value, MessageError> {
+    fn read_value(&mut self, depth: usize, values: &mut usize) -> Result<Value, MessageError> {
+        if *values >= MAX_VALUES {
+            return Err(MessageError::Malformed(
+                "settings hold too many values; send at most 16384",
+            ));
+        }
+        *values += 1;
         match self.read_u8()? {
             0 => Ok(Value::None),
             1 => match self.read_u8()? {
@@ -305,9 +323,14 @@ impl Reader<'_> {
                         "message ended before all list values were read; send a complete message",
                     ));
                 }
+                if len > MAX_VALUES - *values {
+                    return Err(MessageError::Malformed(
+                        "settings hold too many values; send at most 16384",
+                    ));
+                }
                 let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
-                    items.push(self.read_value(depth + 1)?);
+                    items.push(self.read_value(depth + 1, values)?);
                 }
                 Ok(Value::List(items))
             }
@@ -331,9 +354,10 @@ impl Reader<'_> {
             ));
         }
         let mut settings = Vec::with_capacity(count);
+        let mut values = 0;
         for _ in 0..count {
             let name = self.read_name()?;
-            let value = self.read_value(0)?;
+            let value = self.read_value(0, &mut values)?;
             settings.push((name, value));
         }
         Ok(settings)
@@ -620,9 +644,10 @@ pub(crate) fn encode_listing(envs: &[EnvInfo], out: &mut Vec<u8>) -> Result<(), 
             ));
         }
         writer.write_u32(checked_u32(env.settings.len())?)?;
+        let mut values = 0;
         for setting in &env.settings {
             writer.write_name(&setting.name)?;
-            writer.write_value(&setting.default, 0)?;
+            writer.write_value(&setting.default, 0, &mut values)?;
             writer.write_text(&setting.description)?;
         }
     }
@@ -669,9 +694,10 @@ pub(in crate::remote) fn decode_listing(body: &[u8]) -> Result<Vec<EnvInfo>, Mes
             ));
         }
         let mut settings = Vec::with_capacity(setting_count);
+        let mut values = 0;
         for _ in 0..setting_count {
             let setting_name = reader.read_name()?;
-            let default = reader.read_value(0)?;
+            let default = reader.read_value(0, &mut values)?;
             let description = reader.read_text()?;
             settings.push(SettingInfo {
                 name: setting_name,
@@ -1235,5 +1261,170 @@ mod tests {
             decode_list(&long[HEADER_LEN..]),
             Err(MessageError::Malformed(_))
         ));
+    }
+
+    fn settings_with_values(mut remaining: usize) -> Vec<(String, Value)> {
+        let leaf_list = Value::List(vec![Value::None; MAX_LIST_LEN]);
+        let two_level = Value::List(vec![leaf_list.clone(); MAX_LIST_LEN]);
+        let two_level_values = 1 + MAX_LIST_LEN * (1 + MAX_LIST_LEN);
+        let one_level_values = 1 + MAX_LIST_LEN;
+
+        let mut settings = Vec::new();
+        let mut idx = 0usize;
+        while remaining >= two_level_values {
+            settings.push((format!("a{idx}"), two_level.clone()));
+            remaining -= two_level_values;
+            idx += 1;
+        }
+        while remaining >= one_level_values {
+            settings.push((format!("b{idx}"), leaf_list.clone()));
+            remaining -= one_level_values;
+            idx += 1;
+        }
+        if remaining >= 2 {
+            settings.push((
+                format!("c{idx}"),
+                Value::List(vec![Value::None; remaining - 1]),
+            ));
+            remaining = 0;
+            idx += 1;
+        }
+        if remaining == 1 {
+            settings.push((format!("d{idx}"), Value::None));
+        }
+        settings
+    }
+
+    fn write_raw_value(out: &mut Vec<u8>, value: &Value) {
+        match value {
+            Value::None => out.push(0),
+            Value::List(items) => {
+                out.push(5);
+                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for item in items {
+                    write_raw_value(out, item);
+                }
+            }
+            _ => unreachable!("test only uses None and List"),
+        }
+    }
+
+    #[test]
+    fn test_value_count_limit_is_exact() {
+        let ok_settings = settings_with_values(MAX_VALUES);
+        let bad_settings = settings_with_values(MAX_VALUES + 1);
+        let mut wire = Vec::new();
+
+        // Open: MAX_VALUES passes, MAX_VALUES + 1 fails both encoding and hand-written decoding.
+        let ok_open = OpenRequest {
+            name: "E".to_string(),
+            env_version: None,
+            settings: ok_settings.clone(),
+            count: 1,
+            autoreset: Autoreset::SameStep,
+        };
+        encode_open(&ok_open, &mut wire).unwrap();
+        assert_eq!(decode_open(&wire[HEADER_LEN..]).unwrap(), ok_open);
+
+        let bad_open = OpenRequest {
+            settings: bad_settings.clone(),
+            ..ok_open
+        };
+        assert!(encode_open(&bad_open, &mut wire).is_err());
+
+        let mut raw_open = MARKER.to_vec();
+        raw_open.extend_from_slice(&VERSION.to_le_bytes());
+        raw_open.extend_from_slice(&1u32.to_le_bytes());
+        raw_open.push(b'E');
+        raw_open.push(0);
+        raw_open.extend_from_slice(&(bad_settings.len() as u32).to_le_bytes());
+        for (name, value) in &bad_settings {
+            raw_open.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            raw_open.extend_from_slice(name.as_bytes());
+            write_raw_value(&mut raw_open, value);
+        }
+        raw_open.extend_from_slice(&1u32.to_le_bytes());
+        raw_open.push(0);
+        assert!(decode_open(&raw_open).is_err());
+
+        // Opened: MAX_VALUES passes, MAX_VALUES + 1 fails both encoding and hand-written decoding.
+        let ok_opened = OpenedReply {
+            env_version: 1,
+            observation_space: ObservationSpace::single("s", Space::Discrete(2)),
+            action_space: ActionSpace::Discrete(2),
+            settings: ok_settings.clone(),
+        };
+        encode_opened(&ok_opened, &mut wire).unwrap();
+        assert_eq!(decode_opened(&wire[HEADER_LEN..]).unwrap(), ok_opened);
+
+        let bad_opened = OpenedReply {
+            settings: bad_settings.clone(),
+            ..ok_opened
+        };
+        assert!(encode_opened(&bad_opened, &mut wire).is_err());
+
+        let mut raw_opened = Vec::new();
+        raw_opened.extend_from_slice(&1u32.to_le_bytes()); // env_version
+        raw_opened.extend_from_slice(&1u32.to_le_bytes()); // 1 part
+        raw_opened.extend_from_slice(&1u32.to_le_bytes());
+        raw_opened.push(b's');
+        raw_opened.push(2); // Discrete
+        raw_opened.extend_from_slice(&2u32.to_le_bytes());
+        raw_opened.push(0); // ActionSpace::Discrete
+        raw_opened.extend_from_slice(&2u32.to_le_bytes());
+        raw_opened.extend_from_slice(&(bad_settings.len() as u32).to_le_bytes());
+        for (name, value) in &bad_settings {
+            raw_opened.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            raw_opened.extend_from_slice(name.as_bytes());
+            write_raw_value(&mut raw_opened, value);
+        }
+        assert!(decode_opened(&raw_opened).is_err());
+
+        // Listing: limit applies per environment, so two environments at MAX_VALUES both pass.
+        let to_setting_infos = |settings: &[(String, Value)]| -> Vec<SettingInfo> {
+            settings
+                .iter()
+                .map(|(name, default)| SettingInfo {
+                    name: name.clone(),
+                    default: default.clone(),
+                    description: String::new(),
+                })
+                .collect()
+        };
+        let ok_listing = vec![
+            EnvInfo {
+                name: "A".to_string(),
+                version: 1,
+                settings: to_setting_infos(&ok_settings),
+            },
+            EnvInfo {
+                name: "B".to_string(),
+                version: 1,
+                settings: to_setting_infos(&ok_settings),
+            },
+        ];
+        encode_listing(&ok_listing, &mut wire).unwrap();
+        assert_eq!(decode_listing(&wire[HEADER_LEN..]).unwrap(), ok_listing);
+
+        let bad_listing = vec![EnvInfo {
+            name: "A".to_string(),
+            version: 1,
+            settings: to_setting_infos(&bad_settings),
+        }];
+        assert!(encode_listing(&bad_listing, &mut wire).is_err());
+
+        let mut raw_listing = Vec::new();
+        raw_listing.extend_from_slice(&1u32.to_le_bytes()); // 1 env
+        raw_listing.extend_from_slice(&1u32.to_le_bytes());
+        raw_listing.push(b'A');
+        raw_listing.extend_from_slice(&1u32.to_le_bytes()); // version
+        raw_listing.extend_from_slice(&(bad_settings.len() as u32).to_le_bytes());
+        for (name, value) in &bad_settings {
+            raw_listing.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            raw_listing.extend_from_slice(name.as_bytes());
+            write_raw_value(&mut raw_listing, value);
+            raw_listing.extend_from_slice(&0u32.to_le_bytes()); // empty description
+        }
+        assert!(decode_listing(&raw_listing).is_err());
     }
 }

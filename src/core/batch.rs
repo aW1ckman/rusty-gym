@@ -204,12 +204,9 @@ impl fmt::Display for ConnectionError {
             }
             ConnectionError::Refused { message, .. } => {
                 if message.is_empty() {
-                    write!(
-                        f,
-                        "server refused the request; check the request and open a new batch"
-                    )
+                    write!(f, "request refused; check the request and open a new batch")
                 } else {
-                    write!(f, "server refused the request: {message}")
+                    write!(f, "request refused: {message}")
                 }
             }
             ConnectionError::InvalidReply => {
@@ -305,6 +302,7 @@ pub enum RefusalCode {
     UnknownSetting,
     WrongSettingType,
     WrongEnvironmentVersion,
+    Idle,
 }
 
 /// Validates environment 0's spaces and checks that they match `E::Action` and `E::Observation`.
@@ -373,6 +371,44 @@ pub(crate) fn validate_actions(
         }
         _ => Err(BatchError::WrongActionKind),
     }
+}
+
+/// Returns the bytes that a [`BatchEnv`] of `count` environments like `first` holds.
+pub(crate) fn batch_memory<E: Environment>(
+    first: &E,
+    count: usize,
+    observation_space: &ObservationSpace,
+    action_space: &ActionSpace,
+) -> u64 {
+    let env_bytes = (std::mem::size_of::<E>() as u64).saturating_add(first.heap_size() as u64);
+    let obs_row_bytes: u64 = observation_space.parts.iter().fold(0u64, |acc, part| {
+        let elem_size = match part.space {
+            Space::Real { .. } => std::mem::size_of::<f32>(),
+            Space::Byte { .. } => std::mem::size_of::<u8>(),
+            Space::Discrete(_) => std::mem::size_of::<u32>(),
+        };
+        let part_bytes = (part.space.len() as u64).saturating_mul(elem_size as u64);
+        acc.saturating_add(part_bytes)
+    });
+    let action_row_bytes = match action_space {
+        ActionSpace::Discrete(_) => 0,
+        ActionSpace::Continuous { .. } => {
+            (action_space.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64)
+        }
+    };
+    let per_env_vecs = (std::mem::size_of::<f32>()
+        + std::mem::size_of::<bool>()
+        + std::mem::size_of::<bool>()
+        + std::mem::size_of::<f64>()
+        + std::mem::size_of::<u32>()
+        + std::mem::size_of::<usize>()
+        + std::mem::size_of::<f32>()
+        + std::mem::size_of::<u32>()) as u64;
+    let per_env = env_bytes
+        .saturating_add(obs_row_bytes.saturating_mul(2))
+        .saturating_add(action_row_bytes)
+        .saturating_add(per_env_vecs);
+    (count as u64).saturating_mul(per_env)
 }
 
 impl<E: Environment> BatchEnv<E> {
@@ -1904,5 +1940,108 @@ mod tests {
                 dynamic_batch.reset(None).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn test_batch_memory_matches_batch_env_capacities() {
+        use std::mem::size_of;
+
+        use crate::envs::{
+            minigrid::empty::{MiniGridEmpty, MiniGridEmptyConfig},
+            pendulum::{Pendulum, PendulumConfig},
+            pong::PongConfig,
+        };
+
+        fn shared_vec_bytes<E: Environment>(batch: &BatchEnv<E>) -> usize {
+            batch.envs.capacity() * size_of::<E>()
+                + batch.envs.iter().map(Environment::heap_size).sum::<usize>()
+                + batch.rewards.capacity() * size_of::<f32>()
+                + batch.terminated.capacity() * size_of::<bool>()
+                + batch.truncated.capacity() * size_of::<bool>()
+                + batch.episode_returns.capacity() * size_of::<f64>()
+                + batch.episode_lengths.capacity() * size_of::<u32>()
+                + batch.final_indices.capacity() * size_of::<usize>()
+                + batch.final_returns.capacity() * size_of::<f32>()
+                + batch.final_lengths.capacity() * size_of::<u32>()
+        }
+
+        const COUNT: usize = 7;
+
+        // Discrete actions with heap-allocated opponent.
+        let pong_batch = BatchEnv::new(
+            (0..COUNT)
+                .map(|_| Pong::new(PongConfig::default()).unwrap())
+                .collect(),
+            Autoreset::SameStep,
+        )
+        .unwrap();
+        let pong_actual = shared_vec_bytes(&pong_batch)
+            + pong_batch.observations.capacity() * size_of::<f32>()
+            + pong_batch.final_observations.capacity() * size_of::<f32>();
+        assert_eq!(
+            batch_memory(
+                &pong_batch.envs[0],
+                COUNT,
+                pong_batch.observation_space(),
+                pong_batch.action_space(),
+            ),
+            pong_actual as u64
+        );
+
+        // Continuous actions (non-empty action buffer).
+        let pendulum_batch = BatchEnv::new(
+            (0..COUNT)
+                .map(|_| Pendulum::new(PendulumConfig::default()).unwrap())
+                .collect(),
+            Autoreset::SameStep,
+        )
+        .unwrap();
+        let pendulum_actual = shared_vec_bytes(&pendulum_batch)
+            + pendulum_batch.action_buffer.capacity() * size_of::<f32>()
+            + pendulum_batch.observations.capacity() * size_of::<f32>()
+            + pendulum_batch.final_observations.capacity() * size_of::<f32>();
+        assert_eq!(
+            batch_memory(
+                &pendulum_batch.envs[0],
+                COUNT,
+                pendulum_batch.observation_space(),
+                pendulum_batch.action_space(),
+            ),
+            pendulum_actual as u64
+        );
+
+        // Two observation parts (Byte + Discrete) and heap-allocated grid.
+        let minigrid_batch = BatchEnv::new(
+            (0..COUNT)
+                .map(|_| MiniGridEmpty::new(MiniGridEmptyConfig::default()).unwrap())
+                .collect(),
+            Autoreset::SameStep,
+        )
+        .unwrap();
+        let minigrid_actual = shared_vec_bytes(&minigrid_batch)
+            + minigrid_batch.observations.0.capacity() * size_of::<u8>()
+            + minigrid_batch.observations.1.capacity() * size_of::<u32>()
+            + minigrid_batch.final_observations.0.capacity() * size_of::<u8>()
+            + minigrid_batch.final_observations.1.capacity() * size_of::<u32>();
+        assert_eq!(
+            batch_memory(
+                &minigrid_batch.envs[0],
+                COUNT,
+                minigrid_batch.observation_space(),
+                minigrid_batch.action_space(),
+            ),
+            minigrid_actual as u64
+        );
+
+        // Huge count saturates instead of wrapping.
+        assert_eq!(
+            batch_memory(
+                &minigrid_batch.envs[0],
+                usize::MAX,
+                minigrid_batch.observation_space(),
+                minigrid_batch.action_space(),
+            ),
+            u64::MAX
+        );
     }
 }

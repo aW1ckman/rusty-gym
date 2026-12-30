@@ -142,7 +142,8 @@ Some points that an author meets:
 - A setting that follows another one is an `Option`. `EnvConfig::resolved` fills it in, so that clients see the value in use.
 - An observation has at most four parts.
 - An environment with `type Action = Continuous` receives a slice of `f32`, which `BatchEnv` has already checked and moved within the bounds. It must still refuse a value that is not finite, for callers that step it directly. `src/envs/pendulum.rs` is an example.
-- A server limits the size of messages and not what an environment stores, so limit any setting that decides how much memory it takes.
+- A server limits the memory of all its batches together. If your environment holds a `Vec`, a `Box` or anything else on the heap, return the most bytes that it can take from `heap_size`. Otherwise the server counts too little, and nothing warns you. `src/envs/minigrid/grid.rs` is an example.
+- A server's clients choose the settings, so limit any setting that decides how much memory your environment takes.
 
 ## Actions and observations
 
