@@ -1,6 +1,7 @@
 import copy
 import pickle
 import subprocess
+import sys
 import time
 import traceback
 
@@ -192,7 +193,10 @@ def test_user_removed_while_batch_is_open(tls_server):
             time.sleep(0.2)
 
         assert withdrawn_err is not None, "removed user was not disconnected before deadline"
-        assert "withdrawn" in str(withdrawn_err)
+        # Windows loses the reason if it arrives just as the client sends its next step.
+        assert "withdrawn" in str(withdrawn_err) or (
+            sys.platform == "win32" and "connection failed" in str(withdrawn_err)
+        )
 
         # Later calls keep returning the same ConnectionError, and new connections are refused.
         with pytest.raises(ConnectionError) as again:

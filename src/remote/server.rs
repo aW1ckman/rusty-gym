@@ -2832,8 +2832,11 @@ mod tests {
             );
         }
 
+        // The batch is stepping when its user is removed. Windows loses the reason if it arrives
+        // just as the client sends its next step.
         fn assert_withdrawn(err: &BatchError) {
             match err {
+                BatchError::Connection(ConnectionError::Lost(_)) if cfg!(windows) => {}
                 BatchError::Connection(ConnectionError::Refused { code, message }) => {
                     assert_eq!(*code, RefusalCode::LoginRefused);
                     assert!(message.contains("withdrawn"), "{message}");

@@ -318,6 +318,18 @@ fn receive_reply(
     Err(ConnectionError::Refused { code, message })
 }
 
+// Reads a `Failed` that the server sent without being asked, if that is what comes next.
+fn waiting_refusal(
+    conn: &mut Connection,
+    body: &mut Vec<u8>,
+    deadline: &Deadline,
+) -> Option<ConnectionError> {
+    conn.receive_by(&[MessageKind::Failed], None, body, deadline)
+        .ok()?;
+    let Refusal { code, message } = decode_failed(body).ok()?;
+    Some(ConnectionError::Refused { code, message })
+}
+
 /// Connects to a server, logs in if configured, requests its list of environments and closes the
 /// connection.
 /// Fails with a [`ConnectionError`] if the connection would send a token unencrypted to another
@@ -470,16 +482,20 @@ impl RemoteBatch {
     fn exchange(&mut self, expected: MessageKind) -> Result<(), ConnectionError> {
         let conn = self.state.as_mut().map_err(|err| err.clone())?;
         let deadline = conn.deadline();
+        // A server that ended the batch sent Failed and closed before this request. Windows throws
+        // that away once the request reaches the closed connection, so look before sending.
+        if cfg!(windows)
+            && conn.has_unread()
+            && let Some(refused) = waiting_refusal(conn, &mut self.wire_in, &deadline)
+        {
+            return Err(refused);
+        }
         if let Err(err) = conn.send_by(&self.wire_out, &deadline) {
-            // A server that ended an idle batch sends Failed and closes before the client sends
-            // its next request. A large send then fails with Lost while that Failed message is
-            // still waiting to be read, so check for it once before reporting the lost connection.
+            // Elsewhere, a large send fails with Lost while that Failed is still waiting.
             if matches!(err, ConnectionError::Lost(_))
-                && let Ok(MessageKind::Failed) =
-                    conn.receive_by(&[MessageKind::Failed], None, &mut self.wire_in, &deadline)
-                && let Ok(Refusal { code, message }) = decode_failed(&self.wire_in)
+                && let Some(refused) = waiting_refusal(conn, &mut self.wire_in, &deadline)
             {
-                return Err(ConnectionError::Refused { code, message });
+                return Err(refused);
             }
             return Err(err);
         }
@@ -1142,17 +1158,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    fn assert_idle_refusal(err: &BatchError, expected: &BatchError) {
-        if cfg!(windows) {
-            assert!(
-                err == expected || matches!(err, BatchError::Connection(ConnectionError::Lost(_))),
-                "expected Idle refusal or Lost on Windows, got {err:?}"
-            );
-        } else {
-            assert_eq!(err, expected);
-        }
-    }
-
     #[test]
     fn test_refusal_sent_before_next_request_is_reported() {
         let refusal = Refusal {
@@ -1183,7 +1188,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
 
             let err = batch.step(Actions::Discrete(&[0, 1])).unwrap_err();
-            assert_idle_refusal(&err, &expected);
+            assert_eq!(err, expected);
             assert_eq!(batch.step(Actions::Discrete(&[0, 1])), Err(err.clone()));
             assert_eq!(batch.reset(None), Err(err));
             server.join().unwrap();
@@ -1219,7 +1224,7 @@ mod tests {
 
             let actions = vec![0.0f32; COUNT * ACTION_WIDTH];
             let err = batch.step(Actions::Continuous(&actions)).unwrap_err();
-            assert_idle_refusal(&err, &expected);
+            assert_eq!(err, expected);
             assert_eq!(batch.step(Actions::Continuous(&actions)), Err(err.clone()));
             assert_eq!(batch.reset(None), Err(err));
             server.join().unwrap();
@@ -1896,31 +1901,22 @@ mod tests {
 
         #[test]
         fn test_token_with_tls_is_not_blocked_by_loopback_rule() {
-            let tls =
-                Arc::new(ServerTls::load(fixture("server.pem"), fixture("server.key")).unwrap());
-            let listener = TcpListener::bind("0.0.0.0:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let server = thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                accept_and_handshake(stream, tls);
-            });
-
-            // 0.0.0.0 is not loopback, so Tls::Off would block it before connecting. With TLS on,
-            // it connects and runs certificate name verification instead.
-            let cfg = RemoteConfig {
-                timeout: Duration::from_secs(5),
-                tls: Tls::Certificate(fs::read(fixture("server.pem")).unwrap()),
-                token: Some(Token::new("rgym_test_token").unwrap()),
-                ..RemoteConfig::new(format!("0.0.0.0:{port}"))
-            };
-            let err = list_environments(&cfg).unwrap_err();
-            match &err {
-                ConnectionError::Insecure { message } => {
-                    assert!(message.contains("not valid for this address"), "{message}");
-                }
-                other => panic!("expected name-mismatch Insecure, got {other:?}"),
+            // An address that is reserved for documentation, so that nobody answers. Without TLS
+            // the client refuses before it tries.
+            for (tls, blocked) in [(Tls::PublicAuthorities, false), (Tls::Off, true)] {
+                let err = list_environments(&RemoteConfig {
+                    timeout: Duration::from_millis(100),
+                    tls,
+                    token: Some(Token::new("rgym_test_token").unwrap()),
+                    ..RemoteConfig::new("192.0.2.1:7450")
+                })
+                .unwrap_err();
+                assert_eq!(
+                    matches!(err, ConnectionError::Insecure { .. }),
+                    blocked,
+                    "{err:?}"
+                );
             }
-            server.join().unwrap();
         }
 
         #[test]

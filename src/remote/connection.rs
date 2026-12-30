@@ -261,6 +261,15 @@ impl Connection {
         Ok(())
     }
 
+    /// Reports whether something has arrived that was not read yet, without waiting for it.
+    pub(super) fn has_unread(&self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let peeked = self.stream.peek(&mut [0u8; 1]);
+        self.stream.set_nonblocking(false).is_ok() && matches!(peeked, Ok(1))
+    }
+
     /// Waits until at least one decrypted byte can be read, without consuming it.
     /// `None` waits without a time limit; `Some(limit)` fails with [`ConnectionError::TimedOut`]
     /// once that time has passed. Fails with [`ConnectionError::Lost`] if the peer closes or the
@@ -431,6 +440,41 @@ mod tests {
         assert!(!near.nodelay().unwrap());
         let conn = Connection::new(near, Duration::from_secs(5)).unwrap();
         assert!(conn.stream.nodelay().unwrap());
+    }
+
+    #[test]
+    fn test_unread_data_is_found_without_waiting_or_taking_it() {
+        let (near, mut far) = connected_pair();
+        let mut conn = Connection::new(near, Duration::from_secs(5)).unwrap();
+        assert!(!conn.has_unread());
+
+        // The socket still waits afterwards, or the loops here would keep a core busy.
+        let pause = Duration::from_millis(50);
+        conn.stream.set_read_timeout(Some(pause)).unwrap();
+        let start = Instant::now();
+        assert!(conn.stream.peek(&mut [0u8; 1]).is_err());
+        assert!(start.elapsed() >= pause / 2);
+
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            far.write_all(&[0, 0, 0, 0, MessageKind::LoggedIn as u8])
+                .unwrap();
+            far
+        });
+        let limit = Some(Duration::from_secs(5));
+        conn.wait_for_message(limit).unwrap();
+        assert!(conn.has_unread());
+        let mut body = Vec::new();
+        let kind = conn.receive(&[MessageKind::LoggedIn], None, &mut body);
+        assert_eq!(kind.unwrap(), MessageKind::LoggedIn);
+
+        // The end of the stream is not a message.
+        drop(writer.join().unwrap());
+        assert_eq!(
+            conn.wait_for_message(limit),
+            Err(ConnectionError::Lost(io::ErrorKind::UnexpectedEof))
+        );
+        assert!(!conn.has_unread());
     }
 
     #[test]
