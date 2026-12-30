@@ -4,7 +4,10 @@ mod arguments;
 mod compiled;
 mod spaces;
 
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::{
+    io,
+    sync::{Mutex, MutexGuard, TryLockError},
+};
 
 use numpy::{
     Element, IntoPyArray, PyArray1, PyArrayDescrMethods, PyReadonlyArray1, PyReadonlyArray2,
@@ -28,11 +31,76 @@ use rusty_gym::{
         spec::BatchSpecError,
     },
     open::{self, Location, OpenError, open},
-    remote::client::RemoteConfig,
+    remote::client::{self, Tls, TokenError},
 };
 
+use arguments::{TlsArg, TokenArg};
 use compiled::{CompiledBatch, CompiledEnvironment, CompiledOpenError};
 use spaces::Space;
+
+/// Secret login token for a rusty-gym server. Never shown by `repr` or `str`.
+///
+/// Prefer `Token.from_env` or `Token.from_file` over passing a literal string to `Token(text)`,
+/// so the token never appears in source code or tracebacks.
+#[pyclass(frozen, module = "rusty_gym")]
+pub(crate) struct Token(client::Token);
+
+impl Token {
+    pub(crate) fn clone_inner(&self) -> client::Token {
+        self.0.clone()
+    }
+}
+
+#[pymethods]
+impl Token {
+    #[new]
+    fn new(text: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let text = text.cast::<PyString>().map_err(|_| {
+            PyTypeError::new_err(
+                "token text must be a string; create a Token with Token.from_env or Token.from_file",
+            )
+        })?;
+        let text = text
+            .to_str()
+            .map_err(|_| token_error(TokenError::NotPrintable))?;
+        client::Token::new(text).map(Token).map_err(token_error)
+    }
+
+    /// Reads a token from the environment variable `name`.
+    /// Raises ValueError if the variable is not set or does not hold a valid token.
+    #[staticmethod]
+    fn from_env(name: &str) -> PyResult<Self> {
+        client::Token::from_env(name)
+            .map(Token)
+            .map_err(token_error)
+    }
+
+    /// Reads a token from the file at `path`, trimming surrounding white space.
+    /// Raises OSError if the file cannot be read, and ValueError if its contents are not a valid
+    /// token.
+    #[staticmethod]
+    fn from_file(path: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let path = arguments::path(path, "path")?;
+        client::Token::from_file(&path)
+            .map(Token)
+            .map_err(token_error)
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "Token(hidden)"
+    }
+
+    fn __str__(&self) -> &'static str {
+        "Token(hidden)"
+    }
+}
+
+fn token_error(err: TokenError) -> PyErr {
+    match err {
+        TokenError::File { kind, .. } => io::Error::new(kind, err.to_string()).into(),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
 
 /// Description of one registered environment, its version, default settings and their descriptions.
 #[pyclass(frozen, eq, module = "rusty_gym")]
@@ -84,28 +152,30 @@ impl EnvInfo {
 
 /// Lists the built-in environments, or the environments registered on the server at `address`.
 ///
-/// `timeout` limits the call as a whole, including connecting, in seconds.
+/// `timeout` limits the call as a whole, including connecting, encryption and logging in, in
+/// seconds. `tls=True` encrypts the connection and trusts the public certificate authorities;
+/// passing a path trusts only the PEM certificate in that file. `token` is a `Token` for a server
+/// with a list of users; prefer `Token.from_env` over writing a token in a script. `timeout`,
+/// `tls` and `token` are ignored without an address, though their types are still checked.
+///
 /// Returns a dictionary mapping each environment name to its `EnvInfo`.
-/// Raises ValueError if `timeout` is out of range, and ConnectionError if the server cannot be
-/// reached or sends an invalid reply.
+/// Raises ValueError if `timeout` is out of range or a token would be sent unencrypted to another
+/// machine, TypeError if an argument has the wrong type, OSError if a certificate file cannot be
+/// read, and ConnectionError if the server cannot be reached or refuses the request.
 #[pyfunction]
-#[pyo3(signature = (*, address=None, timeout=30.0))]
+#[pyo3(signature = (*, address=None, timeout=30.0, tls=TlsArg::Off, token=TokenArg::none()))]
 fn environments<'py>(
     py: Python<'py>,
     address: Option<String>,
     timeout: f64,
+    tls: TlsArg,
+    token: TokenArg,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let timeout = arguments::timeout(timeout)?;
-    let location = match address {
-        Some(address) => Location::Remote(RemoteConfig {
-            timeout,
-            ..RemoteConfig::new(address)
-        }),
-        None => Location::InProcess,
-    };
+    let location = arguments::location(address, timeout, tls, token)?;
+    let tls_off = is_tls_off(&location);
     let infos = py
         .detach(|| open::environments(&location))
-        .map_err(|err| PyConnectionError::new_err(err.to_string()))?;
+        .map_err(|err| connection_error(err, tls_off))?;
     let dict = PyDict::new(py);
     for info in infos {
         let name = info.name.clone();
@@ -123,16 +193,22 @@ fn environments<'py>(
 /// `Batch("GridWorld", 64)` is valid. `settings` returns a dictionary of every setting with its
 /// value, and `Batch(env, count, **other.settings)` opens a batch like another one.
 /// The batch runs in this process, or on the server at `address`, such as "127.0.0.1:7450".
-/// `timeout` limits each call to the server as a whole, including connecting, in seconds.
+/// `timeout` limits each call to the server as a whole, including connecting, encryption and
+/// logging in, in seconds. `tls=True` encrypts the connection and trusts the public certificate
+/// authorities; passing a path trusts only the PEM certificate in that file. `token` is a `Token`
+/// for a server with a list of users; prefer `Token.from_env` over writing a token in a script.
+/// `timeout`, `tls` and `token` are ignored without an address, though their types are still
+/// checked.
 ///
 /// `autoreset` chooses when a finished environment restarts. With "same_step", the default,
 /// `observations` already holds the start of the next episode, and every row is a real step.
 /// With "next_step", the environment restarts on the following step. `step` says which rows to
 /// skip then.
 ///
-/// Raises ValueError or TypeError if an argument is wrong, ConnectionError if the server
-/// cannot be reached or refuses the batch, and RuntimeError if a Python environment raises an
-/// exception while opening. A batch cannot be used by two threads at once.
+/// Raises ValueError or TypeError if an argument is wrong, OSError if a certificate file cannot
+/// be read, ConnectionError if the server cannot be reached or refuses the batch, and
+/// RuntimeError if a Python environment raises an exception while opening. A batch cannot be used
+/// by two threads at once.
 #[pyclass(frozen, module = "rusty_gym")]
 struct Batch {
     state: Mutex<State>,
@@ -184,13 +260,16 @@ struct BatchStep {
 #[pymethods]
 impl Batch {
     #[new]
-    #[pyo3(signature = (env, count, *, address=None, timeout=30.0, autoreset="same_step", **settings))]
+    #[pyo3(signature = (env, count, *, address=None, timeout=30.0, tls=TlsArg::Off, token=TokenArg::none(), autoreset="same_step", **settings))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         env: &Bound<'_, PyAny>,
         count: &Bound<'_, PyAny>,
         address: Option<String>,
         timeout: f64,
+        tls: TlsArg,
+        token: TokenArg,
         autoreset: &str,
         settings: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
@@ -198,15 +277,11 @@ impl Batch {
             if env.is_instance_of::<PyString>() {
                 let env_name: String = env.extract()?;
                 let spec = arguments::batch_spec(&env_name, count, autoreset, settings)?;
-                let timeout = arguments::timeout(timeout)?;
-                let location = match address {
-                    Some(address) => Location::Remote(RemoteConfig {
-                        timeout,
-                        ..RemoteConfig::new(address)
-                    }),
-                    None => Location::InProcess,
-                };
-                let batch = py.detach(|| open(&spec, &location)).map_err(open_error)?;
+                let location = arguments::location(address, timeout, tls, token)?;
+                let tls_off = is_tls_off(&location);
+                let batch = py
+                    .detach(|| open(&spec, &location))
+                    .map_err(|err| open_error(err, tls_off))?;
                 (batch, spec.autoreset, env_name)
             } else if is_numba_environment(py, env)? {
                 let count: usize = arguments::whole_numbers(count, "count")?;
@@ -219,7 +294,7 @@ impl Batch {
                     ));
                 }
                 let autoreset_mode = arguments::autoreset(autoreset)?;
-                let _timeout = arguments::timeout(timeout)?;
+                let _location = arguments::location(None, timeout, tls, token)?;
                 if address.is_some() {
                     return Err(PyValueError::new_err(
                         "address is not supported for Python environments; omit address to run in this process",
@@ -501,7 +576,18 @@ fn compiled_open_error(err: CompiledOpenError) -> PyErr {
     }
 }
 
-fn open_error(err: OpenError) -> PyErr {
+fn is_tls_off(location: &Location) -> bool {
+    matches!(location, Location::Remote(config) if config.tls == Tls::Off)
+}
+
+fn connection_error(err: ConnectionError, tls_off: bool) -> PyErr {
+    match err {
+        ConnectionError::Insecure { message } if tls_off => PyValueError::new_err(message),
+        err => PyConnectionError::new_err(err.to_string()),
+    }
+}
+
+fn open_error(err: OpenError, tls_off: bool) -> PyErr {
     match err {
         OpenError::Spec(BatchSpecError::Environment(
             err @ (SettingError::Unknown { .. } | SettingError::WrongType { .. }),
@@ -527,7 +613,7 @@ fn open_error(err: OpenError) -> PyErr {
         } else {
             message.clone()
         }),
-        OpenError::Connection(err) => PyConnectionError::new_err(err.to_string()),
+        OpenError::Connection(err) => connection_error(err, tls_off),
     }
 }
 
@@ -696,6 +782,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<BatchStep>()?;
     module.add_class::<Space>()?;
     module.add_class::<EnvInfo>()?;
+    module.add_class::<Token>()?;
     module.add_class::<CompiledEnvironment>()?;
     module.add("MAX_OBSERVATION_PARTS", compiled::MAX_OBSERVATION_PARTS)?;
     module.add_function(wrap_pyfunction!(environments, module)?)

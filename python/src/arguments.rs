@@ -1,6 +1,6 @@
 //! Turns the arguments of `Batch` into the types that the library opens a batch with.
 
-use std::time::Duration;
+use std::{fs, io, path::PathBuf, time::Duration};
 
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::{
@@ -14,11 +14,133 @@ use pyo3::{
 use rusty_gym::{
     core::batch::Autoreset,
     envs::{setting::Value, spec::BatchSpec},
+    open::Location,
+    remote::client::{self, RemoteConfig, Tls},
 };
+
+use crate::Token;
 
 // Guards against cyclic Python lists such as `a = []; a.append(a)` without preventing the
 // protocol from reporting its own depth limit on valid non-cyclic lists.
 const MAX_PYTHON_DEPTH: usize = 16;
+
+/// Parsed `tls` keyword argument before any certificate file is read.
+pub(crate) enum TlsArg {
+    Off,
+    PublicAuthorities,
+    CertificatePath(PathBuf),
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for TlsArg {
+    type Error = PyErr;
+
+    fn extract(value: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let value = value.to_owned();
+        if value.is_instance_of::<PyBool>() {
+            if value.extract::<bool>()? {
+                Ok(TlsArg::PublicAuthorities)
+            } else {
+                Ok(TlsArg::Off)
+            }
+        } else if let Some(path) = try_path(&value)? {
+            Ok(TlsArg::CertificatePath(path))
+        } else {
+            Err(PyTypeError::new_err(
+                "tls has the wrong type; pass a bool or a path to a PEM certificate file",
+            ))
+        }
+    }
+}
+
+/// Parsed `token` keyword argument.
+pub(crate) struct TokenArg(Option<client::Token>);
+
+impl TokenArg {
+    pub(crate) fn none() -> Self {
+        TokenArg(None)
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for TokenArg {
+    type Error = PyErr;
+
+    fn extract(value: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if value.is_none() {
+            return Ok(TokenArg(None));
+        }
+        if let Ok(token) = value.cast::<Token>() {
+            return Ok(TokenArg(Some(token.get().clone_inner())));
+        }
+        Err(PyTypeError::new_err(
+            "token must be a Token or None; create one with Token.from_env or Token.from_file",
+        ))
+    }
+}
+
+/// Reads a filesystem path from a `str` or `os.PathLike[str]`.
+/// Fails with `TypeError` for any other type, including `bytes`.
+pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
+    try_path(value)?.ok_or_else(|| {
+        PyTypeError::new_err(format!(
+            "{name} has the wrong type; pass a path (str or os.PathLike[str])"
+        ))
+    })
+}
+
+fn try_path(value: &Bound<'_, PyAny>) -> PyResult<Option<PathBuf>> {
+    if value.is_instance_of::<PyString>() {
+        return Ok(Some(value.extract::<PathBuf>()?));
+    }
+    if value.is_instance_of::<PyBytes>() {
+        return Ok(None);
+    }
+    let py = value.py();
+    if value.hasattr(intern!(py, "__fspath__"))? {
+        let fspath = value.call_method0(intern!(py, "__fspath__"))?;
+        if fspath.is_instance_of::<PyString>() {
+            return Ok(Some(fspath.extract::<PathBuf>()?));
+        }
+    }
+    Ok(None)
+}
+
+/// Builds a [`Location`] from `address`, `timeout`, `tls` and `token`.
+/// Checks `timeout` even when `address` is `None`, and reads a certificate file only when
+/// `address` is given.
+/// Fails with `ValueError` if `timeout` is out of range, or `OSError` if a certificate file
+/// cannot be read.
+pub(crate) fn location(
+    address: Option<String>,
+    timeout_seconds: f64,
+    tls: TlsArg,
+    token: TokenArg,
+) -> PyResult<Location> {
+    let timeout = timeout(timeout_seconds)?;
+    let Some(address) = address else {
+        return Ok(Location::InProcess);
+    };
+    let tls = match tls {
+        TlsArg::Off => Tls::Off,
+        TlsArg::PublicAuthorities => Tls::PublicAuthorities,
+        TlsArg::CertificatePath(path) => {
+            let pem = fs::read(&path).map_err(|err| {
+                let message = format!(
+                    "cannot read certificate file {} ({}); check the path and permissions",
+                    path.display(),
+                    err.kind()
+                );
+                PyErr::from(io::Error::new(err.kind(), message))
+            })?;
+            Tls::Certificate(pem)
+        }
+    };
+    Ok(Location::Remote(RemoteConfig {
+        timeout,
+        tls,
+        token: token.0,
+        ..RemoteConfig::new(address)
+    }))
+}
 
 /// Reads whole numbers from `value`, which `name` describes in errors.
 /// Fails with `ValueError` if a number is negative or too large, and with `TypeError` if `value`

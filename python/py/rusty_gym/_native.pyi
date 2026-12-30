@@ -1,3 +1,4 @@
+import os
 from collections.abc import Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, Self, final
@@ -74,7 +75,23 @@ class EnvInfo:
     @property
     def descriptions(self) -> dict[str, str]: ...
 
-def environments(*, address: str | None = None, timeout: float = 30.0) -> dict[str, EnvInfo]: ...
+@final
+class Token:
+    def __new__(cls, text: str) -> Self: ...
+    @staticmethod
+    def from_env(name: str) -> Token: ...
+    @staticmethod
+    def from_file(path: str | os.PathLike[str]) -> Token: ...
+    def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+
+def environments(
+    *,
+    address: str | None = None,
+    timeout: float = 30.0,
+    tls: bool | str | os.PathLike[str] = False,
+    token: Token | None = None,
+) -> dict[str, EnvInfo]: ...
 
 @final
 class Batch:
@@ -85,6 +102,8 @@ class Batch:
         *,
         address: str | None = None,
         timeout: float = 30.0,
+        tls: bool | str | os.PathLike[str] = False,
+        token: Token | None = None,
         autoreset: Literal["same_step", "next_step"] = "same_step",
         **settings: Any,
     ) -> Self: ...
