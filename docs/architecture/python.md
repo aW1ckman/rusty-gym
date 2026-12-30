@@ -64,6 +64,8 @@ class Batch:
         *,
         address: str | None = None,     # None runs in-process
         timeout: float = 30.0,          # seconds for a whole call, used only with an address
+        tls: bool | str | PathLike = False,  # True, or the path of a certificate to trust
+        token: Token | None = None,     # says who the user is
         autoreset: str = "same_step",   # or "next_step"
         **settings,                     # all optional, such as hit_reward for Pong
     ) -> None: ...
@@ -108,8 +110,22 @@ class Space:                            # one part of an observation, or an acti
     def discrete(n) -> Space: ...
 
 
-def environments(*, address: str | None = None, timeout: float = 30.0) -> dict[str, EnvInfo]: ...
+def environments(
+    *,
+    address: str | None = None,
+    timeout: float = 30.0,
+    tls: bool | str | PathLike = False,
+    token: Token | None = None,
+) -> dict[str, EnvInfo]: ...
 # EnvInfo holds the name, version, default settings and their descriptions
+
+
+class Token:                            # prints as Token(hidden)
+    def __init__(self, text: str) -> None: ...
+
+    # Static methods that keep the text out of Python
+    def from_env(name: str) -> Token: ...
+    def from_file(path: str | PathLike) -> Token: ...
 
 
 # In rusty_gym.gymnasium
@@ -121,12 +137,14 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         *,
         address: str | None = None,
         timeout: float = 30.0,
+        tls: bool | str | PathLike = False,
+        token: Token | None = None,
         autoreset: str = "next_step",
         **settings,
     ) -> None: ...
 ```
 
-`Batch` follows the Rust interface name for name. An observation with one part is an array of shape `(env_count, *shape)`, and one with several is a dictionary of them. [The environments design](environments.md) describes the parts. `VectorEnv` follows Gymnasium, and its `reset` rejects any `options`. Every setting has a default, and a misspelt one raises `TypeError` with a list of the right names. `settings` also exists on `VectorEnv`. [The settings design](settings.md) lists them all. Code that is handed a `Batch` can read `autoreset` to find out which mode it uses. `VectorEnv` reports its mode in `metadata["autoreset_mode"]`, where Gymnasium expects it.
+`tls` and `token` are for servers that ask for a login, which [the access design](server-access.md) covers. `Batch` follows the Rust interface name for name. An observation with one part is an array of shape `(env_count, *shape)`, and one with several is a dictionary of them. [The environments design](environments.md) describes the parts. `VectorEnv` follows Gymnasium, and its `reset` rejects any `options`. Every setting has a default, and a misspelt one raises `TypeError` with a list of the right names. `settings` also exists on `VectorEnv`. [The settings design](settings.md) lists them all. Code that is handed a `Batch` can read `autoreset` to find out which mode it uses. `VectorEnv` reports its mode in `metadata["autoreset_mode"]`, where Gymnasium expects it.
 
 Both classes are public. Offering only `VectorEnv` would leave one interface to document, but it would make every user install Gymnasium. It would also lose the compact `final_observations`, because Gymnasium puts the last observations in an array of Python objects. Reconsider if nobody uses `Batch` directly.
 
@@ -198,6 +216,8 @@ Two threads cannot use one batch at the same time. The second call raises `Runti
 | Invalid count, setting value, seed or action | `ValueError` |
 | Wrong type, or an unknown setting | `TypeError` |
 | Any `ConnectionError` in Rust | `ConnectionError`, with the same message |
+| A token that would travel unencrypted, or a text that cannot be a token | `ValueError` |
+| A certificate or token file that cannot be read | `OSError`, such as `FileNotFoundError` |
 | A closed batch, or one in use by another thread | `RuntimeError` |
 | An exception in an environment written in Python | `RuntimeError`, and the same on later calls |
 | A panic in Rust | `pyo3_runtime.PanicException`, and `RuntimeError` on later calls |
@@ -208,7 +228,7 @@ A failed connection ends the batch, and later calls raise the same error, as in 
 
 The bindings are a second crate in a Cargo workspace. The root package stays the default, so `cargo test` and `cargo run` do not need Python, and the Rust library gains no dependency. The new crate uses PyO3 for the bindings and `numpy` for the arrays, and maturin builds the package.
 
-`pyproject.toml` is at the root of the repository, so this command is enough on a machine with Rust.
+`pyproject.toml` is at the root of the repository, so this command is enough on a machine with Rust and a C compiler. The compiler is for the encryption library, and most installations of Rust already have one.
 
 ```bash
 pip install "rusty-gym[gymnasium] @ git+https://github.com/aW1ckman/rusty-gym"

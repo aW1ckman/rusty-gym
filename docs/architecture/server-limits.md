@@ -104,9 +104,9 @@ The program takes two options, so that an owner need not write Rust to change th
 
 ## What stays possible
 
-These limits protect against mistakes and forgotten clients. They do not stop a client that means harm, because it can hold every place by sending a small request now and then. A limit for each client address would stop that from one machine. It is left out because every client on one computer, or behind one SSH tunnel, shares an address, so it would also stop ordinary use. The server must therefore not be open to the public, or to any network whose users do not trust each other.
+These limits protect against mistakes and forgotten clients. They do not stop a client that means harm, because it can hold every place by sending a small request now and then. A limit for each client address would stop that from one machine. It is left out because every client on one computer, or behind one SSH tunnel, shares an address, so it would also stop ordinary use. A server without a login must therefore not be open to the public, or to any network whose users do not trust each other.
 
-Public hosting would need three things that this design leaves out. Login would say who a client is, encryption would keep others from reading or taking over a connection, and limits for each user would stop one account from holding everything. They need a design of their own, which can build on the memory budget here.
+[The access design](server-access.md) adds login, encryption and limits for each user, which build on the budgets here. An owner has to turn them on.
 
 The README and the server's warning say this. The README also says that every user of a shared machine can reach a server on `127.0.0.1`, and that a client should connect only to a server it trusts.
 

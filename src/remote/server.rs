@@ -173,7 +173,7 @@ impl Server {
         if users.is_some() && tls.is_none() && !is_loopback(listener.local_addr()?.ip()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "server with users cannot bind to a non-loopback address without a certificate; configure ServerConfig::certificate, or bind to a loopback address such as 127.0.0.1:7450",
+                "tokens would travel unencrypted to a server that other machines can reach; add a certificate, or use an address such as 127.0.0.1:7450",
             ));
         }
 

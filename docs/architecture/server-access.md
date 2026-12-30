@@ -1,6 +1,6 @@
 # Access to a public server
 
-Status: approved, being built.
+Status: built. A server still needs [a few more things](#what-must-exist-before-a-first-public-server) before it is opened to the public.
 
 This design lets an owner open a server to the internet for people they know. Each user gets a token, the connection is encrypted, and each user has limits of their own. A server on one machine or a trusted network works as it does today.
 
@@ -61,11 +61,15 @@ flowchart LR
 | Part | File | Purpose |
 |---|---|---|
 | `Tls`, `Token` | `src/remote/client.rs` | Say whom a client trusts, and hold a token without showing it |
-| `Users`, `UserLimits` | `src/remote/users.rs`, new | Read the users file, find a user by token, and hold their budgets |
-| TLS set-up | `src/remote/tls.rs`, new | Turns certificates into settings for `rustls`, private to the crate |
+| `Users` | `src/remote/users.rs` | Reads and edits the users file, and finds a user by token |
+| Limits | `src/remote/limits.rs` | Count what users, strangers and the whole server hold, private to the crate |
+| TLS set-up | `src/remote/tls.rs` | Turns certificates into settings for `rustls`, private to the crate |
+| Watching files | `src/remote/watch.rs` | Acts on a changed file once two readings agree, private to the crate |
 | `Connection` | `src/remote/connection.rs` | Sends and receives over TCP or TLS |
 | `Login`, `LoggedIn` | `src/remote/protocol/` | The new messages |
 | `add-user`, `remove-user` | `src/main.rs` | Edit the users file |
+
+A build without the feature `tls` replaces `users.rs` and `tls.rs` with small files that only return an error, so the rest of the code is written once.
 
 ## Users and tokens
 
@@ -119,7 +123,7 @@ The client and server speak TLS 1.3 themselves, through `rustls`.
 
 A proxy does not avoid the dependency, because the client must speak TLS to reach it. Once the client has `rustls`, the server can use it at no further cost. This leaves a tunnel as the real alternative. It needs no code at all and suits a small team well, so the documentation keeps recommending it for one.
 
-The main trade-off is what the dependency brings. It takes the library from 8 crates to 25, and the owner of a public server has to keep up with its security fixes. It is therefore a Cargo feature, `tls`, which the server also needs for its list of users. It is off by default in Rust. The Python package always has it, since Python users cannot choose features. Installing that package from source will then need a C compiler, until there are ready-built packages. The library was built only on Linux for this design, so Windows and macOS need a test first. A server built without the feature refuses `--users` and `--cert`, and says how to build it.
+The main trade-off is what the dependency brings. It takes the library from 8 crates to 25, and the owner of a public server has to keep up with its security fixes. It is therefore a Cargo feature, `tls`, which the server also needs for its list of users. It is off by default in Rust. The Python package always has it, since Python users cannot choose features. Installing that package from source then needs a C compiler, until there are ready-built packages. Most installations of Rust already have one. A server built without the feature refuses `--users` and `--cert`, and says how to build it.
 
 `rustls` can use two cryptography libraries. This design uses `aws-lc-rs`. The other, `ring`, brings fewer crates, but `rustls` marked it as deprecated in version 0.23.48 because it lacks post-quantum algorithms.
 
@@ -147,7 +151,7 @@ A client never falls back to an unencrypted connection. The first bytes of a TLS
 
 On a server with users, a connection must finish the TLS handshake and send a valid `Login` within 10 seconds. The 30 seconds that it has for `Open` start after that. Nothing else is served first, including `List`. The list would show strangers the names and settings of an owner's private environments, and a request of 13 bytes can bring a reply of up to 1 MiB.
 
-Connections that have not logged in have 64 places of their own, apart from the 128 for users. At most 8 of those may come from one address, or from one `/64` network in IPv6. Honest clients hold such a place for a fraction of a second, so many of them can share an address. Connections from the same machine are exempt from the 8, because everything behind a tunnel or proxy looks like that. When no place is free, a new connection is closed at once.
+Connections that have not logged in have 64 places of their own, apart from the 128 for users. At most 8 of the 64 may come from one address, or from one `/64` network in IPv6. Honest clients hold such a place for a fraction of a second, so many of them can share an address. Connections from the same machine are exempt from the 8, because everything behind a tunnel or proxy looks like that. When no place is free, a new connection is closed at once.
 
 A stranger with enough addresses can still fill the 64 places and keep others from logging in. Users who are already logged in keep their connections and their places. Strangers can also make the server work through handshakes, at about 74 µs of processor time each, which slows the steps of others if they send enough.
 
@@ -170,19 +174,19 @@ The defaults leave room for training and evaluating two agents at once. They let
 
 The operating system shares the processor between threads, so a user with 16 batches gets far more of it than a user with one. Limiting how many steps one user runs at once narrows that gap.
 
-A prototype tested this over TLS, with the server held to 4 cores. Every batch had about 4,096 CartPoles, and each row is one run of 2.5 seconds. Alone on the server, the user with one batch made 6,067 steps a second.
+This was measured over TLS, with the server held to 4 cores. Every batch had 4,096 CartPoles, and each row is one run of 3 seconds. Alone on the server, the user with one batch made 5,482 steps a second.
 
 | Batches of the other user | Limit on the other user | Steps a second, one batch | Steps a second, other user |
 |---|---|---|---|
-| 8 | None | 2,837 | 21,902 |
-| 8 | 1 step at once | 4,684 | 9,681 |
-| 8 | 2 steps at once | 3,329 | 15,971 |
-| 16 | None | 1,521 | 22,659 |
-| 16 | 2 steps at once | 3,242 | 15,840 |
+| 8 | None | 2,467 | 20,111 |
+| 8 | 1 step at once | 4,158 | 8,909 |
+| 8 | 2 steps at once | 3,076 | 15,440 |
+| 16 | None | 1,187 | 19,955 |
+| 16 | 2 steps at once | 2,736 | 13,762 |
 
 The limit narrows the gap and does not close it. It covers building a batch, stepping it and packing the reply. Encryption and sending are left out, because a slow network would otherwise hold up the user's other batches. A limit of one step therefore still let the other user fill about 1.6 cores. The limit costs about 0.1 µs a step while nobody waits.
 
-The strongest alternative gives each user an allowance of processor time, measured for each thread, and makes them wait once it is spent. It counts everything, and in the same test it gave nearly the same balance between the two users. With 16 batches and an allowance of 2 cores, they made 3,708 and 12,812 steps a second. It needs `unsafe` code for each operating system, and Windows measures a thread's time only in steps of about 16 ms. Choose it if users have to be billed, or if strangers get access.
+The strongest alternative gives each user an allowance of processor time, measured for each thread, and makes them wait once it is spent. It counts everything. In a prototype, 16 batches with an allowance of 2 cores left 3,708 steps a second to the user with one batch and 12,812 to the other. With 2 steps at once, the same prototype gave 3,242 and 15,840, which is nearly the same balance. It needs `unsafe` code for each operating system, and Windows measures a thread's time only in steps of about 16 ms. Choose it if users have to be billed, or if strangers get access.
 
 A step cannot be interrupted, so one very large batch can hold a core for some milliseconds.
 
@@ -271,20 +275,21 @@ Login also makes the exact match of versions harder to live with, because owners
 
 ## Measured cost
 
-A prototype put TLS inside the present client and server. These are microseconds per step of a whole batch in the release build, as the median of seven runs. Everything ran on one Linux machine (WSL2, 32 logical cores) that was also doing other work.
+These are microseconds per step of a whole batch in the release build, as the median of seven runs. Client and server ran in one process on one Linux machine (WSL2, 32 logical cores) that was also doing other work.
 
-| Environment | Count | In-process | Plain | TLS | TLS ended by a proxy |
-|---|---|---|---|---|---|
-| CartPole | 256 | 4.5 | 45 | 50 | 84 |
-| CartPole | 4,096 | 70 | 140 | 184 | 232 |
-| CartPole | 32,768 | 566 | 879 | 1,197 | 1,224 |
-| Pong | 4,096 | 82 | 148 | 193 | 244 |
+| Environment | Count | Before this design | Without TLS | With TLS |
+|---|---|---|---|---|
+| CartPole | 1 | 32 | 33 | 35 |
+| CartPole | 256 | 40 | 40 | 45 |
+| CartPole | 4,096 | 129 | 131 | 177 |
+| CartPole | 32,768 | 830 | 835 | 1,091 |
+| Pong | 4,096 | 152 | 151 | 203 |
 
-TLS added about 12% at 256 environments and about a third at 4,096 and above. The proxy was a minimal one on the same machine, so a real one is likely to cost more. Over a real network, though, its extra 40 µs would hardly be noticed, so speed is a weak reason to avoid one. With 16 clients of 4,096 CartPoles each, throughput fell from 132 to 97 million environment steps a second, with clients and server sharing the same cores.
+TLS adds about 11% at 256 environments and about a third at 4,096 and above. A server that does not use it pays nothing. Opening and closing a batch takes 0.55 ms in place of 0.09.
 
-These figures use AES in hardware, which current desktop and server processors have. The cipher for those without it, ChaCha20, took 235 µs in place of 184. Opening and closing a batch took 0.59 ms in place of 0.14. An SSH tunnel and a real network were not measured. Between two machines the network is likely to cost more than the encryption.
+A prototype also compared this with a minimal proxy that ended TLS on the same machine. A step of 4,096 CartPoles took 232 µs through it, and 184 with TLS in the program. A real proxy is likely to cost more. Over a real network, though, its extra 50 µs would hardly be noticed, so speed is a weak reason to avoid one. With 16 clients of 4,096 CartPoles each, the prototype's throughput fell from 132 to 97 million environment steps a second, with clients and server sharing the same cores.
 
-A server that does not use TLS pays nothing.
+These figures use AES in hardware, which current desktop and server processors have. The cipher for those without it, ChaCha20, took 235 µs in the prototype in place of 184. An SSH tunnel and a real network were not measured. Between two machines the network is likely to cost more than the encryption.
 
 ## What must exist before a first public server
 
@@ -309,26 +314,6 @@ Sign-up would be a separate program that writes the users file, so the server wo
 
 Reconsider the file if the list grows to many thousands of users or changes every few seconds.
 
-## Changes to other designs
-
-These follow if this design is approved. None has been made.
-
-- The server design says that login and encryption would leave the messages alone. They would now add `Login`, because TLS on its own says who the server is and not who the client is.
-- The server design would point here from its scope, and correct what it says about older clients and refusal codes.
-- The limits design would point here from "What stays possible".
-- The Python design would gain the two keywords, and the need for a C compiler.
-
-## Building it
-
-Each step leaves every test passing. The ready-built Python packages should come before the fourth, so that nobody needs a C compiler to install the package.
-
-1. Unknown refusal codes, `Login`, the users file and login on the same machine, without TLS
-2. TLS in `Connection`, certificates and the rule against unencrypted tokens
-3. Limits for each user, and the separate places before login
-4. The Python keywords, the server's options and the documents
-
-The main risk is step 2. The server now waits for a request by looking at the socket, and with TLS the bytes there may hold no request, or a request may already be decrypted. The wait has to look at decrypted bytes, or idle batches would be judged wrongly.
-
 ## Testing
 
 - Each kind of wrong token, `List` and `Open` before `Login`, and a second `Login`
@@ -338,4 +323,4 @@ The main risk is step 2. The server now waits for a request by looking at the so
 - Certificates that are expired, for another name, from an unknown authority, or changed while the server runs
 - A plain client with a TLS server, and the reverse
 - A search for the token in every error, every `repr` and everything the server prints
-- The present tests again over TLS, with the same results for the same seeds
+- The same results over TLS as in-process for the same seeds and actions, with messages of several MiB

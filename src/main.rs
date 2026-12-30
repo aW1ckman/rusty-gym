@@ -290,6 +290,10 @@ fn bind(config: ServerConfig) -> Result<(Server, SocketAddr), String> {
             Ok((server, address))
         })
         .map_err(|err| {
+            // An error with a message of its own already says what to do.
+            if err.get_ref().is_some() {
+                return format!("cannot start on {requested}: {err}");
+            }
             if err.kind() == io::ErrorKind::Unsupported {
                 err.to_string()
             } else {
@@ -607,6 +611,20 @@ mod tests {
             let message = bind(config(address)).err().unwrap();
             assert!(message.contains(address), "{message}");
         }
+    }
+
+    #[test]
+    fn test_bind_explains_what_is_wrong_with_a_file() {
+        let config = ServerConfig {
+            users: Some(PathBuf::from("no-such-users-file")),
+            ..config("127.0.0.1:0")
+        };
+        let message = bind(config).err().unwrap();
+        assert!(
+            message.starts_with("cannot start on 127.0.0.1:0: "),
+            "{message}"
+        );
+        assert!(!message.contains("free address"), "{message}");
     }
 
     #[test]

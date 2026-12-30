@@ -177,18 +177,20 @@ impl ClientTls {
                 let mut certs = Vec::new();
                 for item in CertificateDer::pem_slice_iter(pem) {
                     let cert = item.map_err(|_| ConnectionError::Insecure {
-                        message: "TLS certificate PEM is invalid; pass a valid PEM certificate in Tls::Certificate".to_string(),
+                        message:
+                            "TLS certificate PEM is invalid; pass a valid PEM certificate as tls"
+                                .to_string(),
                     })?;
                     certs.push(cert);
                 }
                 if certs.is_empty() {
                     return Err(ConnectionError::Insecure {
-                        message: "TLS certificate PEM contains no certificate; pass a PEM certificate in Tls::Certificate".to_string(),
+                        message: "TLS certificate PEM contains no certificate; pass a PEM certificate as tls".to_string(),
                     });
                 }
                 for cert in certs {
                     roots.add(cert).map_err(|_| ConnectionError::Insecure {
-                        message: "TLS certificate PEM is not a valid X.509 certificate; pass a valid PEM certificate in Tls::Certificate".to_string(),
+                        message: "TLS certificate PEM is not a valid X.509 certificate; pass a valid PEM certificate as tls".to_string(),
                     })?;
                 }
             }
@@ -326,10 +328,10 @@ fn map_client_handshake_error(err: RustlsError) -> ConnectionError {
                     "server certificate is not valid for this address; check the server address or ask the server owner for a matching certificate"
                 }
                 CertificateError::UnknownIssuer | CertificateError::BadSignature => {
-                    "server certificate is not trusted; pass the server's certificate in Tls::Certificate, or use a certificate from a public authority"
+                    "server certificate is not trusted; pass the certificate that the server's owner gave you as tls, or ask the owner about it"
                 }
                 _ => {
-                    "server certificate could not be verified; check the server certificate and Tls settings"
+                    "server certificate could not be verified; ask the server owner to check it"
                 }
             };
             ConnectionError::Insecure {

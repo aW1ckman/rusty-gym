@@ -10,7 +10,7 @@ This design covers the shared interface, a client, a server and the messages bet
 
 It leaves out the following.
 
-- Login and encryption. The server listens only on its own machine unless told otherwise. Anyone who can reach an open server can use it, so open it only on a trusted network or reach it through an SSH tunnel. Do not open it to the public. [The limits design](server-limits.md) says what a client that means harm can still do.
+- Login, encryption and limits for each user. [The access design](server-access.md) covers them, and they are off unless the owner turns them on. Without them, anyone who can reach the server can use it, so open it only on a trusted network or reach it through an SSH tunnel. [The limits design](server-limits.md) says what a client that means harm can still do.
 - Python. [The bindings](python.md) wrap the Rust interface, so they need no second client.
 - Code sent by a client. A server runs only the environments that its owner compiled into it, and [the environments design](environments.md) explains how to add one.
 - Resuming a batch after a lost connection.
@@ -53,7 +53,7 @@ flowchart LR
 | `SettingError` | `src/envs/setting.rs` | Says which setting is wrong and what it must be |
 | `Location`, `OpenError`, `open`, `environments` | `src/open.rs` | Choose between in-process and remote |
 | Messages | `src/remote/protocol/` | Turn messages into bytes and back, private to the crate |
-| `RemoteConfig` | `src/remote/client.rs` | Server address, time limit and largest message |
+| `RemoteConfig`, `Tls`, `Token` | `src/remote/client.rs` | Server address, time limit, largest message, encryption and login |
 | `RemoteBatch` | `src/remote/client.rs` | Implements `Batch` over a connection, private to the crate |
 | `Server`, `ServerConfig` | `src/remote/server.rs` | Accepts connections and runs one batch for each |
 | Server binary | `src/main.rs` | Reads the address and options, and starts `Server` |
@@ -79,6 +79,8 @@ pub struct RemoteConfig {
     pub address: String,   // host name or IP address, with a port
     pub timeout: Duration, // for a whole call, 30 seconds from RemoteConfig::new(address)
     pub max_message_len: usize, // 64 MiB from RemoteConfig::new(address)
+    pub tls: Tls,             // off unless the caller turns it on
+    pub token: Option<Token>, // for a server that asks for a login
 }
 
 pub enum Location {
@@ -115,6 +117,7 @@ pub enum ConnectionError {
     TimedOut,
     Refused { code: RefusalCode, message: String },
     InvalidReply,
+    Insecure { message: String }, // see the access design
 }
 
 pub enum BatchSpecError {
@@ -149,13 +152,13 @@ Each message is a four-byte length, a one-byte kind and a body. Numbers are litt
 | `Reset` | Optional seed | `Observations` | First observations |
 | `Step` | One action per environment | `Stepped` | Every field of `BatchStep`, including the final observations and episode totals |
 
-A connection may send `List` as often as it likes before `Open`. [The environments design](environments.md) explains the two kinds of version.
+On a server with a list of users, a connection first sends `Login`, which [the access design](server-access.md#messages) describes. It may then send `List` as often as it likes before `Open`. [The environments design](environments.md) explains the two kinds of version.
 
 Seeds are sent as `u64`. Counts, indices, lengths, discrete actions and discrete observations are `u32`. Real observations, continuous actions and rewards are `f32`, bytes are `u8`, and flags are one byte. Observations travel one part after another. Each setting carries its name and the kind of its value. A value that does not fit its type is an error and is never cut short.
 
-The server can answer any request with `Failed`, which holds a code and a readable message and is always the last message on a connection. The codes are wrong version, unknown environment, invalid setting value, batch too large, server full, invalid request, unknown setting, wrong setting type, wrong environment version and idle. The client reports each one as `ConnectionError::Refused`. On some systems, a client that sends more before it reads the reply may see a lost connection instead. The Rust client does this only when its batch was ended for being idle, because it cannot know that before it sends.
+The server can answer any request with `Failed`, which holds a code and a readable message and is always the last message on a connection. The codes are wrong version, unknown environment, invalid setting value, batch too large, server full, invalid request, unknown setting, wrong setting type, wrong environment version, idle, login required, login refused and user limit. The client reports each one as `ConnectionError::Refused`. On some systems, a client that sends more before it reads the reply may see a lost connection instead. The Rust client does this only when its batch was ended for being idle, because it cannot know that before it sends.
 
-`Open` and `List` begin with a fixed marker and a version number, whose layout never changes. `Failed` keeps its layout too, so an older client can read why it was refused. Any other change to the layout of a message raises the version. The server refuses a client with a different version, so the two must be upgraded together. A change to an environment raises that environment's own version instead.
+`Open`, `List` and `Login` begin with a fixed marker and a version number, whose layout never changes. `Failed` keeps its layout too, and a client keeps the message of a code that it does not know, so an older client can read why it was refused. Any other change to the layout of a message raises the version. The server refuses a client with a different version, so the two must be upgraded together. A change to an environment raises that environment's own version instead.
 
 The receiver checks the kind and length of each message, and then makes room for it as it arrives. `Open` and `Failed` may be at most 64 KiB, `Listing` 1 MiB and `Opened` 16 MiB. Inside them, the numbers of parts, dimensions, settings, list items and values in all settings together, the lengths of names and texts, and the depth of lists all have limits. Both sides know the largest valid size of every other message from the count and the spaces, and a client refuses a batch whose messages could pass its own limit, which is 64 MiB unless a Rust caller changes it. Flags, indices and discrete values are checked before use.
 
@@ -227,4 +230,3 @@ One set of tests runs against both `BatchEnv` and `RemoteBatch`, and checks that
 ## Room for later changes
 
 - Requests are answered in order, so a client could later send one before reading the last reply without a change to the messages.
-- Login and encryption would wrap the connection and leave the messages alone.
