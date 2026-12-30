@@ -2,7 +2,8 @@
 name = "rusty-gym"
 version.workspace = true
 edition = "2024"
-license = "MIT OR Apache-2.0"
+# The second part is for the MiniGrid environments. See the README.
+license = "(MIT OR Apache-2.0) AND Apache-2.0"
 description = "Reinforcement learning environments, stepped in large batches in-process or on a server"
 repository = "https://github.com/aW1ckman/rusty-gym"
 readme = "README.md"
@@ -22,6 +23,9 @@ rustls = { version = "0.23.49", default-features = false, features = ["std", "aw
 webpki-roots = { version = "1.0.12", optional = true }
 
 [features]
+default = ["minigrid"]
+# The MiniGrid environments, which are under the Apache License 2.0 only.
+minigrid = []
 # Login and encryption for servers that other people can reach. Needs a C compiler.
 tls = ["dep:aws-lc-rs", "dep:rustls", "dep:webpki-roots"]
 
@@ -40,6 +44,7 @@ test = true
 [[example]]
 name = "python_reference"
 path = "python/tests/reference.rs"
+required-features = ["minigrid"]
 
 [[example]]
 name = "python_custom_server"

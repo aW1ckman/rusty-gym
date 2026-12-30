@@ -2,7 +2,8 @@
 name = "rusty-gym-python"
 version.workspace = true
 edition = "2024"
-license = "MIT OR Apache-2.0"
+# The second part is for the MiniGrid environments. See the README.
+license = "(MIT OR Apache-2.0) AND Apache-2.0"
 publish = false
 
 [lib]
@@ -16,4 +17,8 @@ doctest = false
 numpy = "0.30"
 pyo3 = "0.30"
 rand = "0.10.5"
-rusty-gym = { path = "..", features = ["tls"] }
+rusty-gym = { path = "..", default-features = false, features = ["tls"] }
+
+[features]
+default = ["minigrid"]
+minigrid = ["rusty-gym/minigrid"]

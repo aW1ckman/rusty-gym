@@ -7,7 +7,8 @@ name = "rusty-gym"
 dynamic = ["version"] # set in Cargo.toml
 description = "Steps large batches of reinforcement learning environments"
 readme = "README.md"
-license = "MIT OR Apache-2.0"
+# The second part is for the MiniGrid environments. See the README.
+license = "(MIT OR Apache-2.0) AND Apache-2.0"
 license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 requires-python = ">=3.11"
 dependencies = ["numpy>=2"]

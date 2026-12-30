@@ -269,10 +269,12 @@ mod tests {
         let names: Vec<&str> = local.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,
-            vec![
+            [
                 "CartPole",
                 "GridWorld",
+                #[cfg(feature = "minigrid")]
                 "MiniGridDoorKey",
+                #[cfg(feature = "minigrid")]
                 "MiniGridEmpty",
                 "Pendulum",
                 "Pong"

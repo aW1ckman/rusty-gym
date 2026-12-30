@@ -245,10 +245,12 @@ fn test_custom_environment_matches_across_all_four_paths_and_lists_info() {
     let names: Vec<&str> = remote_envs.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
         names,
-        vec![
+        [
             "CartPole",
             "GridWorld",
+            #[cfg(feature = "minigrid")]
             "MiniGridDoorKey",
+            #[cfg(feature = "minigrid")]
             "MiniGridEmpty",
             "MiniMaze",
             "Pendulum",
@@ -315,10 +317,12 @@ fn test_custom_environment_matches_across_all_four_paths_and_lists_info() {
         .collect();
     assert_eq!(
         builtin_names,
-        vec![
+        [
             "CartPole",
             "GridWorld",
+            #[cfg(feature = "minigrid")]
             "MiniGridDoorKey",
+            #[cfg(feature = "minigrid")]
             "MiniGridEmpty",
             "Pendulum",
             "Pong",

@@ -1958,7 +1958,6 @@ mod tests {
         use std::mem::size_of;
 
         use crate::envs::{
-            minigrid::empty::{MiniGridEmpty, MiniGridEmptyConfig},
             pendulum::{Pendulum, PendulumConfig},
             pong::PongConfig,
         };
@@ -2022,35 +2021,40 @@ mod tests {
         );
 
         // Two observation parts (Byte + Discrete) and heap-allocated grid.
-        let minigrid_batch = BatchEnv::new(
-            (0..COUNT)
-                .map(|_| MiniGridEmpty::new(MiniGridEmptyConfig::default()).unwrap())
-                .collect(),
-            Autoreset::SameStep,
-        )
-        .unwrap();
-        let minigrid_actual = shared_vec_bytes(&minigrid_batch)
-            + minigrid_batch.observations.0.capacity() * size_of::<u8>()
-            + minigrid_batch.observations.1.capacity() * size_of::<u32>()
-            + minigrid_batch.final_observations.0.capacity() * size_of::<u8>()
-            + minigrid_batch.final_observations.1.capacity() * size_of::<u32>();
-        assert_eq!(
-            batch_memory(
-                &minigrid_batch.envs[0],
-                COUNT,
-                minigrid_batch.observation_space(),
-                minigrid_batch.action_space(),
-            ),
-            minigrid_actual as u64
-        );
+        #[cfg(feature = "minigrid")]
+        {
+            use crate::envs::minigrid::empty::{MiniGridEmpty, MiniGridEmptyConfig};
+
+            let minigrid_batch = BatchEnv::new(
+                (0..COUNT)
+                    .map(|_| MiniGridEmpty::new(MiniGridEmptyConfig::default()).unwrap())
+                    .collect(),
+                Autoreset::SameStep,
+            )
+            .unwrap();
+            let minigrid_actual = shared_vec_bytes(&minigrid_batch)
+                + minigrid_batch.observations.0.capacity() * size_of::<u8>()
+                + minigrid_batch.observations.1.capacity() * size_of::<u32>()
+                + minigrid_batch.final_observations.0.capacity() * size_of::<u8>()
+                + minigrid_batch.final_observations.1.capacity() * size_of::<u32>();
+            assert_eq!(
+                batch_memory(
+                    &minigrid_batch.envs[0],
+                    COUNT,
+                    minigrid_batch.observation_space(),
+                    minigrid_batch.action_space(),
+                ),
+                minigrid_actual as u64
+            );
+        }
 
         // Huge count saturates instead of wrapping.
         assert_eq!(
             batch_memory(
-                &minigrid_batch.envs[0],
+                &pendulum_batch.envs[0],
                 usize::MAX,
-                minigrid_batch.observation_space(),
-                minigrid_batch.action_space(),
+                pendulum_batch.observation_space(),
+                pendulum_batch.action_space(),
             ),
             u64::MAX
         );

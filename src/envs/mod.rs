@@ -1,6 +1,7 @@
 pub mod cartpole;
 pub mod check;
 pub mod gridworld;
+#[cfg(feature = "minigrid")]
 pub mod minigrid;
 pub mod pendulum;
 pub mod pong;
@@ -13,14 +14,15 @@ mod tests {
     use std::fmt::Debug;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
+    #[cfg(feature = "minigrid")]
+    use super::minigrid::{
+        door_key::{MiniGridDoorKey, MiniGridDoorKeyConfig},
+        empty::{MiniGridEmpty, MiniGridEmptyConfig},
+    };
     use super::{
         cartpole::{CartPole, CartPoleConfig},
         check::{check_environment, check_finite_episodes},
         gridworld::{GridWorld, GridWorldConfig},
-        minigrid::{
-            door_key::{MiniGridDoorKey, MiniGridDoorKeyConfig},
-            empty::{MiniGridEmpty, MiniGridEmptyConfig},
-        },
         pendulum::{Pendulum, PendulumConfig},
         pong::{Pong, PongConfig},
         registry::Registry,
@@ -469,6 +471,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(feature = "minigrid")]
     fn minigrid_empty_unusual() -> Vec<MiniGridEmptyConfig> {
         let setters: [fn(&mut MiniGridEmptyConfig); 10] = [
             |c| c.size = 4,
@@ -505,6 +508,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(feature = "minigrid")]
     fn minigrid_doorkey_unusual() -> Vec<MiniGridDoorKeyConfig> {
         let setters: [fn(&mut MiniGridDoorKeyConfig); 9] = [
             |c| c.size = 5,
@@ -560,12 +564,14 @@ mod tests {
         all
     }
 
+    #[cfg(feature = "minigrid")]
     fn minigrid_empty_all() -> Vec<MiniGridEmptyConfig> {
         let mut all = vec![MiniGridEmptyConfig::default()];
         all.extend(minigrid_empty_unusual());
         all
     }
 
+    #[cfg(feature = "minigrid")]
     fn minigrid_doorkey_all() -> Vec<MiniGridDoorKeyConfig> {
         let mut all = vec![MiniGridDoorKeyConfig::default()];
         all.extend(minigrid_doorkey_unusual());
@@ -716,6 +722,7 @@ mod tests {
         check_shared_rules(pendulum_all());
     }
 
+    #[cfg(feature = "minigrid")]
     #[test]
     fn test_minigrid_keeps_the_shared_rules() {
         check_shared_rules(minigrid_empty_all());
@@ -737,14 +744,18 @@ mod tests {
         check_finite(vec![CartPoleConfig::default()], 50);
         check_finite(vec![PongConfig::default()], 50);
         check_finite(vec![PendulumConfig::default()], 50);
+        #[cfg(feature = "minigrid")]
         check_finite(vec![MiniGridEmptyConfig::default()], 20);
+        #[cfg(feature = "minigrid")]
         check_finite(vec![MiniGridDoorKeyConfig::default()], 20);
 
         check_finite(gridworld_unusual(), 5);
         check_finite(cartpole_unusual(), 5);
         check_finite(pong_unusual(), 5);
         check_finite(pendulum_unusual(), 5);
+        #[cfg(feature = "minigrid")]
         check_finite(minigrid_empty_unusual(), 5);
+        #[cfg(feature = "minigrid")]
         check_finite(minigrid_doorkey_unusual(), 5);
     }
 
@@ -753,6 +764,7 @@ mod tests {
         check_different_seeds_differ(CartPole::default);
         check_different_seeds_differ(Pong::default);
         check_different_seeds_differ(Pendulum::default);
+        #[cfg(feature = "minigrid")]
         check_different_seeds_differ(|| {
             MiniGridEmpty::new(MiniGridEmptyConfig {
                 random_start: true,
@@ -760,6 +772,7 @@ mod tests {
             })
             .unwrap()
         });
+        #[cfg(feature = "minigrid")]
         check_different_seeds_differ(MiniGridDoorKey::default);
     }
 
@@ -768,6 +781,7 @@ mod tests {
         check_reset_without_seed_carries_on(CartPole::default);
         check_reset_without_seed_carries_on(Pong::default);
         check_reset_without_seed_carries_on(Pendulum::default);
+        #[cfg(feature = "minigrid")]
         check_reset_without_seed_carries_on(|| {
             MiniGridEmpty::new(MiniGridEmptyConfig {
                 random_start: true,
@@ -775,6 +789,7 @@ mod tests {
             })
             .unwrap()
         });
+        #[cfg(feature = "minigrid")]
         check_reset_without_seed_carries_on(MiniGridDoorKey::default);
     }
 
@@ -799,9 +814,11 @@ mod tests {
         for cfg in pendulum_all() {
             check_failed_step_leaves_buffer_alone(|| Pendulum::new(cfg).unwrap());
         }
+        #[cfg(feature = "minigrid")]
         for cfg in minigrid_empty_all() {
             check_failed_step_leaves_buffer_alone(|| MiniGridEmpty::new(cfg).unwrap());
         }
+        #[cfg(feature = "minigrid")]
         for cfg in minigrid_doorkey_all() {
             check_failed_step_leaves_buffer_alone(|| MiniGridDoorKey::new(cfg).unwrap());
         }
@@ -813,7 +830,9 @@ mod tests {
         check_wrong_buffer_length_panics(CartPole::default);
         check_wrong_buffer_length_panics(Pong::default);
         check_wrong_buffer_length_panics(Pendulum::default);
+        #[cfg(feature = "minigrid")]
         check_wrong_buffer_length_panics(MiniGridEmpty::default);
+        #[cfg(feature = "minigrid")]
         check_wrong_buffer_length_panics(MiniGridDoorKey::default);
     }
 
@@ -825,7 +844,9 @@ mod tests {
         let expected = [
             ("CartPole", 1, 5017.017),
             ("GridWorld", 1, 2802.988),
+            #[cfg(feature = "minigrid")]
             ("MiniGridDoorKey", 1, 503905.750),
+            #[cfg(feature = "minigrid")]
             ("MiniGridEmpty", 1, 1612903.750),
             ("Pendulum", 1, -43677.379),
             ("Pong", 1, 12875.829),

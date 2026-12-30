@@ -2,13 +2,14 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use rusty_gym::core::{environment::Environment, layout::ActionKind};
+#[cfg(feature = "minigrid")]
+use rusty_gym::envs::minigrid::{
+    door_key::{MiniGridDoorKey, MiniGridDoorKeyConfig},
+    empty::{MiniGridEmpty, MiniGridEmptyConfig},
+};
 use rusty_gym::envs::{
     cartpole::{CartPole, CartPoleConfig},
     gridworld::{GridWorld, GridWorldConfig},
-    minigrid::{
-        door_key::{MiniGridDoorKey, MiniGridDoorKeyConfig},
-        empty::{MiniGridEmpty, MiniGridEmptyConfig},
-    },
     pendulum::{Pendulum, PendulumConfig},
     pong::{Pong, PongConfig},
 };
@@ -102,14 +103,6 @@ fn test_builtin_environments_match_heap_size() {
         Pendulum::new(PendulumConfig::default()).unwrap(),
         &[0.0][..],
     );
-    let _ = exercise(
-        MiniGridEmpty::new(MiniGridEmptyConfig::default()).unwrap(),
-        0,
-    );
-    let _ = exercise(
-        MiniGridDoorKey::new(MiniGridDoorKeyConfig::default()).unwrap(),
-        0,
-    );
 
     assert_eq!(
         check_heap_size(
@@ -135,6 +128,20 @@ fn test_builtin_environments_match_heap_size() {
             &[0.0][..],
         ),
         0
+    );
+}
+
+#[cfg(feature = "minigrid")]
+#[test]
+fn test_minigrid_matches_heap_size() {
+    // As above, build one of each first.
+    let _ = exercise(
+        MiniGridEmpty::new(MiniGridEmptyConfig::default()).unwrap(),
+        0,
+    );
+    let _ = exercise(
+        MiniGridDoorKey::new(MiniGridDoorKeyConfig::default()).unwrap(),
+        0,
     );
 
     let empty_small = check_heap_size(

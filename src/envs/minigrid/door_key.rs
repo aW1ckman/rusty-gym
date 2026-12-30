@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Adapted from MiniGrid, and changed by rewriting it in Rust for rusty-gym.
+// https://github.com/Farama-Foundation/Minigrid
+// Copyright 2019 Maxime Chevalier-Boisvert and the MiniGrid contributors.
+//
+// Unlike the rest of rusty-gym, this file is only under the Apache License 2.0. See LICENSE-APACHE.
+
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
 use crate::core::{

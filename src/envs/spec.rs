@@ -383,13 +383,14 @@ mod tests {
 
     use super::*;
     use crate::core::{layout::Actions, spaces::ActionSpace};
+    #[cfg(feature = "minigrid")]
+    use crate::envs::minigrid::{
+        door_key::{MiniGridDoorKey, MiniGridDoorKeyConfig},
+        empty::{MiniGridEmpty, MiniGridEmptyConfig},
+    };
     use crate::envs::{
         cartpole::{CartPole, CartPoleConfig},
         gridworld::{GridWorld, GridWorldAction, GridWorldConfig},
-        minigrid::{
-            door_key::{MiniGridDoorKey, MiniGridDoorKeyConfig},
-            empty::{MiniGridEmpty, MiniGridEmptyConfig},
-        },
         pendulum::{Pendulum, PendulumConfig},
         pong::{Pong, PongConfig},
     };
@@ -530,12 +531,14 @@ mod tests {
             max_steps: 40,
             ..Default::default()
         };
+        #[cfg(feature = "minigrid")]
         let empty_cfg = MiniGridEmptyConfig {
             size: 5,
             max_steps: Some(30),
             random_start: true,
             ..Default::default()
         };
+        #[cfg(feature = "minigrid")]
         let doorkey_cfg = MiniGridDoorKeyConfig {
             size: 5,
             max_steps: Some(30),
@@ -548,9 +551,11 @@ mod tests {
             check_spec_matches_hand(pendulum_cfg, autoreset, || {
                 Pendulum::new(pendulum_cfg).unwrap()
             });
+            #[cfg(feature = "minigrid")]
             check_spec_matches_hand(empty_cfg, autoreset, || {
                 MiniGridEmpty::new(empty_cfg).unwrap()
             });
+            #[cfg(feature = "minigrid")]
             check_spec_matches_hand(doorkey_cfg, autoreset, || {
                 MiniGridDoorKey::new(doorkey_cfg).unwrap()
             });
@@ -638,14 +643,18 @@ mod tests {
             unknown.build().err(),
             Some(BatchSpecError::UnknownEnvironment {
                 name: "Chess".to_string(),
-                known: vec![
-                    "CartPole".to_string(),
-                    "GridWorld".to_string(),
-                    "MiniGridDoorKey".to_string(),
-                    "MiniGridEmpty".to_string(),
-                    "Pendulum".to_string(),
-                    "Pong".to_string(),
-                ],
+                known: [
+                    "CartPole",
+                    "GridWorld",
+                    #[cfg(feature = "minigrid")]
+                    "MiniGridDoorKey",
+                    #[cfg(feature = "minigrid")]
+                    "MiniGridEmpty",
+                    "Pendulum",
+                    "Pong",
+                ]
+                .map(str::to_string)
+                .to_vec(),
             })
         );
     }
@@ -682,10 +691,6 @@ mod tests {
         assert_eq!(PongConfig::VERSION, 1);
         assert_eq!(PendulumConfig::NAME, "Pendulum");
         assert_eq!(PendulumConfig::VERSION, 1);
-        assert_eq!(MiniGridEmptyConfig::NAME, "MiniGridEmpty");
-        assert_eq!(MiniGridEmptyConfig::VERSION, 1);
-        assert_eq!(MiniGridDoorKeyConfig::NAME, "MiniGridDoorKey");
-        assert_eq!(MiniGridDoorKeyConfig::VERSION, 1);
 
         assert_eq!(
             GridWorldConfig::default(),
@@ -754,6 +759,16 @@ mod tests {
                 torque_cost: 0.001,
             }
         );
+    }
+
+    #[cfg(feature = "minigrid")]
+    #[test]
+    fn test_minigrid_defaults_are_fixed() {
+        assert_eq!(MiniGridEmptyConfig::NAME, "MiniGridEmpty");
+        assert_eq!(MiniGridEmptyConfig::VERSION, 1);
+        assert_eq!(MiniGridDoorKeyConfig::NAME, "MiniGridDoorKey");
+        assert_eq!(MiniGridDoorKeyConfig::VERSION, 1);
+
         assert_eq!(
             MiniGridEmptyConfig::default(),
             MiniGridEmptyConfig {

@@ -41,6 +41,9 @@ jobs:
       # The next steps run even if this one fails, so that one run shows every problem.
       - run: cargo test --features tls
         if: ${{ !cancelled() }}
+      # Without the MiniGrid environments, which have a licence of their own.
+      - run: cargo test --no-default-features
+        if: ${{ !cancelled() }}
       - run: uv run pytest
         if: ${{ !cancelled() }}
 
@@ -56,6 +59,8 @@ jobs:
       # As above, a failed check does not stop the next one.
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets --features tls -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
         if: ${{ !cancelled() }}
       - run: cargo fmt --all -- --check
         if: ${{ !cancelled() }}
