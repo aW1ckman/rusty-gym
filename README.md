@@ -475,3 +475,18 @@ The Python tests need [uv](https://docs.astral.sh/uv/), which builds the package
 ```bash
 uv run pytest
 ```
+
+## Versions
+
+The Rust and Python packages share one version number, written `0.y.z` until the interface settles.
+
+- `y` rises when existing code may need a change, when a seed gives different episodes, or when a client and server of different versions no longer work together.
+- `z` rises for everything else, such as fixes and additions.
+
+A new `y` can therefore arrive often. To avoid surprises, allow only changes of `z`, as in `rusty-gym~=0.1.0` for Python. Cargo does this by itself.
+
+## Licence
+
+You may use rusty-gym under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer. Work that you contribute is offered under both, unless you say otherwise.
+
+MiniGridEmpty and MiniGridDoorKey are rewritten in Rust from [MiniGrid](https://github.com/Farama-Foundation/Minigrid), which is under the Apache License 2.0. Pendulum follows the version in [Gymnasium](https://github.com/Farama-Foundation/Gymnasium), which is under the MIT licence.

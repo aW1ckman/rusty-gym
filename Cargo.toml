@@ -1,7 +1,8 @@
 [package]
 name = "rusty-gym"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 rand = "0.10.5"
@@ -16,6 +17,10 @@ tls = ["dep:aws-lc-rs", "dep:rustls", "dep:webpki-roots"]
 
 [workspace]
 members = ["python"]
+
+# The Python package takes its version from here too.
+[workspace.package]
+version = "0.1.0"
 
 [[example]]
 name = "maze"
