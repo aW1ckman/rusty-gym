@@ -77,7 +77,7 @@ People can read this in a terminal, and `grep user=bob` finds everything about B
 | `users-file-refused`, `certificate-refused` | A changed file has a mistake, so the old contents stay | Reason |
 | `certificate-renewed` | A new certificate takes effect | None |
 | `connection-failed` | The system cannot accept a connection or start a thread for it | Reason |
-| `records-skipped`, `records-lost` | Records were left out, as [below](#strangers-and-loops) | Number, and the user if there is one |
+| `records-skipped`, `records-lost` | Records were left out, as [below](#strangers-and-loops) | Number, and the user or address that they belong to |
 
 A connection number counts up from 1 when the server starts. It ties a login to the batch that follows, since each connection holds at most one. Without a list of users, records have no user.
 
@@ -85,6 +85,7 @@ The reasons are fixed words.
 
 - `login-refused` has `unknown-token`, `no-login`, `no-encryption`, `handshake-failed`, `wrong-version`, `invalid-request`, `timed-out` and `no-place`.
 - `refused` has `user-connections`, `user-batches`, `user-memory`, `server-connections`, `server-batches`, `server-memory`, `batch-too-large`, and a word for each other refusal code, such as `unknown-environment`.
+- `refused` also takes the words of `login-refused` on a server that has no list of users.
 - `batch-ended` has `closed`, `idle`, `access-withdrawn`, `invalid-request`, `timed-out`, `connection-lost` and `panicked`.
 
 ### What never reaches the log

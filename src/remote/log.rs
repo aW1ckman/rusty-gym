@@ -3,7 +3,7 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::remote::server::{LogConfig, LogTarget};
+use crate::remote::{
+    Network,
+    server::{LogConfig, LogTarget},
+};
 
 const QUEUE_LEN: usize = 1024;
 /// How often allowances start again and old files are looked for.
@@ -33,7 +36,7 @@ const MAX_SENDERS: usize = 1024;
 
 /// Writes a line to stderr. Unlike `eprintln!`, it does not panic if stderr is closed, which would
 /// end the thread that withdraws access.
-pub(super) fn warn(message: &str) {
+fn warn(message: &str) {
     let _ = writeln!(io::stderr(), "warning: {message}");
 }
 
@@ -400,28 +403,6 @@ impl Drop for BatchLog<'_> {
     }
 }
 
-/// An address, or the network of a client in IPv6, which has a whole `/64` to choose from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Network(IpAddr);
-
-impl Network {
-    fn of(address: IpAddr) -> Self {
-        Network(match address {
-            IpAddr::V4(_) => address,
-            IpAddr::V6(v6) => Ipv6Addr::from(u128::from(v6) >> 64 << 64).into(),
-        })
-    }
-}
-
-impl fmt::Display for Network {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            IpAddr::V4(v4) => write!(f, "{v4}"),
-            IpAddr::V6(v6) => write!(f, "{v6}/64"),
-        }
-    }
-}
-
 /// Whose allowance a record uses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Sender {
@@ -458,30 +439,33 @@ impl Window {
             Sender::Stranger(_) => MAX_PER_STRANGER,
             Sender::System => MAX_FROM_SYSTEM,
         };
-        if !is_stranger || self.from_strangers < MAX_FROM_STRANGERS {
-            let is_full = self.counts.len() >= MAX_SENDERS;
-            let count = match self.counts.get_mut(sender) {
-                None if is_full => None,
-                None => Some(self.counts.entry(sender.clone()).or_default()),
-                known => known,
-            };
-            if let Some(count) = count
-                && count.recorded < limit
-            {
-                count.recorded += 1;
-                self.from_strangers += u32::from(is_stranger);
-                return true;
-            }
+        if (!is_stranger || self.from_strangers < MAX_FROM_STRANGERS)
+            && let Some(count) = self.count(sender)
+            && count.recorded < limit
+        {
+            count.recorded += 1;
+            self.from_strangers += u32::from(is_stranger);
+            return true;
         }
         self.skip(sender);
         false
     }
 
     fn skip(&mut self, sender: &Sender) {
-        match self.counts.get_mut(sender) {
-            Some(count) if !matches!(sender, Sender::Stranger(_)) => count.skipped += 1,
-            _ => self.others_skipped += 1,
+        let is_stranger = matches!(sender, Sender::Stranger(_));
+        // A stranger who is only skipped must take no memory.
+        match (!is_stranger).then(|| self.count(sender)).flatten() {
+            Some(count) => count.skipped += 1,
+            None => self.others_skipped += 1,
         }
+    }
+
+    /// Returns the count of `sender`, or `None` for a new sender when there is no room.
+    fn count(&mut self, sender: &Sender) -> Option<&mut Count> {
+        if self.counts.len() >= MAX_SENDERS && !self.counts.contains_key(sender) {
+            return None;
+        }
+        Some(self.counts.entry(sender.clone()).or_default())
     }
 }
 
@@ -519,14 +503,17 @@ impl<S: Sink> Writer<S> {
                 self.failing = false;
                 self.write_lost();
             }
-            Err(err) => {
-                self.shared.lost.fetch_add(1, Ordering::Relaxed);
-                if !self.failing {
-                    self.sink.report(&err);
-                }
-                self.failing = true;
-            }
+            Err(err) => self.fail(1, &err),
         }
+    }
+
+    /// Counts `lost` records, and reports the first failure of several.
+    fn fail(&mut self, lost: u64, err: &io::Error) {
+        self.shared.lost.fetch_add(lost, Ordering::Relaxed);
+        if !self.failing {
+            self.sink.report(err);
+        }
+        self.failing = true;
     }
 
     fn write_lost(&mut self) {
@@ -535,9 +522,9 @@ impl<S: Sink> Writer<S> {
             return;
         }
         let line = line("records-lost", format_args!(" count={lost}"));
-        self.failing = self.sink.write(&line).is_err();
-        if self.failing {
-            self.shared.lost.fetch_add(lost, Ordering::Relaxed);
+        match self.sink.write(&line) {
+            Ok(()) => self.failing = false,
+            Err(err) => self.fail(lost, &err),
         }
     }
 
@@ -602,7 +589,10 @@ impl DirectorySink {
     fn open(path: &Path, days: u32) -> io::Result<Self> {
         let invalid = |message| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
         if days == 0 {
-            return invalid("the log needs at least 1 day before it is deleted".to_string());
+            return invalid(
+                "log files cannot be kept for 0 days; pass at least 1, or turn the log off"
+                    .to_string(),
+            );
         }
         if !path.is_dir() {
             return invalid(format!(
@@ -955,7 +945,7 @@ mod tests {
         let mut open = Window::default();
         for i in 0..10_000u32 {
             let network = Network::of(IpAddr::from(i.to_be_bytes()));
-            strangers.allow(&Sender::Stranger(network.clone()));
+            strangers.allow(&Sender::Stranger(network));
             open.allow(&Sender::Address(network));
         }
         assert_eq!(strangers.counts.len(), 30);
@@ -1111,6 +1101,36 @@ mod tests {
         assert!(lines[2].ends_with(" records-lost count=3\n"));
     }
 
+    #[test]
+    fn test_a_failure_to_write_the_lost_count_is_reported_too() {
+        let (sink, lines) = sink();
+        let (fails, reports) = (Arc::clone(&sink.fails), Arc::clone(&sink.reports));
+        let mut writer = writer(sink, true);
+        // The queue was full once, and then the disk fills up.
+        writer.shared.lost.store(7, Ordering::SeqCst);
+        fails.store(true, Ordering::SeqCst);
+        writer.tick(0);
+        writer.write("lost\n");
+        assert_eq!(reports.load(Ordering::SeqCst), 1);
+        fails.store(false, Ordering::SeqCst);
+        writer.tick(0);
+        drop(writer);
+        let lines: Vec<_> = lines.iter().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with(" records-lost count=8\n"), "{lines:?}");
+    }
+
+    #[test]
+    fn test_a_batch_that_ends_in_a_later_minute_still_counts_for_its_user() {
+        let mut window = Window::default();
+        let alice = Sender::User("alice".into());
+        window.skip(&alice);
+        window.skip(&stranger("192.0.2.1"));
+        assert_eq!(window.counts.len(), 1);
+        assert_eq!(window.counts[&alice].skipped, 1);
+        assert_eq!(window.others_skipped, 1);
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -1238,7 +1258,7 @@ mod tests {
         let file = dir.0.join("file");
         fs::write(&file, "").unwrap();
         for (path, days, expected) in [
-            (dir.0.clone(), 0, "at least 1 day"),
+            (dir.0.clone(), 0, "at least 1"),
             (dir.0.join("missing"), 14, "create it first"),
             (file, 14, "not a directory"),
         ] {
