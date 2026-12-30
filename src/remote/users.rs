@@ -99,7 +99,7 @@ impl fmt::Display for UsersError {
             }
             UsersError::InvalidName { name } => write!(
                 f,
-                "invalid user name {name:?}; use 1 to {MAX_USER_NAME_LEN} ASCII letters, digits, '-', '_' or '.'"
+                "invalid user name {name:?}; use 1 to {MAX_USER_NAME_LEN} ASCII letters, digits, '-', '_' or '.', and do not start with '-'"
             ),
             UsersError::DuplicateName { name } => write!(
                 f,
@@ -343,7 +343,9 @@ fn validate_name(name: &str) -> Result<(), UsersError> {
 }
 
 fn is_valid_name(name: &str) -> bool {
+    // A name that starts like an option is a slip on the command line.
     !name.is_empty()
+        && !name.starts_with('-')
         && name.len() <= MAX_USER_NAME_LEN
         && name
             .bytes()
@@ -550,7 +552,7 @@ fn parse_users(path: &Path, bytes: &[u8]) -> Result<Vec<UserEntry>, UsersError> 
                 line,
                 // The name is left out, because a token may be there by mistake.
                 format!(
-                    "invalid user name; use 1 to {MAX_USER_NAME_LEN} ASCII letters, digits, '-', '_' or '.'"
+                    "invalid user name; use 1 to {MAX_USER_NAME_LEN} ASCII letters, digits, '-', '_' or '.', and do not start with '-'"
                 ),
             ));
         }
@@ -772,7 +774,16 @@ mod tests {
         );
         // Invalid names add none.
         let long_name = "a".repeat(MAX_USER_NAME_LEN + 1);
-        for bad_name in ["", "*", "a b", "alice@home", "a/b", "é", long_name.as_str()] {
+        for bad_name in [
+            "",
+            "*",
+            "--help",
+            "a b",
+            "alice@home",
+            "a/b",
+            "é",
+            long_name.as_str(),
+        ] {
             assert_eq!(
                 add_users(&path, &["carol".to_string(), bad_name.to_string()]),
                 Err(UsersError::InvalidName {

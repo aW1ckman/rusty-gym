@@ -266,6 +266,11 @@ def test_token_and_tls_validation_and_ignored_without_address(tmp_path):
         environments(address="127.0.0.1:7450", tls=missing_cert)
     assert str(missing_cert) in str(err.value)
 
+    huge_cert = tmp_path / "huge.pem"
+    huge_cert.write_bytes(b"\n" * (1024 * 1024 + 1))
+    with pytest.raises(OSError, match="large"):
+        environments(address="127.0.0.1:7450", tls=huge_cert)
+
     # Without an address, tls and token are ignored (file is not read), but types are checked.
     with Batch("CartPole", 1, tls=missing_cert, token=tok) as batch:
         assert batch.env == "CartPole"

@@ -457,6 +457,7 @@ fn check_not_removed(user: Option<&User>) -> Result<(), Ending> {
 fn receive_open(
     conn: &mut Connection,
     registry: &Registry,
+    access: &Access,
     user: Option<&User>,
 ) -> Result<OpenRequest, Ending> {
     let deadline = conn.deadline();
@@ -464,6 +465,9 @@ fn receive_open(
     let mut out = Vec::new();
     let allowed = [MessageKind::List, MessageKind::Open, MessageKind::Login];
     loop {
+        if !wait_for_request(conn, &deadline, access, user)? {
+            return Err(Ending::Disconnected);
+        }
         let kind = conn.receive_by(&allowed, None, &mut body, &deadline)?;
         check_not_removed(user)?;
         match kind {
@@ -489,27 +493,18 @@ fn receive_open(
     }
 }
 
-/// Waits for the first byte of the next request, for at most `idle_timeout`.
-fn wait_for_next_request(
+/// Waits for the first byte of a request until `deadline`, and returns whether one came.
+/// Fails as soon as `user` is found to be removed.
+fn wait_for_request(
     conn: &mut Connection,
-    idle_timeout: Option<Duration>,
+    deadline: &Deadline,
     access: &Access,
     user: Option<&User>,
-) -> Result<(), Ending> {
-    let deadline = idle_timeout.map_or(Deadline::None, Deadline::from_timeout);
+) -> Result<bool, Ending> {
     loop {
         check_not_removed(user)?;
-        let left = match deadline.remaining() {
-            Ok(left) => left,
-            Err(_) => {
-                let waited = idle_timeout.unwrap_or_default();
-                return Err(Ending::refused(
-                    RefusalCode::Idle,
-                    format!(
-                        "batch waited {waited:?} without a request; open a new batch, or raise the idle limit of the server"
-                    ),
-                ));
-            }
+        let Ok(left) = deadline.remaining() else {
+            return Ok(false);
         };
         // Only a user can be removed, so only then is there a reason to stop waiting early.
         let limit = match user {
@@ -520,9 +515,32 @@ fn wait_for_next_request(
         };
         match conn.wait_for_message(limit) {
             Err(ConnectionError::TimedOut) => continue,
-            result => return Ok(result?),
+            result => {
+                result?;
+                return Ok(true);
+            }
         }
     }
+}
+
+/// Waits for the next request of an open batch, and ends a batch that is idle for too long.
+fn wait_for_next_request(
+    conn: &mut Connection,
+    idle_timeout: Option<Duration>,
+    access: &Access,
+    user: Option<&User>,
+) -> Result<(), Ending> {
+    let deadline = idle_timeout.map_or(Deadline::None, Deadline::from_timeout);
+    if wait_for_request(conn, &deadline, access, user)? {
+        return Ok(());
+    }
+    let waited = idle_timeout.unwrap_or_default();
+    Err(Ending::refused(
+        RefusalCode::Idle,
+        format!(
+            "batch waited {waited:?} without a request; open a new batch, or raise the idle limit of the server"
+        ),
+    ))
 }
 
 /// Validates `req` against the registry and the server's per-batch limits, building one
@@ -696,7 +714,7 @@ fn serve_batch(
 ) -> Result<Infallible, Ending> {
     let user = log_in(conn, config, budgets, access, entry)?;
     let user = user.as_deref();
-    let req = receive_open(conn, registry, user)?;
+    let req = receive_open(conn, registry, access, user)?;
     let (prepared, shape, needed) = prepare_open(&req, config, registry)?;
 
     let _batch_guards = claim_batch_guards(user, budgets, config, needed)?;
@@ -2889,10 +2907,7 @@ mod tests {
                 };
                 assert_withdrawn(&err);
 
-                // The pre-open connection gets LoginRefused when it tries to Open.
-                let mut out = Vec::new();
-                encode_open(&cartpole_open_req(2), &mut out).unwrap();
-                pre_open.send(&out).unwrap();
+                // A connection that has not sent Open yet is told without sending anything.
                 let refusal =
                     expect_refusal_and_close(&mut pre_open, None, RefusalCode::LoginRefused);
                 assert!(refusal.message.contains("withdrawn"), "{}", refusal.message);

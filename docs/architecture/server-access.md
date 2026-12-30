@@ -145,7 +145,7 @@ In both cases the client checks the name in the address before it sends the toke
 
 ### Mixed-up connections
 
-A client never falls back to an unencrypted connection. The first bytes of a TLS client read as a message far longer than `Open` may be, so each side can tell when the other expects something different. The error then says whether to turn `tls` on or off.
+A client never falls back to an unencrypted connection. A plain client that reaches a server with a certificate is told to turn on `tls`. A client with `tls` that reaches a plain server is told to check the address or ask the owner. It is not told to turn `tls` off, because someone may have got between the two.
 
 ## What a client may do before login
 
@@ -256,7 +256,7 @@ A client without a token never sends `Login`, and its conversation with a server
 | Login refused | The token is not in the list. The same code ends an open connection whose user was removed, with a message that says so |
 | User limit | The user has reached one of their own limits |
 
-`ConnectionError` gains `Insecure { message }`, for a certificate that cannot be trusted, a mixed-up connection, or a token that would travel unencrypted. In Python the last of these is a `ValueError`, because the caller can correct it, and the others are a `ConnectionError`.
+`ConnectionError` gains `Insecure { message }`, for a certificate that cannot be trusted, a server that does not encrypt, or a token that would travel unencrypted. In Python the last of these is a `ValueError`, because the caller can correct it, and the others are a `ConnectionError`.
 
 The message version rises to 7. The marker, the version and the layout of `Failed` stay where they are. The server checks the version before it asks for a login, so an old client learns that it is old.
 

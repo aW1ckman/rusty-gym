@@ -1,6 +1,11 @@
 //! Turns the arguments of `Batch` into the types that the library opens a batch with.
 
-use std::{fs, io, path::PathBuf, time::Duration};
+use std::{
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::{
@@ -104,6 +109,17 @@ fn try_path(value: &Bound<'_, PyAny>) -> PyResult<Option<PathBuf>> {
     Ok(None)
 }
 
+// A certificate file is a few kilobytes, so a longer one is a mistake.
+fn read_certificate(path: &Path) -> io::Result<Vec<u8>> {
+    const MAX_LEN: u64 = 1024 * 1024;
+    let mut pem = Vec::new();
+    File::open(path)?.take(MAX_LEN + 1).read_to_end(&mut pem)?;
+    if pem.len() as u64 > MAX_LEN {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(pem)
+}
+
 /// Builds a [`Location`] from `address`, `timeout`, `tls` and `token`.
 /// Checks `timeout` even when `address` is `None`, and reads a certificate file only when
 /// `address` is given.
@@ -123,7 +139,7 @@ pub(crate) fn location(
         TlsArg::Off => Tls::Off,
         TlsArg::PublicAuthorities => Tls::PublicAuthorities,
         TlsArg::CertificatePath(path) => {
-            let pem = fs::read(&path).map_err(|err| {
+            let pem = read_certificate(&path).map_err(|err| {
                 let message = format!(
                     "cannot read certificate file {} ({}); check the path and permissions",
                     path.display(),

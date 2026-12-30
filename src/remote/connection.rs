@@ -225,6 +225,8 @@ impl Connection {
     ) -> Result<(), ConnectionError> {
         if let Some(tls) = &mut self.tls {
             deadline.remaining()?;
+            // What rustls has to say by itself goes out even with an empty message.
+            flush_tls_by(&mut self.stream, tls, deadline)?;
             let mut written = 0;
             while written < message.len() {
                 let end = message.len().min(written + MAX_TLS_WRITE_LEN);
@@ -693,6 +695,10 @@ mod tests {
                 two.extend_from_slice(&msg);
                 client.send(&two).unwrap();
             });
+            // The key update has arrived, so the wait below has a record to ignore.
+            let limit = Some(Duration::from_secs(2));
+            server.stream.set_read_timeout(limit).unwrap();
+            assert_eq!(server.stream.peek(&mut [0u8; 1]).unwrap(), 1);
 
             // KeyUpdate alone does not wake wait_for_message, so the short limit expires.
             assert_eq!(
@@ -747,7 +753,6 @@ mod tests {
                 client.send(&msg).unwrap();
                 client.tls.as_mut().unwrap().send_close_notify();
                 client.send(&[]).unwrap();
-                drop(client);
 
                 server
                     .wait_for_message(Some(Duration::from_secs(2)))
@@ -763,6 +768,8 @@ mod tests {
                     server.wait_for_message(Some(Duration::from_secs(2))),
                     Err(ConnectionError::Lost(io::ErrorKind::UnexpectedEof))
                 );
+                // Until here, only the goodbye can have ended the stream.
+                drop(client);
             }
 
             // Corrupted TLS record after handshake -> Lost(InvalidData).

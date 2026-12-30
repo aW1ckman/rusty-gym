@@ -294,13 +294,9 @@ fn bind(config: ServerConfig) -> Result<(Server, SocketAddr), String> {
             if err.get_ref().is_some() {
                 return format!("cannot start on {requested}: {err}");
             }
-            if err.kind() == io::ErrorKind::Unsupported {
-                err.to_string()
-            } else {
-                format!(
-                    "cannot listen on {requested} ({err}); use a free address with a port, such as 127.0.0.1:7450"
-                )
-            }
+            format!(
+                "cannot listen on {requested} ({err}); use a free address with a port, such as 127.0.0.1:7450"
+            )
         })
 }
 
