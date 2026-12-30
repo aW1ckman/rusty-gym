@@ -109,7 +109,7 @@ A sign-up service would therefore change nothing in the client, the messages or 
 
 A new user can log in within about 10 seconds. `remove-user` takes the line out, and so does an editor. The server reads the file every five seconds and acts on a change once two readings agree, so that a half-saved file removes nobody. Every connection notes when its user is gone. A busy one checks before each request, and a waiting one every five seconds. A removed user is therefore out within about 15 seconds, and is told why. A new token for the same person works the same way, and ends the batches opened with the old one.
 
-If the file cannot be read or has a mistake, the server keeps the users it had and prints the reason. The cost is that a typing mistake can delay a withdrawal, so `remove-user` is the safer way. The other choice was to shut everyone out, which would end every batch over a slip of the keyboard.
+If the file cannot be read or has a mistake, the server keeps the users it had and puts the reason in [its log](server-log.md). The cost is that a typing mistake can delay a withdrawal, so `remove-user` is the safer way. The other choice was to shut everyone out, which would end every batch over a slip of the keyboard.
 
 ## Encryption
 
@@ -141,7 +141,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 
 The documentation has to give this whole command. Without the last `-addext`, `openssl` makes a certificate that `rustls` refuses.
 
-In both cases the client checks the name in the address before it sends the token. The server reads the certificate and key again when the files change, so a renewal needs no restart and ends no batch. If the new pair does not fit together, it keeps the old one and prints the reason.
+In both cases the client checks the name in the address before it sends the token. The server reads the certificate and key again when the files change, so a renewal needs no restart and ends no batch. If the new pair does not fit together, it keeps the old one and logs the reason.
 
 ### Mixed-up connections
 
@@ -234,7 +234,7 @@ These rules keep a token from leaking.
 - `Batch` and `VectorEnv` keep no token once the batch is open, and it never appears in `settings`.
 - The client refuses to send a token without TLS, unless the address it has looked up is on the same machine.
 - The library never looks for a token by itself. If it did, a changed address would send the token to the wrong server.
-- The server never prints a token or its hash. It names the user instead.
+- The server never prints or logs a token or its hash. It names the user instead.
 
 `Token::new` remains for programs that get the text from elsewhere, and Python has the same as `Token(text)`. The caller's own copy of the text can then still leak. The documentation uses the other two, and warns against writing a token in a script or on a command line.
 
@@ -295,7 +295,7 @@ These figures use AES in hardware, which current desktop and server processors h
 
 This design is not enough by itself. The first four items below should come before any server is opened to the public.
 
-1. A log of logins, refusals and limits reached, with the user and the address. Without it, an owner cannot tell whose access to withdraw. It should say how long to keep addresses, which are personal data in many countries.
+1. A log of logins, refusals and limits reached, with the user and the address. This is built, and [the log design](server-log.md) covers it.
 2. A second security review, with damaged messages and handshakes sent before login. That code is what strangers can reach.
 3. An automatic check for published faults in the dependencies, because a fault in TLS would now matter.
 4. A guide for owners that covers running as a user without other rights, a firewall that limits new connections, and updates.

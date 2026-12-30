@@ -1,6 +1,6 @@
 # Log of a server
 
-Status: approved, not built yet.
+Status: built.
 
 The server records who logged in, who was refused, which batches ran and why they ended. An owner can then see whose access to withdraw. A server with a list of users writes this log to stderr unless told otherwise, and a server without one records nothing unless asked. Stepping a batch records nothing.
 
@@ -140,8 +140,9 @@ Anyone who can reach a server can cause records, and so can a user's program tha
 | Everyone who has not logged in, together | 30 |
 | One address among them, or one `/64` network in IPv6 | 10 |
 | One user, or one address on a server without users | 60 |
+| Connections that the system could not accept | 10 |
 
-Records over the limit are counted, and a `records-skipped` line gives the number once the minute is over. If a batch has its opening recorded, its end is always recorded as well. Changes to the users file and certificate have no limit, because only the owner causes them.
+Records over the limit are counted, and a `records-skipped` line gives the number once the minute is over. A record over the limit is never even put together, so it costs a lookup and an addition. The server remembers at most 1,024 users and addresses in a minute. If a batch has its opening recorded, its end is always recorded as well. Changes to the users file and certificate have no limit, because only the owner causes them.
 
 Strangers can thus write about 5 MB a day, or 75 MB in the 15 files that exist at most. A user whose program opens batches in a loop can add about 15 MB a day. The limit for one address keeps a single noisy machine from hiding everyone else. Strangers with many addresses can still use up the 30, and then the log shows how many records are missing but not whose. Their connections were refused all the same.
 
@@ -185,9 +186,23 @@ An owner who builds a server in Rust may want the records in a logger of their o
 
 ## Cost
 
-Nothing in the loop that steps a batch touches the log, so a step costs the same as before. A batch causes three records in its life, for the login, the opening and the end.
+Nothing in the loop that steps a batch touches the log. A batch causes three records in its life, for the login, the opening and the end, or two on a server without users. That is about 350 bytes.
 
-In a prototype on one Linux machine (WSL2), formatting the time took 0.12 µs and putting a record in the queue another 0.12 µs. Opening a file, adding a line and closing it took 0.7 µs in the log thread. Opening and closing a batch takes 88 µs without TLS. Slower disks and other systems were not measured.
+These are microseconds in the release build before and after the log was added, with the log written to a directory. Steps are the median of nine runs and opening the median of 41. Client and server ran in one process on one Linux machine (WSL2, 32 logical cores).
+
+| What | Before | With the log |
+|---|---|---|
+| Step of 1 CartPole | 30.6 | 30.4 |
+| Step of 256 CartPoles | 37.2 | 37.0 |
+| Step of 4,096 CartPoles | 119.0 | 120.9 |
+| Step of 4,096 CartPoles, with TLS and a login | 176.6 | 174.9 |
+| Opening and closing a batch, every record written | 109 | 102 |
+
+The differences are smaller than those between two runs of the same server, so the log costs less than this test can show.
+
+The server program took 3.9 MB at rest with a list of users and the log on, and 3.8 MB before. It has one thread more, which sleeps while there is nothing to write. After about 21,000 refused connections in five seconds it took 4.3 MB, against 4.2 MB before, and the log held 11 lines. With the log off there is no thread and no queue.
+
+A full queue adds about 0.2 MB. Slower disks, network drives and other systems were not measured. They would delay the log thread and nobody else.
 
 ## Testing
 
