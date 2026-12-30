@@ -210,6 +210,17 @@ impl BatchShape {
         self.largest_reply().max(self.step_body_len())
     }
 
+    /// Returns the body size in bytes of the largest request for an open batch (`Reset` or `Step`).
+    pub(in crate::remote) fn largest_request(&self) -> usize {
+        // A seeded `Reset` body is 9 bytes, which can be larger than a 1-env discrete `Step`.
+        self.step_body_len().max(9)
+    }
+
+    /// Returns the bytes held by an [`ActionBuffer`] for this batch.
+    pub(in crate::remote) fn action_buffer_bytes(&self) -> usize {
+        self.step_body_len()
+    }
+
     /// Returns the body size in bytes of a `Stepped` message when every environment finished.
     pub(in crate::remote) fn largest_reply(&self) -> usize {
         self.env_count * (self.obs_row_bytes * 2 + 18) + 4

@@ -51,6 +51,13 @@ pub trait Environment: Send {
     /// Returns the named parts of this environment's observation.
     fn observation_space(&self) -> ObservationSpace;
 
+    /// Returns the most bytes that this environment will ever keep on the heap, such as in a `Vec`
+    /// or a `Box`. A server uses it to limit the memory of its batches, so an environment that
+    /// leaves it out while storing data there is counted as smaller than it is.
+    fn heap_size(&self) -> usize {
+        0
+    }
+
     /// Starts a new episode and writes the first observation into `observation`.
     /// `Some(seed)` restarts the random generator so that the episode can be repeated.
     /// `None` carries on with the current generator. Environments without randomness ignore the seed.

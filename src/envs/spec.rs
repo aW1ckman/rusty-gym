@@ -1,7 +1,10 @@
 use std::{fmt, sync::Arc};
 
 use crate::core::{
-    batch::{Autoreset, Batch, BatchCreateError, BatchEnv, EnvDescription, validate_env_spaces},
+    batch::{
+        Autoreset, Batch, BatchCreateError, BatchEnv, EnvDescription, batch_memory,
+        validate_env_spaces,
+    },
     environment::Environment,
     spaces::{ActionSpace, ObservationSpace},
 };
@@ -33,6 +36,7 @@ pub(crate) trait PreparedBatch {
     fn raw_settings(&self) -> Vec<(String, Value)>;
     fn observation_space(&self) -> &ObservationSpace;
     fn action_space(&self) -> &ActionSpace;
+    fn memory(&self, count: usize) -> u64;
     fn build(
         self: Box<Self>,
         count: usize,
@@ -67,6 +71,15 @@ impl<C: EnvConfig> PreparedBatch for PreparedConfig<C> {
 
     fn action_space(&self) -> &ActionSpace {
         &self.action_space
+    }
+
+    fn memory(&self, count: usize) -> u64 {
+        batch_memory(
+            &self.first,
+            count,
+            &self.observation_space,
+            &self.action_space,
+        )
     }
 
     fn build(

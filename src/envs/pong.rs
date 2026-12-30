@@ -500,6 +500,10 @@ impl Environment for Pong {
         )
     }
 
+    fn heap_size(&self) -> usize {
+        std::mem::size_of_val(self.opp_actor.as_ref())
+    }
+
     fn reset_into(&mut self, seed: Option<u64>, observation: &mut [f32]) {
         assert_eq!(
             observation.len(),

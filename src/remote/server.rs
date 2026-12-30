@@ -4,7 +4,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -21,9 +21,9 @@ use crate::envs::{
 use crate::remote::{
     connection::{Connection, ReceiveError},
     protocol::{
-        ActionBuffer, BatchShape, MessageError, MessageKind, OpenedReply, Refusal, decode_list,
-        decode_open, decode_reset, decode_step, encode_failed, encode_listing, encode_observations,
-        encode_opened, encode_stepped,
+        ActionBuffer, BatchShape, HEADER_LEN, MessageError, MessageKind, OpenedReply, Refusal,
+        decode_list, decode_open, decode_reset, decode_step, encode_failed, encode_listing,
+        encode_observations, encode_opened, encode_stepped,
     },
 };
 
@@ -35,6 +35,7 @@ pub struct ServerConfig {
     pub max_connections: usize,
     pub max_envs_per_batch: usize,
     pub max_message_len: usize,
+    pub max_memory: u64,
     pub timeout: Duration,
 }
 
@@ -46,43 +47,47 @@ impl Default for ServerConfig {
             max_connections: 128,
             max_envs_per_batch: 65_536,
             max_message_len: 64 * 1024 * 1024,
+            max_memory: 4 * 1024 * 1024 * 1024,
             timeout: Duration::from_secs(30),
         }
     }
 }
 
-struct Slots {
-    in_use: AtomicUsize,
-    limit: usize,
+struct Budget {
+    in_use: AtomicU64,
+    limit: u64,
 }
 
-struct SlotGuard {
-    slots: Arc<Slots>,
+struct BudgetGuard {
+    budget: Arc<Budget>,
+    amount: u64,
 }
 
-impl Slots {
-    fn new(limit: usize) -> Self {
-        Slots {
-            in_use: AtomicUsize::new(0),
+impl Budget {
+    fn new(limit: u64) -> Self {
+        Budget {
+            in_use: AtomicU64::new(0),
             limit,
         }
     }
 
-    fn try_claim(self: &Arc<Self>) -> Option<SlotGuard> {
+    fn try_claim(self: &Arc<Self>, amount: u64) -> Option<BudgetGuard> {
         let mut current = self.in_use.load(Ordering::Acquire);
         loop {
-            if current >= self.limit {
+            let next = current.checked_add(amount)?;
+            if next > self.limit {
                 return None;
             }
             match self.in_use.compare_exchange_weak(
                 current,
-                current + 1,
+                next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    return Some(SlotGuard {
-                        slots: Arc::clone(self),
+                    return Some(BudgetGuard {
+                        budget: Arc::clone(self),
+                        amount,
                     });
                 }
                 Err(actual) => current = actual,
@@ -91,9 +96,9 @@ impl Slots {
     }
 }
 
-impl Drop for SlotGuard {
+impl Drop for BudgetGuard {
     fn drop(&mut self) {
-        self.slots.in_use.fetch_sub(1, Ordering::Release);
+        self.budget.in_use.fetch_sub(self.amount, Ordering::Release);
     }
 }
 
@@ -102,8 +107,9 @@ pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
     registry: Arc<Registry>,
-    connections: Arc<Slots>,
-    batches: Arc<Slots>,
+    connections: Arc<Budget>,
+    batches: Arc<Budget>,
+    memory: Arc<Budget>,
 }
 
 impl Server {
@@ -120,8 +126,9 @@ impl Server {
         }
 
         let listener = TcpListener::bind(&config.address)?;
-        let connections = Arc::new(Slots::new(config.max_connections));
-        let batches = Arc::new(Slots::new(config.max_batches));
+        let connections = Arc::new(Budget::new(config.max_connections as u64));
+        let batches = Arc::new(Budget::new(config.max_batches as u64));
+        let memory = Arc::new(Budget::new(config.max_memory));
 
         Ok(Server {
             listener,
@@ -129,6 +136,7 @@ impl Server {
             registry: Arc::new(registry),
             connections,
             batches,
+            memory,
         })
     }
 
@@ -151,7 +159,7 @@ impl Server {
                 }
             };
 
-            let Some(conn_slot) = self.connections.try_claim() else {
+            let Some(conn_slot) = self.connections.try_claim(1) else {
                 drop(stream);
                 continue;
             };
@@ -159,12 +167,13 @@ impl Server {
             let config = Arc::clone(&self.config);
             let registry = Arc::clone(&self.registry);
             let batches = Arc::clone(&self.batches);
+            let memory = Arc::clone(&self.memory);
 
             let _ = thread::Builder::new()
                 .name("rusty-gym-conn".to_string())
                 .spawn(move || {
                     let _conn_slot = conn_slot;
-                    serve_connection(stream, &config, &registry, &batches);
+                    serve_connection(stream, &config, &registry, &batches, &memory);
                 });
         }
     }
@@ -243,7 +252,8 @@ fn serve_connection(
     stream: TcpStream,
     config: &ServerConfig,
     registry: &Registry,
-    batches: &Arc<Slots>,
+    batches: &Arc<Budget>,
+    memory: &Arc<Budget>,
 ) {
     if enable_keepalive(&stream).is_err() {
         return;
@@ -251,7 +261,7 @@ fn serve_connection(
     let Ok(mut conn) = Connection::new(stream, config.timeout) else {
         return;
     };
-    let Err(ending) = serve_batch(&mut conn, config, registry, batches);
+    let Err(ending) = serve_batch(&mut conn, config, registry, batches, memory);
     if let Ending::Refused(refusal) = ending {
         let mut wire_out = Vec::new();
         encode_failed(&refusal, &mut wire_out);
@@ -260,11 +270,19 @@ fn serve_connection(
     }
 }
 
+fn batch_memory_needed(prepared: &dyn PreparedBatch, shape: &BatchShape) -> u64 {
+    let buffers = (shape.largest_request() as u64)
+        .saturating_add(shape.action_buffer_bytes() as u64)
+        .saturating_add((HEADER_LEN as u64).saturating_add(shape.largest_reply() as u64));
+    prepared.memory(shape.env_count()).saturating_add(buffers)
+}
+
 fn serve_batch(
     conn: &mut Connection,
     config: &ServerConfig,
     registry: &Registry,
-    batches: &Arc<Slots>,
+    batches: &Arc<Budget>,
+    memory: &Arc<Budget>,
 ) -> Result<Infallible, Ending> {
     let open_deadline = conn.deadline();
     let mut open_body = Vec::new();
@@ -322,8 +340,18 @@ fn serve_batch(
 
     let prepared = registry.prepare_named(&req.name, &req.settings)?;
     let shape = check_limits(&*prepared, req.count, config)?;
+    let needed = batch_memory_needed(&*prepared, &shape);
+    if needed > config.max_memory {
+        return Err(Ending::refused(
+            RefusalCode::BatchTooLarge,
+            format!(
+                "batch needs {needed} bytes, above the {} byte limit of this server; request fewer environments",
+                config.max_memory
+            ),
+        ));
+    }
 
-    let Some(_batch_slot) = batches.try_claim() else {
+    let Some(_batch_slot) = batches.try_claim(1) else {
         return Err(Ending::refused(
             RefusalCode::ServerFull,
             format!(
@@ -332,12 +360,17 @@ fn serve_batch(
             ),
         ));
     };
-    // Everything whose size depends on the batch is declared after `_batch_slot`, so that its
-    // memory is freed before the place is given back, including while unwinding from a panic.
+    let Some(_memory_guard) = memory.try_claim(needed) else {
+        return Err(Ending::refused(
+            RefusalCode::ServerFull,
+            "server does not have enough free memory for this batch; try again later or request fewer environments",
+        ));
+    };
+    // Everything whose size depends on the batch is declared after `_batch_slot` and
+    // `_memory_guard`, so that its memory is freed before the memory and the place are given back,
+    // including while unwinding from a panic.
     let desc = prepared.env_description().clone();
     let mut batch = prepared.build(req.count, req.autoreset)?;
-    let mut wire_in = Vec::new();
-    let mut wire_out = Vec::new();
 
     let opened = OpenedReply {
         env_version: desc.version,
@@ -345,9 +378,14 @@ fn serve_batch(
         action_space: batch.action_space().clone(),
         settings: desc.settings,
     };
-    encode_opened(&opened, &mut wire_out)?;
-    conn.send(&wire_out)?;
+    {
+        let mut opened_out = Vec::new();
+        encode_opened(&opened, &mut opened_out)?;
+        conn.send(&opened_out)?;
+    }
 
+    let mut wire_in = Vec::with_capacity(shape.largest_request());
+    let mut wire_out = Vec::with_capacity(HEADER_LEN + shape.largest_reply());
     let mut actions = ActionBuffer::new(&shape);
     loop {
         conn.wait_for_message()?;
@@ -405,9 +443,9 @@ mod tests {
     use crate::remote::{
         client::{RemoteBatch, RemoteConfig, list_environments},
         protocol::{
-            ANY_KIND, HEADER_LEN, MAX_OPEN_MESSAGE, OpenRequest, StepBuffers, VERSION,
-            decode_failed, decode_listing, decode_observations, decode_opened, decode_stepped,
-            encode_list, encode_open, encode_reset, encode_step,
+            ANY_KIND, MAX_OPEN_MESSAGE, OpenRequest, StepBuffers, VERSION, decode_failed,
+            decode_listing, decode_observations, decode_opened, decode_stepped, encode_list,
+            encode_open, encode_reset, encode_step,
         },
     };
     use crate::settings;
@@ -893,6 +931,7 @@ mod tests {
                 max_envs_per_batch: 4,
                 max_message_len: 120,
                 timeout: TEST_TIMEOUT,
+                ..ServerConfig::default()
             },
             registry,
         );
@@ -1146,11 +1185,32 @@ mod tests {
     fn test_panic_ends_only_its_own_batch() {
         let mut registry = Registry::with_builtins();
         registry.add::<PanickingConfig>().unwrap();
+
+        let cartpole_prepared = registry.prepare_named("CartPole", &[]).unwrap();
+        let cartpole_shape = BatchShape::for_spaces(
+            2,
+            cartpole_prepared.observation_space(),
+            cartpole_prepared.action_space(),
+        )
+        .unwrap();
+        let cartpole_needed = batch_memory_needed(&*cartpole_prepared, &cartpole_shape);
+
+        let panicking_prepared = registry.prepare_named("Panicking", &[]).unwrap();
+        let panicking_shape = BatchShape::for_spaces(
+            1,
+            panicking_prepared.observation_space(),
+            panicking_prepared.action_space(),
+        )
+        .unwrap();
+        let panicking_needed = batch_memory_needed(&*panicking_prepared, &panicking_shape);
+        assert!(panicking_needed > 0 && cartpole_needed >= panicking_needed);
+
         let addr = start_server_with(
             ServerConfig {
                 address: "127.0.0.1:0".to_string(),
                 max_batches: 2,
                 max_connections: 2,
+                max_memory: cartpole_needed * 2,
                 timeout: TEST_TIMEOUT,
                 ..ServerConfig::default()
             },
@@ -1778,5 +1838,161 @@ mod tests {
             "connection stayed open too long: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn test_memory_limit_is_enforced() {
+        const COUNT: usize = 4;
+
+        let registry = Registry::with_builtins();
+        let prepared = registry.prepare_named("CartPole", &[]).unwrap();
+        let shape =
+            BatchShape::for_spaces(COUNT, prepared.observation_space(), prepared.action_space())
+                .unwrap();
+        let needed = batch_memory_needed(&*prepared, &shape);
+        assert!(needed > 0);
+
+        // Exact limit opens the batch.
+        let exact_addr = start_server(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            max_memory: needed,
+            timeout: TEST_TIMEOUT,
+            ..ServerConfig::default()
+        });
+        let mut exact = connect_remote_cartpole(exact_addr, COUNT).unwrap();
+        assert!(exact.reset(Some(1)).is_ok());
+        drop(exact);
+
+        // One byte less is refused with BatchTooLarge naming both numbers.
+        let tight_addr = start_server(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            max_memory: needed - 1,
+            timeout: TEST_TIMEOUT,
+            ..ServerConfig::default()
+        });
+        let err = connect_remote_cartpole(tight_addr, COUNT).err().unwrap();
+        match err {
+            ConnectionError::Refused { code, message } => {
+                assert_eq!(code, RefusalCode::BatchTooLarge);
+                assert!(message.contains(&needed.to_string()), "{message}");
+                assert!(message.contains(&(needed - 1).to_string()), "{message}");
+            }
+            other => panic!("expected BatchTooLarge refusal, got {other:?}"),
+        }
+
+        // Room for one batch plus almost a second: second is refused with ServerFull while the
+        // first still steps, then opens once the first closes.
+        let shared_addr = start_server(ServerConfig {
+            address: "127.0.0.1:0".to_string(),
+            max_batches: 4,
+            max_connections: 4,
+            max_memory: 2 * needed - 1,
+            timeout: TEST_TIMEOUT,
+            ..ServerConfig::default()
+        });
+        let mut first = connect_remote_cartpole(shared_addr, COUNT).unwrap();
+        assert!(first.reset(Some(2)).is_ok());
+
+        let second_err = connect_remote_cartpole(shared_addr, COUNT).err().unwrap();
+        assert!(matches!(
+            second_err,
+            ConnectionError::Refused {
+                code: RefusalCode::ServerFull,
+                ..
+            }
+        ));
+        assert!(first.step(Actions::Discrete(&[0; COUNT])).is_ok());
+
+        drop(first);
+        let mut replacement =
+            retry_until(TEST_TIMEOUT, || connect_remote_cartpole(shared_addr, COUNT));
+        assert!(replacement.reset(Some(3)).is_ok());
+    }
+
+    #[test]
+    fn test_budget_claim_does_not_wrap() {
+        let budget = Arc::new(Budget::new(u64::MAX));
+        let first = budget.try_claim(1).unwrap();
+        assert!(budget.try_claim(u64::MAX).is_none());
+        drop(first);
+        let full = budget.try_claim(u64::MAX).unwrap();
+        assert!(budget.try_claim(1).is_none());
+        drop(full);
+        assert_eq!(budget.in_use.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_message_buffers_are_claimed_and_do_not_grow() {
+        const COUNT: usize = 1;
+
+        let spec = BatchSpec::new(
+            GridWorldConfig {
+                grid_size: (2, 2),
+                start_pos: (0, 0),
+                goal_pos: Some((1, 0)),
+                max_steps: 2,
+                ..Default::default()
+            },
+            COUNT,
+        );
+        let prepared = spec.prepare_in_process(None).unwrap();
+        let mut batch = spec.build().unwrap();
+        let shape =
+            BatchShape::for_spaces(COUNT, batch.observation_space(), batch.action_space()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client_stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        let mut client = Connection::new(client_stream, TEST_TIMEOUT).unwrap();
+        let mut server = Connection::new(server_stream, TEST_TIMEOUT).unwrap();
+
+        let mut wire_in = Vec::with_capacity(shape.largest_request());
+        let mut wire_out = Vec::with_capacity(HEADER_LEN + shape.largest_reply());
+        let mut actions = ActionBuffer::new(&shape);
+        let in_cap = wire_in.capacity();
+        let out_cap = wire_out.capacity();
+        // One discrete action is a `u32`.
+        assert_eq!(
+            batch_memory_needed(&*prepared, &shape),
+            prepared.memory(COUNT) + (in_cap + out_cap + COUNT * size_of::<u32>()) as u64
+        );
+
+        let mut req = Vec::new();
+        encode_reset(Some(7), &mut req);
+        client.send(&req).unwrap();
+        assert_eq!(
+            server
+                .receive(
+                    &[MessageKind::Reset, MessageKind::Step],
+                    Some(&shape),
+                    &mut wire_in
+                )
+                .unwrap(),
+            MessageKind::Reset
+        );
+        let seed = decode_reset(&wire_in).unwrap();
+        encode_observations(batch.reset(seed).unwrap(), &mut wire_out);
+        assert_eq!(wire_in.capacity(), in_cap);
+        assert_eq!(wire_out.capacity(), out_cap);
+
+        // Step straight onto the goal so every environment finishes and produces a full-size reply.
+        encode_step(Actions::Discrete(&[3]), &mut req);
+        client.send(&req).unwrap();
+        assert_eq!(
+            server
+                .receive(
+                    &[MessageKind::Reset, MessageKind::Step],
+                    Some(&shape),
+                    &mut wire_in
+                )
+                .unwrap(),
+            MessageKind::Step
+        );
+        decode_step(&wire_in, &shape, &mut actions).unwrap();
+        let stepped = batch.step(actions.as_actions()).unwrap();
+        assert_eq!(stepped.final_indices.len(), COUNT);
+        encode_stepped(&stepped, &mut wire_out);
+        assert_eq!(wire_in.capacity(), in_cap);
+        assert_eq!(wire_out.capacity(), out_cap);
     }
 }
