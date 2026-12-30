@@ -63,7 +63,7 @@ class Batch:
         count: int,
         *,
         address: str | None = None,     # None runs in-process
-        timeout: float = 30.0,          # seconds, used only with an address
+        timeout: float = 30.0,          # seconds for a whole call, used only with an address
         autoreset: str = "same_step",   # or "next_step"
         **settings,                     # all optional, such as hit_reward for Pong
     ) -> None: ...

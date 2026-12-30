@@ -10,7 +10,7 @@ This design covers the shared interface, a client, a server and the messages bet
 
 It leaves out the following.
 
-- Login and encryption. The server listens only on its own machine unless told otherwise. Anyone who can reach an open server can use it, so open it only on a trusted network or reach it through an SSH tunnel.
+- Login and encryption. The server listens only on its own machine unless told otherwise. Anyone who can reach an open server can use it, so open it only on a trusted network or reach it through an SSH tunnel. Do not open it to the public. [The limits design](server-limits.md) says what a client that means harm can still do.
 - Python. [The bindings](python.md) wrap the Rust interface, so they need no second client.
 - Code sent by a client. A server runs only the environments that its owner compiled into it, and [the environments design](environments.md) explains how to add one.
 - Resuming a batch after a lost connection.
@@ -77,7 +77,8 @@ impl BatchSpec {
 
 pub struct RemoteConfig {
     pub address: String,   // host name or IP address, with a port
-    pub timeout: Duration, // 30 seconds from RemoteConfig::new(address)
+    pub timeout: Duration, // for a whole call, 30 seconds from RemoteConfig::new(address)
+    pub max_message_len: usize, // 64 MiB from RemoteConfig::new(address)
 }
 
 pub enum Location {
@@ -152,11 +153,11 @@ A connection may send `List` as often as it likes before `Open`. [The environmen
 
 Seeds are sent as `u64`. Counts, indices, lengths, discrete actions and discrete observations are `u32`. Real observations, continuous actions and rewards are `f32`, bytes are `u8`, and flags are one byte. Observations travel one part after another. Each setting carries its name and the kind of its value. A value that does not fit its type is an error and is never cut short.
 
-The server can answer any request with `Failed`, which holds a code and a readable message and is always the last message on a connection. The codes are wrong version, unknown environment, invalid setting value, batch too large, server full, invalid request, unknown setting, wrong setting type and wrong environment version. The client reports each one as `ConnectionError::Refused`. On some systems, a client that sends more before it reads the reply may see a lost connection instead. The Rust client never does this.
+The server can answer any request with `Failed`, which holds a code and a readable message and is always the last message on a connection. The codes are wrong version, unknown environment, invalid setting value, batch too large, server full, invalid request, unknown setting, wrong setting type, wrong environment version and idle. The client reports each one as `ConnectionError::Refused`. On some systems, a client that sends more before it reads the reply may see a lost connection instead. The Rust client does this only when its batch was ended for being idle, because it cannot know that before it sends.
 
 `Open` and `List` begin with a fixed marker and a version number, whose layout never changes. `Failed` keeps its layout too, so an older client can read why it was refused. Any other change to the layout of a message raises the version. The server refuses a client with a different version, so the two must be upgraded together. A change to an environment raises that environment's own version instead.
 
-The receiver checks the kind and length of each message before it reserves memory. `Open` and `Failed` may be at most 64 KiB, `Listing` 1 MiB and `Opened` 16 MiB. Inside them, the numbers of parts, dimensions, settings and list items, the lengths of names and texts, and the depth of lists all have limits. Both sides know the largest valid size of every other message from the count and the spaces, and a client refuses a batch whose messages could pass 1 GiB. Flags, indices and discrete values are checked before use.
+The receiver checks the kind and length of each message, and then makes room for it as it arrives. `Open` and `Failed` may be at most 64 KiB, `Listing` 1 MiB and `Opened` 16 MiB. Inside them, the numbers of parts, dimensions, settings, list items and values in all settings together, the lengths of names and texts, and the depth of lists all have limits. Both sides know the largest valid size of every other message from the count and the spaces, and a client refuses a batch whose messages could pass its own limit, which is 64 MiB unless a Rust caller changes it. Flags, indices and discrete values are checked before use.
 
 Each message is built in one buffer, and both ends turn on `TCP_NODELAY`. Without this, a message sent in two parts took 86 ms for each exchange in a test, compared with 38 µs. A message of up to 1 MiB is sent with one write. Longer ones take several, because Windows accepts a write of any size at once and the time limit would never apply.
 
@@ -164,7 +165,7 @@ The format is written by hand and adds no dependency. The main alternative is gR
 
 ## Server behaviour
 
-Each connection has its own thread and holds one batch. A trainer that wants two batches opens two connections. Nothing is shared between connections except the counts of connections and open batches. A panic in one batch ends only that connection, and the client sees a lost connection, whereas an in-process caller would see the panic itself. A guard gives back the place in both counts and also runs during a panic, so a failed batch does not use one up for good. This relies on the default panic setting, which unwinds the thread. If the system cannot start another thread, the server closes the new connection and carries on.
+Each connection has its own thread and holds one batch. A trainer that wants two batches opens two connections. Nothing is shared between connections except the counts of connections, open batches and memory in use. A panic in one batch ends only that connection, and the client sees a lost connection, whereas an in-process caller would see the panic itself. A guard gives back what a connection holds of each count and also runs during a panic, so a failed batch does not use anything up for good. This relies on the default panic setting, which unwinds the thread. If the system cannot start another thread, the server closes the new connection and carries on.
 
 Threads suit this work because each client keeps its thread busy computing. In the measurements below, total throughput was still rising at 16 clients. An asynchronous server would suit thousands of mostly idle clients, which is not the expected use.
 
@@ -173,21 +174,23 @@ Threads suit this work because each client keeps its thread busy computing. In t
 | Setting | Default | Reason |
 |---|---|---|
 | Address | `127.0.0.1:7450` | Closed to other machines until the user opens it |
-| Open batches | 64 | Limits memory. The next client is refused with a message |
+| Open batches | 64 | Limits threads that compute. The next client is refused with a message |
+| Memory of all batches | 4 GiB | Stops many large batches from filling the machine. A batch that does not fit is refused with a message |
 | Connections | 128 | Limits threads, including clients that have not sent `Open`. Any more are closed at once |
-| Environments per batch | 65,536 | Limits the memory one client can claim |
+| Environments per batch | 65,536 | Limits the work and memory of one batch |
 | Largest message | 64 MiB | Limits memory for environments with large observations or many action values |
 | Time limit | 30 seconds | Frees connections that stall |
+| Idle limit | 1 hour | Frees batches whose client has forgotten them |
 
-The limits on environments and message size apply only to the server, so a very large batch can work in-process and be refused remotely. The server builds one environment to learn its spaces, and checks the limits before it builds the rest. These limits do not cover what an environment stores for itself. Clients choose the settings, so an environment has to limit any setting that decides how much memory it takes, as MiniGrid limits its size.
+The limits on environments and message size apply only to the server, so a very large batch can work in-process and be refused remotely. The server builds one environment to learn its spaces and its size, and checks the limits before it builds the rest. Clients choose the settings, so an environment still has to limit any setting that decides how much memory it takes, as MiniGrid limits its size. [The limits design](server-limits.md) explains how the memory of a batch is worked out, and why an idle batch ends.
 
 ## Stalled and lost connections
 
-Every time limit covers a whole message, and `Server::bind` rejects a limit of zero. On the client, a limit of zero times out at once. A limit on each read would not be enough, because a sender that delivers one byte at a time would never reach it.
+Every time limit covers at least a whole message, and `Server::bind` rejects a limit of zero. On the client, a limit of zero times out at once. A limit on each read would not be enough, because a sender that delivers one byte at a time would never reach it.
 
-- The client applies its limit to connecting, sending a request and receiving the reply. Looking up a host name uses the operating system's own limit.
-- The server applies its limit to receiving `Open`, to sending each reply, and to receiving the rest of a request once its first byte has arrived.
-- The server waits without a limit for the first byte of the next request, because a trainer may spend minutes learning between steps.
+- The client applies its limit to each call as a whole, which is connecting, sending a request and receiving the reply. Looking up a host name uses the operating system's own limit.
+- The server applies one limit to everything before a complete `Open`, including any `List`. After that it applies the limit to sending each reply, and to receiving the rest of a request once its first byte has arrived.
+- The server waits up to an hour for the first byte of the next request, because a trainer may spend minutes learning between steps. `idle_timeout` changes this or turns it off.
 
 If the client process ends, its operating system closes the connection and the server frees the batch. If the whole machine or its network vanishes, nothing closes the connection. The server therefore turns on TCP keepalive, which sends a probe after 60 quiet seconds and then every 10 seconds. On Linux, with its default of nine unanswered probes, the batch is freed after about two and a half minutes. Stable Rust has no keepalive setting in its standard library, so this needs the `socket2` crate.
 
@@ -218,7 +221,7 @@ One set of tests runs against both `BatchEnv` and `RemoteBatch`, and checks that
 - A connection lost during a step, a late reply, and the same error on later calls
 - A client that stalls partway through a message, and one that sends it a byte at a time
 - A version mismatch, and messages that are cut short, too long or contain invalid values
-- Each server limit, including a place becoming free after a batch closes or panics
+- Each server limit, including a place and its memory becoming free after a batch closes, panics or is idle for too long
 - A panic in one batch while another carries on
 
 ## Room for later changes
