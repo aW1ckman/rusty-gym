@@ -841,14 +841,13 @@ mod tests {
             let mut remaining = HEADER_LEN + COUNT * ACTION_WIDTH * 4;
             let mut chunk = vec![0u8; 1024 * 1024];
             while remaining > 0 {
-                let to_read = remaining.min(chunk.len());
-                match raw.read(&mut chunk[..to_read]) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => {
-                        remaining -= n;
-                        thread::sleep(Duration::from_millis(12));
-                    }
+                // Whole pieces, because the system may hand over many small ones and each one waits.
+                let len = remaining.min(chunk.len());
+                if raw.read_exact(&mut chunk[..len]).is_err() {
+                    return;
                 }
+                remaining -= len;
+                thread::sleep(Duration::from_millis(12));
             }
             thread::sleep(Duration::from_millis(350));
 

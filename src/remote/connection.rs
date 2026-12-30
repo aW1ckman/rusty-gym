@@ -12,6 +12,8 @@ use crate::remote::protocol::{BatchShape, HEADER_LEN, Header, MessageError, Mess
 const MAX_WRITE_LEN: usize = 1024 * 1024;
 // First piece read when a receive buffer has to grow, so a large header alone cannot reserve more.
 const INITIAL_READ_LEN: usize = 1024 * 1024;
+// Systems differ in the longest timeout that a socket takes. Longer limits wait several times.
+const MAX_SOCKET_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Deadline derived from a timeout, treating overflows as no limit.
 pub(super) enum Deadline {
@@ -43,6 +45,22 @@ impl Deadline {
             }
         }
     }
+
+    /// Returns how long one socket call may wait, which can be shorter than the time remaining.
+    /// Fails with [`ConnectionError::TimedOut`] once no time is left.
+    fn socket_timeout(&self) -> Result<Option<Duration>, ConnectionError> {
+        Ok(self.remaining()?.map(|left| left.min(MAX_SOCKET_WAIT)))
+    }
+}
+
+/// Returns whether to look at the deadline and try again after `err`.
+/// The system reports a connection that keepalive gave up on as timed out too. Trying again then
+/// finds the connection closed, whereas only the deadline can say that time has run out.
+fn is_temporary(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 /// Converts a socket I/O error into a [`ConnectionError`].
@@ -101,15 +119,15 @@ impl Connection {
         }
         let mut written = 0;
         while written < message.len() {
-            let remaining = deadline.remaining()?;
+            let timeout = deadline.socket_timeout()?;
             self.stream
-                .set_write_timeout(remaining)
+                .set_write_timeout(timeout)
                 .map_err(map_io_error)?;
             let end = message.len().min(written + MAX_WRITE_LEN);
             match self.stream.write(&message[written..end]) {
                 Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::WriteZero)),
                 Ok(n) => written += n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if is_temporary(&err) => continue,
                 Err(err) => return Err(map_io_error(err)),
             }
         }
@@ -130,14 +148,14 @@ impl Connection {
         };
         let mut byte = [0u8; 1];
         loop {
-            let remaining = deadline.remaining()?;
+            let timeout = deadline.socket_timeout()?;
             self.stream
-                .set_read_timeout(remaining)
+                .set_read_timeout(timeout)
                 .map_err(map_io_error)?;
             match self.stream.peek(&mut byte) {
                 Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::UnexpectedEof)),
                 Ok(_) => return Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if is_temporary(&err) => continue,
                 Err(err) => return Err(map_io_error(err)),
             }
         }
@@ -189,12 +207,13 @@ impl Connection {
             self.read_exact_deadline(body, deadline)
                 .map_err(ReceiveError::Connection)?;
         } else {
-            body.clear();
+            // Room that an earlier message has already taken costs nothing to fill.
+            let first = INITIAL_READ_LEN.max(body.capacity());
             let mut read = 0;
             while read < header.len {
-                let piece = if read == 0 { INITIAL_READ_LEN } else { read };
+                let piece = if read == 0 { first } else { read };
                 let target = header.len.min(read.saturating_add(piece));
-                body.reserve_exact(target - body.len());
+                body.reserve_exact(target.saturating_sub(body.len()));
                 body.resize(target, 0);
                 self.read_exact_deadline(&mut body[read..target], deadline)
                     .map_err(ReceiveError::Connection)?;
@@ -211,14 +230,14 @@ impl Connection {
         deadline: &Deadline,
     ) -> Result<(), ConnectionError> {
         while !buf.is_empty() {
-            let remaining = deadline.remaining()?;
+            let timeout = deadline.socket_timeout()?;
             self.stream
-                .set_read_timeout(remaining)
+                .set_read_timeout(timeout)
                 .map_err(map_io_error)?;
             match self.stream.read(buf) {
                 Ok(0) => return Err(ConnectionError::Lost(io::ErrorKind::UnexpectedEof)),
                 Ok(n) => buf = &mut buf[n..],
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if is_temporary(&err) => continue,
                 Err(err) => return Err(map_io_error(err)),
             }
         }
@@ -246,6 +265,15 @@ mod tests {
         assert!(!near.nodelay().unwrap());
         let conn = Connection::new(near, Duration::from_secs(5)).unwrap();
         assert!(conn.stream.nodelay().unwrap());
+    }
+
+    #[test]
+    fn test_long_limits_are_waited_for_in_parts() {
+        let year = Deadline::from_timeout(Duration::from_secs(365 * 24 * 60 * 60));
+        assert_eq!(year.socket_timeout(), Ok(Some(MAX_SOCKET_WAIT)));
+        let short = Deadline::from_timeout(Duration::from_secs(60));
+        assert!(short.socket_timeout().unwrap().unwrap() <= Duration::from_secs(60));
+        assert_eq!(Deadline::None.socket_timeout(), Ok(None));
     }
 
     #[test]

@@ -204,12 +204,9 @@ impl fmt::Display for ConnectionError {
             }
             ConnectionError::Refused { message, .. } => {
                 if message.is_empty() {
-                    write!(
-                        f,
-                        "server refused the request; check the request and open a new batch"
-                    )
+                    write!(f, "request refused; check the request and open a new batch")
                 } else {
-                    write!(f, "server refused the request: {message}")
+                    write!(f, "request refused: {message}")
                 }
             }
             ConnectionError::InvalidReply => {

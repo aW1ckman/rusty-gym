@@ -380,13 +380,13 @@ fn serve_batch(
     let desc = prepared.env_description().clone();
     let mut batch = prepared.build(req.count, req.autoreset)?;
 
-    let opened = OpenedReply {
-        env_version: desc.version,
-        observation_space: batch.observation_space().clone(),
-        action_space: batch.action_space().clone(),
-        settings: desc.settings,
-    };
     {
+        let opened = OpenedReply {
+            env_version: desc.version,
+            observation_space: batch.observation_space().clone(),
+            action_space: batch.action_space().clone(),
+            settings: desc.settings,
+        };
         let mut opened_out = Vec::new();
         encode_opened(&opened, &mut opened_out)?;
         conn.send(&opened_out)?;
@@ -1861,21 +1861,33 @@ mod tests {
     }
 
     #[test]
-    fn test_idle_batch_frees_place_while_first_stays_connected() {
+    fn test_idle_batch_gives_back_its_place_and_memory_while_connected() {
         const IDLE_LIMIT: Duration = Duration::from_secs(1);
-        let addr = start_server(ServerConfig {
-            address: "127.0.0.1:0".to_string(),
-            max_batches: 1,
-            max_connections: 4,
-            timeout: TEST_TIMEOUT,
-            idle_timeout: Some(IDLE_LIMIT),
-            ..ServerConfig::default()
-        });
+        let prepared = Registry::with_builtins()
+            .prepare_named("CartPole", &[])
+            .unwrap();
+        let shape =
+            BatchShape::for_spaces(2, prepared.observation_space(), prepared.action_space())
+                .unwrap();
+        let needed = batch_memory_needed(&*prepared, &shape);
 
-        let first = connect_remote_cartpole(addr, 2).unwrap();
-        let mut second = retry_until(TEST_TIMEOUT, || connect_remote_cartpole(addr, 2));
-        assert!(second.reset(Some(1)).is_ok());
-        drop(first);
+        // Room for one batch, first by the number of batches and then by their memory.
+        for (max_batches, max_memory) in [(1, needed * 2), (2, needed)] {
+            let addr = start_server(ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                max_batches,
+                max_memory,
+                max_connections: 4,
+                timeout: TEST_TIMEOUT,
+                idle_timeout: Some(IDLE_LIMIT),
+                ..ServerConfig::default()
+            });
+            let first = connect_remote_cartpole(addr, 2).unwrap();
+            assert!(connect_remote_cartpole(addr, 2).is_err());
+            let mut second = retry_until(TEST_TIMEOUT, || connect_remote_cartpole(addr, 2));
+            assert!(second.reset(Some(1)).is_ok());
+            drop(first);
+        }
     }
 
     #[test]
@@ -1902,7 +1914,7 @@ mod tests {
 
     #[test]
     fn test_repeated_list_closes_at_open_deadline() {
-        const TIMEOUT: Duration = Duration::from_millis(400);
+        const TIMEOUT: Duration = Duration::from_secs(1);
         let addr = start_server(ServerConfig {
             address: "127.0.0.1:0".to_string(),
             timeout: TIMEOUT,
@@ -1948,13 +1960,13 @@ mod tests {
                 other => panic!("expected Listing or closed connection, got {other:?}"),
             }
             assert!(
-                start.elapsed() < Duration::from_secs(2),
+                start.elapsed() < Duration::from_secs(4),
                 "server never closed a connection repeating List"
             );
         }
         assert!(listings >= 1, "expected at least one Listing before close");
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < Duration::from_secs(4),
             "connection stayed open too long: {:?}",
             start.elapsed()
         );

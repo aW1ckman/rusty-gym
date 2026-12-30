@@ -25,8 +25,9 @@ flowchart TD
     claim["Claim a place and the memory<br/>before building the batch"]
     ready["Waiting for a request<br/>idle limit"]
     work["Receive, step and reply<br/>existing time limits"]
+    freed["Give back the memory<br/>and the place"]
     refused["Send Failed with a reason"]
-    closed["Close, then give back<br/>the memory and the place"]
+    closed["Close the connection"]
 
     accept --> opening
     opening -->|"Open"| claim
@@ -35,8 +36,10 @@ flowchart TD
     claim -->|"no room"| refused
     ready -->|"request"| work
     work --> ready
-    ready -->|"idle too long"| refused
-    ready -->|"client leaves"| closed
+    ready -->|"idle too long"| freed
+    ready -->|"client leaves"| freed
+    freed -->|"idle"| refused
+    freed -->|"client left"| closed
     refused --> closed
 ```
 
@@ -56,6 +59,8 @@ The first three follow from the spaces and the count. For the last, `Environment
 This sum gives 267 MB for the worst MiniGrid batch and 15 MB for 65,536 CartPoles. Both match what the server was measured to use. When 64 clients asked for that MiniGrid batch at once, 15 were opened, the server used 4.0 GB, and the rest were refused.
 
 The buffers for requests and replies are made at their full size when the batch opens. A buffer that grew as needed could end up at almost twice the size claimed.
+
+The sum leaves out what each connection uses whatever its batch, such as its thread, the description of the environment and the message being opened. That is normally well under a megabyte. An environment with very many bounds or labels needs more, but its owner decides those and not a client.
 
 A batch that could never fit is refused as too large, and one that does not fit at the moment as server full.
 
@@ -114,4 +119,4 @@ The tests cover the following.
 - An idle batch ends with the right code and gives back its place and memory. A batch that keeps stepping past the limit does not end.
 - A client that repeats `List` is closed at the time limit.
 - A fake server sends a header for a large body and then nothing, and the client's buffer stays small.
-- A fake server spreads one reply over more than the time limit, after a slow send, and the call ends on time.
+- A fake server reads slowly and then replies late, each within the time limit but not both, and the call times out.

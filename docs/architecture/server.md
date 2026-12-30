@@ -53,10 +53,10 @@ flowchart LR
 | `SettingError` | `src/envs/setting.rs` | Says which setting is wrong and what it must be |
 | `Location`, `OpenError`, `open`, `environments` | `src/open.rs` | Choose between in-process and remote |
 | Messages | `src/remote/protocol/` | Turn messages into bytes and back, private to the crate |
-| `RemoteConfig` | `src/remote/client.rs` | Server address and time limit |
+| `RemoteConfig` | `src/remote/client.rs` | Server address, time limit and largest message |
 | `RemoteBatch` | `src/remote/client.rs` | Implements `Batch` over a connection, private to the crate |
 | `Server`, `ServerConfig` | `src/remote/server.rs` | Accepts connections and runs one batch for each |
-| Server binary | `src/main.rs` | Reads the address and starts `Server` |
+| Server binary | `src/main.rs` | Reads the address and options, and starts `Server` |
 
 ## Shared interface
 
@@ -96,7 +96,7 @@ The interface sits at the batch and not at `Environment`, because a call for one
 
 The cost to in-process callers is that `reset` returns a `Result`, and that `BatchError` has a connection case they never meet.
 
-`Server::bind(config, registry)` opens the port and offers the environments in the registry, `local_addr` reports the address in use, and `run` serves until the process ends. The server program takes an address as its only argument, and prints a warning if other machines can reach it.
+`Server::bind(config, registry)` opens the port and offers the environments in the registry, `local_addr` reports the address in use, and `run` serves until the process ends. The server program takes an address and [options for two of its limits](server-limits.md#options-of-the-server-program), and prints a warning if other machines can reach it.
 
 ## Errors
 
