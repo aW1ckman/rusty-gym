@@ -7,7 +7,7 @@ license = "(MIT OR Apache-2.0) AND Apache-2.0"
 description = "Reinforcement learning environments, stepped in large batches in-process or on a server"
 repository = "https://github.com/aW1ckman/rusty-gym"
 readme = "README.md"
-keywords = ["reinforcement-learning", "environment", "simulation", "gym", "server"]
+keywords = ["reinforcement", "rl", "gym", "environment", "simulation"]
 categories = ["science", "simulation"]
 # What users need to build the library, the server and the example.
 include = ["/src", "/examples/maze.rs", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
