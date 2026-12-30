@@ -28,12 +28,20 @@ use crate::remote::{
         encode_failed, encode_listing, encode_logged_in, encode_observations, encode_opened,
         encode_stepped,
     },
+    tls::ServerTls,
     users::{User, Users},
 };
 
 // Strangers may hold a connection for this long, so it is shorter than the usual time limit.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Paths to a server's PEM certificate chain and matching private key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateFiles {
+    pub chain: PathBuf,
+    pub key: PathBuf,
+}
 
 /// Settings and resource limits for a [`Server`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +55,7 @@ pub struct ServerConfig {
     pub timeout: Duration,
     pub idle_timeout: Option<Duration>,
     pub users: Option<PathBuf>,
+    pub certificate: Option<CertificateFiles>,
 }
 
 impl Default for ServerConfig {
@@ -61,6 +70,7 @@ impl Default for ServerConfig {
             timeout: Duration::from_secs(30),
             idle_timeout: Some(Duration::from_secs(3600)),
             users: None,
+            certificate: None,
         }
     }
 }
@@ -114,12 +124,15 @@ impl Drop for BudgetGuard {
     }
 }
 
-/// Who may use the server. Without a list of users, everyone who can reach it may.
+/// Who may use the server and how connections are encrypted. Without a list of users, everyone
+/// who can reach it may.
 #[derive(Clone)]
 struct Access {
     users: Option<Arc<Users>>,
+    tls: Option<Arc<ServerTls>>,
     login_timeout: Duration,
-    /// How often the list is read again, and an idle connection looks whether its user is gone.
+    /// How often the users list and certificate are read again, and an idle connection looks
+    /// whether its user is gone.
     refresh_interval: Duration,
 }
 
@@ -138,10 +151,10 @@ impl Server {
     /// Binds a server to `config.address` serving the environments in `registry`, without
     /// starting to accept connections.
     /// Fails with [`io::ErrorKind::InvalidInput`] if `config.timeout` is zero,
-    /// `config.idle_timeout` is `Some` of zero, the users file is invalid, or `config.users` is
-    /// set on a non-loopback address without encryption. Fails with
-    /// [`io::ErrorKind::Unsupported`] if `config.users` is set without the `tls` feature, or with
-    /// any I/O error from reading the users file or binding the TCP listener.
+    /// `config.idle_timeout` is `Some` of zero, the users or certificate files are invalid, or
+    /// `config.users` is set on a non-loopback address without `config.certificate`. Fails with
+    /// [`io::ErrorKind::Unsupported`] if `config.users` or `config.certificate` is set without the
+    /// `tls` feature, or with any I/O error from reading those files or binding the TCP listener.
     pub fn bind(config: ServerConfig, registry: Registry) -> io::Result<Self> {
         if config.timeout.is_zero() {
             return Err(io::Error::new(
@@ -165,12 +178,21 @@ impl Server {
             None => None,
         };
 
+        let tls = match &config.certificate {
+            Some(files) => {
+                let tls = ServerTls::load(files.chain.clone(), files.key.clone())
+                    .map_err(|err| io::Error::new(err.io_kind(), err.to_string()))?;
+                Some(Arc::new(tls))
+            }
+            None => None,
+        };
+
         let listener = TcpListener::bind(&config.address)?;
 
-        if users.is_some() && !is_loopback(listener.local_addr()?.ip()) {
+        if users.is_some() && tls.is_none() && !is_loopback(listener.local_addr()?.ip()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "server with users cannot bind to a non-loopback address without encryption; bind to a loopback address such as 127.0.0.1:7450",
+                "server with users cannot bind to a non-loopback address without a certificate; configure ServerConfig::certificate, or bind to a loopback address such as 127.0.0.1:7450",
             ));
         }
 
@@ -187,6 +209,7 @@ impl Server {
             memory,
             access: Access {
                 users,
+                tls,
                 login_timeout: LOGIN_TIMEOUT,
                 refresh_interval: REFRESH_INTERVAL,
             },
@@ -200,20 +223,28 @@ impl Server {
     }
 
     /// Accepts connections indefinitely, serving one batch per connection on its own thread.
-    /// Panics if there is a list of users and the thread that reads it again cannot start.
+    /// Panics if there is a list of users or a certificate and the thread that watches them cannot
+    /// start.
     pub fn run(self) -> ! {
-        if let Some(users) = self.access.users.clone() {
+        if self.access.users.is_some() || self.access.tls.is_some() {
+            let users = self.access.users.clone();
+            let tls = self.access.tls.clone();
             let interval = self.access.refresh_interval;
-            // Without this thread, nobody's access could be withdrawn.
+            // Without this thread, neither withdrawn access nor renewed certificates take effect.
             thread::Builder::new()
-                .name("rusty-gym-users".to_string())
+                .name("rusty-gym-refresh".to_string())
                 .spawn(move || {
                     loop {
                         thread::sleep(interval);
-                        users.refresh();
+                        if let Some(users) = &users {
+                            users.refresh();
+                        }
+                        if let Some(tls) = &tls {
+                            tls.refresh();
+                        }
                     }
                 })
-                .expect("the system can start a thread to watch the list of users");
+                .expect("the system can start a thread to watch users and certificates");
         }
 
         loop {
@@ -337,6 +368,7 @@ fn serve_connection(
         encode_failed(&refusal, &mut wire_out);
         // The connection closes next, whether or not the client gets this.
         let _ = conn.send(&wire_out);
+        conn.finish_refusal();
     }
 }
 
@@ -347,16 +379,29 @@ fn batch_memory_needed(prepared: &dyn PreparedBatch, shape: &BatchShape) -> u64 
     prepared.memory(shape.env_count()).saturating_add(buffers)
 }
 
-/// Waits for a valid `Login` if the server has a list of users, and returns the user.
+/// Runs the TLS handshake and waits for a valid `Login` when configured, sharing one time limit.
 fn log_in(
     conn: &mut Connection,
     config: &ServerConfig,
     access: &Access,
 ) -> Result<Option<Arc<User>>, Ending> {
+    if access.tls.is_none() && access.users.is_none() {
+        return Ok(None);
+    }
+    let deadline = Deadline::from_timeout(config.timeout.min(access.login_timeout));
+    if let Some(tls) = &access.tls {
+        let session = tls.new_session().map_err(|_| Ending::Disconnected)?;
+        match conn.handshake_by(session, &deadline) {
+            Ok(()) => {}
+            Err(ConnectionError::Insecure { message }) => {
+                return Err(Ending::refused(RefusalCode::InvalidRequest, message));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
     let Some(users) = &access.users else {
         return Ok(None);
     };
-    let deadline = Deadline::from_timeout(config.timeout.min(access.login_timeout));
     let allowed = [MessageKind::Login, MessageKind::List, MessageKind::Open];
     let mut body = Vec::new();
     if conn.receive_by(&allowed, None, &mut body, &deadline)? != MessageKind::Login {
@@ -2325,6 +2370,26 @@ mod tests {
         assert!(err.to_string().contains("--features tls"), "{err}");
     }
 
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn test_certificate_config_requires_tls_feature() {
+        let err = Server::bind(
+            ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                certificate: Some(CertificateFiles {
+                    chain: PathBuf::from("server.pem"),
+                    key: PathBuf::from("server.key"),
+                }),
+                ..ServerConfig::default()
+            },
+            Registry::with_builtins(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("--features tls"), "{err}");
+    }
+
     #[cfg(feature = "tls")]
     mod login_tests {
         use std::{
@@ -2912,6 +2977,846 @@ mod tests {
             alice_new.reset(Some(3)).unwrap();
             alice_new.step(Actions::Discrete(&[0, 1])).unwrap();
             bob.step(Actions::Discrete(&[0, 1])).unwrap();
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    mod tls_tests {
+        use std::{
+            fs,
+            io::Read,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        use super::*;
+        use crate::remote::{
+            client::Tls, protocol::encode_login, tls::ClientTls, users::add_users,
+        };
+
+        struct TempDir {
+            path: PathBuf,
+        }
+
+        impl TempDir {
+            fn new() -> Self {
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "rusty-gym-server-tls-test-{}-{id}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&path).unwrap();
+                TempDir { path }
+            }
+
+            fn file(&self, name: &str) -> PathBuf {
+                self.path.join(name)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn fixture(name: &str) -> PathBuf {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/tls")
+                .join(name)
+        }
+
+        fn cert_files(chain: &str, key: &str) -> CertificateFiles {
+            CertificateFiles {
+                chain: fixture(chain),
+                key: fixture(key),
+            }
+        }
+
+        fn start_tls_server(
+            config: ServerConfig,
+            registry: Registry,
+            login_timeout: Duration,
+            refresh_interval: Duration,
+        ) -> SocketAddr {
+            let mut server = Server::bind(config, registry).unwrap();
+            server.access.login_timeout = login_timeout;
+            server.access.refresh_interval = refresh_interval;
+            let addr = server.local_addr().unwrap();
+            thread::spawn(move || server.run());
+            addr
+        }
+
+        fn connect_tls_cartpole(
+            address: String,
+            count: usize,
+            pem: Vec<u8>,
+            token: Option<Token>,
+        ) -> Result<RemoteBatch, ConnectionError> {
+            let spec = BatchSpec::new(CartPoleConfig::default(), count);
+            let remote_spec = spec.prepare_remote().unwrap();
+            let cfg = RemoteConfig {
+                timeout: TEST_TIMEOUT,
+                tls: Tls::Certificate(pem),
+                token,
+                ..RemoteConfig::new(address)
+            };
+            RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg)
+        }
+
+        fn raw_tls_connect(addr: SocketAddr, pem: &[u8]) -> Connection {
+            let stream = TcpStream::connect(addr).unwrap();
+            let mut conn = Connection::new(stream, TEST_TIMEOUT).unwrap();
+            let client_tls = ClientTls::new(&Tls::Certificate(pem.to_vec())).unwrap();
+            let session = client_tls.new_session(&addr.ip().to_string()).unwrap();
+            let deadline = conn.deadline();
+            conn.handshake_by(session, &deadline).unwrap();
+            conn
+        }
+
+        // Environment with wide continuous actions and large byte observations so both Step and
+        // Stepped/Observations exceed several MiB in one call.
+        settings! {
+            struct LargeIoConfig {}
+        }
+
+        struct LargeIoEnv {
+            step: u32,
+        }
+
+        impl LargeIoEnv {
+            const OBS_LEN: usize = 256;
+            const ACTION_DIM: usize = 64;
+        }
+
+        impl EnvConfig for LargeIoConfig {
+            type Env = LargeIoEnv;
+            const NAME: &'static str = "LargeIo";
+            const VERSION: u32 = 1;
+
+            fn build(&self) -> Result<Self::Env, SettingError> {
+                Ok(LargeIoEnv { step: 0 })
+            }
+        }
+
+        impl Environment for LargeIoEnv {
+            type Action = Continuous;
+            type Observation = Array<u8>;
+
+            fn action_space(&self) -> ActionSpace {
+                ActionSpace::Continuous {
+                    low: vec![-1.0; Self::ACTION_DIM],
+                    high: vec![1.0; Self::ACTION_DIM],
+                    labels: vec![],
+                }
+            }
+
+            fn observation_space(&self) -> ObservationSpace {
+                ObservationSpace::single(
+                    "pixels",
+                    Space::Byte {
+                        shape: vec![Self::OBS_LEN],
+                        low: vec![0],
+                        high: vec![255],
+                    },
+                )
+            }
+
+            fn reset_into(&mut self, seed: Option<u64>, obs: &mut [u8]) {
+                self.step = 0;
+                let tag = seed.unwrap_or(0) as u8;
+                for (i, slot) in obs.iter_mut().enumerate() {
+                    *slot = tag.wrapping_add(i as u8);
+                }
+            }
+
+            fn step_into(
+                &mut self,
+                action: &[f32],
+                obs: &mut [u8],
+            ) -> Result<StepOutcome, StepError> {
+                self.step += 1;
+                let sum: f32 = action.iter().sum();
+                let base = (sum.abs() as u32).wrapping_add(self.step) as u8;
+                for (i, slot) in obs.iter_mut().enumerate() {
+                    *slot = base.wrapping_add(i as u8);
+                }
+                Ok(StepOutcome {
+                    reward: sum * 0.01,
+                    terminated: self.step >= 3,
+                    truncated: false,
+                })
+            }
+        }
+
+        #[test]
+        fn test_bind_certificate_validation_and_non_loopback_with_users() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            add_users(&users_path, &["alice".to_string()]).unwrap();
+
+            // Mismatched certificate and key -> InvalidInput.
+            let err = Server::bind(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    certificate: Some(cert_files("server.pem", "renewed.key")),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            // Missing certificate file -> NotFound.
+            let err = Server::bind(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    certificate: Some(CertificateFiles {
+                        chain: dir.file("missing.pem"),
+                        key: fixture("server.key"),
+                    }),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+            // Users on non-loopback without certificate -> InvalidInput naming certificate.
+            let err = Server::bind(
+                ServerConfig {
+                    address: "0.0.0.0:0".to_string(),
+                    users: Some(users_path.clone()),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("certificate"), "{err}");
+
+            // Users on non-loopback WITH certificate -> allowed.
+            let server = Server::bind(
+                ServerConfig {
+                    address: "0.0.0.0:0".to_string(),
+                    users: Some(users_path),
+                    certificate: Some(cert_files("server.pem", "server.key")),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            )
+            .unwrap();
+            assert!(!is_loopback(server.local_addr().unwrap().ip()));
+        }
+
+        #[test]
+        fn test_tls_list_login_and_address_forms() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let token_text = add_users(&users_path, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+            let token = Token::new(&token_text).unwrap();
+            let pem = fs::read(fixture("server.pem")).unwrap();
+
+            let addr = start_tls_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path.clone()),
+                    certificate: Some(cert_files("server.pem", "server.key")),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                LOGIN_TIMEOUT,
+                REFRESH_INTERVAL,
+            );
+
+            // IPv4 and DNS name (`localhost`) both match `server.pem`.
+            for target in [addr.to_string(), format!("localhost:{}", addr.port())] {
+                let cfg = RemoteConfig {
+                    timeout: TEST_TIMEOUT,
+                    tls: Tls::Certificate(pem.clone()),
+                    token: Some(token.clone()),
+                    ..RemoteConfig::new(target.clone())
+                };
+                assert_eq!(
+                    list_environments(&cfg).unwrap(),
+                    Registry::with_builtins().environments()
+                );
+                let mut batch =
+                    connect_tls_cartpole(target, 2, pem.clone(), Some(token.clone())).unwrap();
+                batch.reset(Some(7)).unwrap();
+                batch.step(Actions::Discrete(&[0, 1])).unwrap();
+            }
+
+            // Missing token over TLS still gets LoginRequired.
+            let no_token_err = list_environments(&RemoteConfig {
+                timeout: TEST_TIMEOUT,
+                tls: Tls::Certificate(pem.clone()),
+                ..RemoteConfig::new(addr.to_string())
+            })
+            .unwrap_err();
+            assert!(matches!(
+                no_token_err,
+                ConnectionError::Refused {
+                    code: RefusalCode::LoginRequired,
+                    ..
+                }
+            ));
+
+            // IPv6 loopback in brackets, when IPv6 loopback is available on this machine.
+            if let Ok(v6_server) = Server::bind(
+                ServerConfig {
+                    address: "[::1]:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path),
+                    certificate: Some(cert_files("server.pem", "server.key")),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            ) {
+                let v6_addr = v6_server.local_addr().unwrap();
+                thread::spawn(move || v6_server.run());
+                let bracketed = format!("[::1]:{}", v6_addr.port());
+                let cfg = RemoteConfig {
+                    timeout: TEST_TIMEOUT,
+                    tls: Tls::Certificate(pem),
+                    token: Some(token),
+                    ..RemoteConfig::new(bracketed)
+                };
+                assert_eq!(
+                    list_environments(&cfg).unwrap(),
+                    Registry::with_builtins().environments()
+                );
+            }
+        }
+
+        #[test]
+        fn test_tls_multi_mib_batch_matches_in_process() {
+            // 16_384 * 64 * 4 = 4 MiB Step requests, 16_384 * 256 = 4 MiB Observations/Stepped.
+            const COUNT: usize = 16_384;
+
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let token_text = add_users(&users_path, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+            let pem = fs::read(fixture("server.pem")).unwrap();
+
+            let mut registry = Registry::new();
+            registry.add::<LargeIoConfig>().unwrap();
+
+            let addr = start_tls_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    users: Some(users_path),
+                    certificate: Some(cert_files("server.pem", "server.key")),
+                    ..ServerConfig::default()
+                },
+                registry,
+                LOGIN_TIMEOUT,
+                REFRESH_INTERVAL,
+            );
+
+            let spec = BatchSpec::new(LargeIoConfig {}, COUNT);
+            let mut local = spec.build().unwrap();
+            let remote_spec = spec.prepare_remote().unwrap();
+            let cfg = RemoteConfig {
+                timeout: TEST_TIMEOUT,
+                tls: Tls::Certificate(pem),
+                token: Some(Token::new(&token_text).unwrap()),
+                ..RemoteConfig::new(addr.to_string())
+            };
+            let mut remote =
+                RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg).unwrap();
+
+            assert_eq!(
+                local.reset(Some(42)).unwrap(),
+                remote.reset(Some(42)).unwrap()
+            );
+
+            let actions: Vec<f32> = (0..COUNT * LargeIoEnv::ACTION_DIM)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
+                .collect();
+            for _ in 0..3 {
+                assert_eq!(
+                    local.step(Actions::Continuous(&actions)).unwrap(),
+                    remote.step(Actions::Continuous(&actions)).unwrap()
+                );
+            }
+        }
+
+        #[test]
+        fn test_tls_certificate_renewal_and_half_finished_renewal() {
+            let dir = TempDir::new();
+            let chain_path = dir.file("server.pem");
+            let key_path = dir.file("server.key");
+            fs::copy(fixture("server.pem"), &chain_path).unwrap();
+            fs::copy(fixture("server.key"), &key_path).unwrap();
+
+            let old_pem = fs::read(fixture("server.pem")).unwrap();
+            let new_pem = fs::read(fixture("renewed.pem")).unwrap();
+
+            let addr = start_tls_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    certificate: Some(CertificateFiles {
+                        chain: chain_path.clone(),
+                        key: key_path.clone(),
+                    }),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                LOGIN_TIMEOUT,
+                Duration::from_millis(25),
+            );
+
+            // Open a batch with the initial certificate.
+            let mut open_batch =
+                connect_tls_cartpole(addr.to_string(), 2, old_pem.clone(), None).unwrap();
+            open_batch.reset(Some(1)).unwrap();
+
+            // Half-finished renewal: replace only the chain, leaving the old key.
+            fs::copy(fixture("renewed.pem"), &chain_path).unwrap();
+            thread::sleep(Duration::from_millis(120));
+
+            // Nothing changed: open batch keeps stepping, old cert still connects, new cert fails.
+            open_batch.step(Actions::Discrete(&[0, 1])).unwrap();
+            assert!(
+                connect_tls_cartpole(addr.to_string(), 2, old_pem.clone(), None).is_ok(),
+                "half-finished renewal broke existing certificate"
+            );
+            assert!(matches!(
+                connect_tls_cartpole(addr.to_string(), 2, new_pem.clone(), None).err(),
+                Some(ConnectionError::Insecure { .. })
+            ));
+
+            // Complete the renewal by updating the private key.
+            fs::copy(fixture("renewed.key"), &key_path).unwrap();
+
+            // New connections switch to the renewed certificate.
+            let mut renewed_batch = retry_until(TEST_TIMEOUT, || {
+                connect_tls_cartpole(addr.to_string(), 2, new_pem.clone(), None)
+            });
+            renewed_batch.reset(Some(2)).unwrap();
+            renewed_batch.step(Actions::Discrete(&[0, 1])).unwrap();
+
+            // The batch opened before renewal carries on without interruption.
+            open_batch.step(Actions::Discrete(&[1, 0])).unwrap();
+
+            // New connections trusting only the old certificate are now rejected.
+            assert!(matches!(
+                connect_tls_cartpole(addr.to_string(), 2, old_pem, None).err(),
+                Some(ConnectionError::Insecure { .. })
+            ));
+        }
+
+        #[test]
+        fn test_mixed_up_plain_and_tls_connections() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let token_text = add_users(&users_path, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+            let token = Token::new(&token_text).unwrap();
+            let pem = fs::read(fixture("server.pem")).unwrap();
+
+            // 1. Plain client reaching a TLS server gets plain Failed(InvalidRequest) mentioning
+            // encryption and tls.
+            let tls_addr = start_tls_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    certificate: Some(cert_files("server.pem", "server.key")),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                LOGIN_TIMEOUT,
+                REFRESH_INTERVAL,
+            );
+
+            for _ in 0..3 {
+                let list_err = list_environments(&RemoteConfig {
+                    timeout: TEST_TIMEOUT,
+                    ..RemoteConfig::new(tls_addr.to_string())
+                })
+                .unwrap_err();
+                match &list_err {
+                    ConnectionError::Refused { code, message } => {
+                        assert_eq!(*code, RefusalCode::InvalidRequest);
+                        assert!(message.contains("encrypts"), "{message}");
+                        assert!(message.contains("tls"), "{message}");
+                    }
+                    other => panic!("expected InvalidRequest refusal, got {other:?}"),
+                }
+
+                let open_err = connect_remote_cartpole(tls_addr, 2).err().unwrap();
+                match &open_err {
+                    ConnectionError::Refused { code, message } => {
+                        assert_eq!(*code, RefusalCode::InvalidRequest);
+                        assert!(message.contains("encrypts"), "{message}");
+                        assert!(message.contains("tls"), "{message}");
+                    }
+                    other => panic!("expected InvalidRequest refusal, got {other:?}"),
+                }
+            }
+
+            // 2. TLS client reaching a plain server (without and with users) gets Insecure saying
+            // the server does not encrypt connections.
+            let plain_addr = start_server(ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                timeout: TEST_TIMEOUT,
+                ..ServerConfig::default()
+            });
+            let plain_users_addr = start_server(ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                timeout: TEST_TIMEOUT,
+                users: Some(users_path),
+                ..ServerConfig::default()
+            });
+
+            for (addr, maybe_token) in [(plain_addr, None), (plain_users_addr, Some(token))] {
+                for _ in 0..3 {
+                    let list_err = list_environments(&RemoteConfig {
+                        timeout: TEST_TIMEOUT,
+                        tls: Tls::Certificate(pem.clone()),
+                        token: maybe_token.clone(),
+                        ..RemoteConfig::new(addr.to_string())
+                    })
+                    .unwrap_err();
+                    match &list_err {
+                        ConnectionError::Insecure { message } => {
+                            assert!(message.contains("does not encrypt"), "{message}");
+                            assert!(message.contains("check the address"), "{message}");
+                        }
+                        other => panic!("expected Insecure, got {other:?}"),
+                    }
+
+                    let open_err =
+                        connect_tls_cartpole(addr.to_string(), 2, pem.clone(), maybe_token.clone())
+                            .err()
+                            .unwrap();
+                    match &open_err {
+                        ConnectionError::Insecure { message } => {
+                            assert!(message.contains("does not encrypt"), "{message}");
+                        }
+                        other => panic!("expected Insecure, got {other:?}"),
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn test_tls_slow_client_handshake_and_mid_record_request_and_shared_deadline() {
+            let dir = TempDir::new();
+            let users_path = dir.file("users.txt");
+            let token_text = add_users(&users_path, &["alice".to_string()]).unwrap()[0]
+                .1
+                .clone();
+            let pem = fs::read(fixture("server.pem")).unwrap();
+
+            // 1. Client sends handshake one byte at a time (faster than any single read limit).
+            {
+                let addr = start_tls_server(
+                    ServerConfig {
+                        address: "127.0.0.1:0".to_string(),
+                        timeout: Duration::from_secs(5),
+                        certificate: Some(cert_files("server.pem", "server.key")),
+                        ..ServerConfig::default()
+                    },
+                    Registry::with_builtins(),
+                    Duration::from_millis(300),
+                    REFRESH_INTERVAL,
+                );
+
+                let client_tls = ClientTls::new(&Tls::Certificate(pem.clone())).unwrap();
+                let mut session = client_tls.new_session("127.0.0.1").unwrap();
+                let mut hello = Vec::new();
+                while session.wants_write() {
+                    session.write_tls(&mut hello).unwrap();
+                }
+                assert!(hello.len() > 100);
+
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.set_nodelay(true).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let start = Instant::now();
+                let mut closed_during_write = false;
+                for &byte in &hello {
+                    if stream.write_all(&[byte]).is_err() {
+                        closed_during_write = true;
+                        break;
+                    }
+                    // Stop once the server closes the connection.
+                    stream.set_nonblocking(true).unwrap();
+                    let mut peek = [0u8; 1];
+                    let closed = match stream.read(&mut peek) {
+                        Ok(0) => true,
+                        Err(err) if err.kind() != io::ErrorKind::WouldBlock => true,
+                        _ => false,
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    if closed {
+                        closed_during_write = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                assert!(
+                    closed_during_write,
+                    "server did not close slow handshake before ClientHello finished"
+                );
+                assert!(
+                    start.elapsed() < Duration::from_millis(1500),
+                    "slow handshake took too long: {:?}",
+                    start.elapsed()
+                );
+            }
+
+            // 2. Client trickles and stops in the middle of a TLS record of a request, and the
+            // server frees its batch slot when it times out.
+            {
+                let addr = start_tls_server(
+                    ServerConfig {
+                        address: "127.0.0.1:0".to_string(),
+                        max_batches: 1,
+                        timeout: Duration::from_millis(300),
+                        idle_timeout: Some(Duration::from_secs(5)),
+                        certificate: Some(cert_files("server.pem", "server.key")),
+                        ..ServerConfig::default()
+                    },
+                    Registry::with_builtins(),
+                    Duration::from_secs(5),
+                    REFRESH_INTERVAL,
+                );
+
+                // 2a. Pre-Open: trickle an encrypted Open record one byte every 15 ms.
+                {
+                    let mut conn = raw_tls_connect(addr, &pem);
+                    let mut plain = Vec::new();
+                    encode_open(&cartpole_open_req(2), &mut plain).unwrap();
+                    let mut session = conn.take_tls_for_test().unwrap();
+                    let mut written = 0;
+                    while written < plain.len() {
+                        written += session.write_plaintext(&plain[written..]).unwrap();
+                    }
+                    let mut record = Vec::new();
+                    while session.wants_write() {
+                        session.write_tls(&mut record).unwrap();
+                    }
+                    assert!(record.len() > 60);
+
+                    let start = Instant::now();
+                    let mut closed = false;
+                    // Write at most half the record slowly so the record never completes.
+                    let half = &record[..record.len() / 2];
+                    for &byte in half {
+                        if conn.send(&[byte]).is_err() {
+                            closed = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    if !closed {
+                        let mut body = Vec::new();
+                        let res = conn.receive(ANY_KIND, None, &mut body);
+                        assert!(matches!(
+                            res,
+                            Err(ReceiveError::Connection(ConnectionError::Lost(_)))
+                        ));
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_millis(1500),
+                        "mid-record Open took too long: {:?}",
+                        start.elapsed()
+                    );
+                }
+
+                // 2b. Post-Open: send first decrypted byte to wake wait_for_message, then trickle
+                // the middle of the next TLS record of a Step request faster than any read limit.
+                {
+                    const COUNT: usize = 32;
+                    let mut conn = raw_tls_connect(addr, &pem);
+                    let mut out = Vec::new();
+                    let mut body = Vec::new();
+                    encode_open(&cartpole_open_req(COUNT), &mut out).unwrap();
+                    conn.send(&out).unwrap();
+                    assert_eq!(
+                        conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                        MessageKind::Opened
+                    );
+
+                    encode_step(Actions::Discrete(&[0; COUNT]), &mut out);
+                    // Record 1: first byte of Step, so server leaves wait_for_message.
+                    conn.send(&out[..1]).unwrap();
+                    // Record 2: remaining bytes of Step, trickled slowly without finishing.
+                    let mut session = conn.take_tls_for_test().unwrap();
+                    session.write_plaintext(&out[1..]).unwrap();
+                    let mut record = Vec::new();
+                    while session.wants_write() {
+                        session.write_tls(&mut record).unwrap();
+                    }
+                    assert!(record.len() > 100);
+                    let start = Instant::now();
+                    for &byte in &record[..record.len() / 2] {
+                        if conn.send(&[byte]).is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    let mut scratch = Vec::new();
+                    assert!(matches!(
+                        conn.receive(ANY_KIND, None, &mut scratch),
+                        Err(ReceiveError::Connection(ConnectionError::Lost(_)))
+                    ));
+                    assert!(
+                        start.elapsed() < Duration::from_millis(1500),
+                        "mid-record Step took too long: {:?}",
+                        start.elapsed()
+                    );
+
+                    // The single batch slot came back even while `conn` is still alive.
+                    let mut healthy = retry_until(TEST_TIMEOUT, || {
+                        connect_tls_cartpole(addr.to_string(), 2, pem.clone(), None)
+                    });
+                    healthy.reset(Some(2)).unwrap();
+                    drop(conn);
+                }
+            }
+
+            // 3. Handshake and Login share login_timeout, and Open gets a fresh timeout afterwards.
+            {
+                let addr = start_tls_server(
+                    ServerConfig {
+                        address: "127.0.0.1:0".to_string(),
+                        timeout: Duration::from_secs(5),
+                        users: Some(users_path),
+                        certificate: Some(cert_files("server.pem", "server.key")),
+                        ..ServerConfig::default()
+                    },
+                    Registry::with_builtins(),
+                    Duration::from_millis(250),
+                    REFRESH_INTERVAL,
+                );
+
+                // Waiting past login_timeout after handshake (before Login) closes the connection.
+                let mut late_login = raw_tls_connect(addr, &pem);
+                thread::sleep(Duration::from_millis(320));
+                let mut out = Vec::new();
+                encode_login(&token_text, &mut out);
+                let _ = late_login.send(&out);
+                let mut body = Vec::new();
+                assert!(matches!(
+                    late_login.receive(ANY_KIND, None, &mut body),
+                    Err(ReceiveError::Connection(ConnectionError::Lost(_)))
+                ));
+
+                // Waiting past login_timeout AFTER Login (before Open) succeeds because Open has
+                // its own timeout.
+                let mut conn = raw_tls_connect(addr, &pem);
+                encode_login(&token_text, &mut out);
+                conn.send(&out).unwrap();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::LoggedIn
+                );
+                thread::sleep(Duration::from_millis(320));
+                encode_open(&cartpole_open_req(2), &mut out).unwrap();
+                conn.send(&out).unwrap();
+                assert_eq!(
+                    conn.receive(ANY_KIND, None, &mut body).unwrap(),
+                    MessageKind::Opened
+                );
+            }
+        }
+
+        #[test]
+        fn test_tls_idle_batch_ends_at_limit_and_reports_reason() {
+            let pem = fs::read(fixture("server.pem")).unwrap();
+            let addr = start_tls_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    max_batches: 1,
+                    timeout: TEST_TIMEOUT,
+                    idle_timeout: Some(Duration::from_millis(250)),
+                    certificate: Some(cert_files("server.pem", "server.key")),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+                LOGIN_TIMEOUT,
+                REFRESH_INTERVAL,
+            );
+
+            let mut batch = connect_tls_cartpole(addr.to_string(), 2, pem.clone(), None).unwrap();
+            batch.reset(Some(1)).unwrap();
+
+            // Wait past the idle limit; the server frees its single batch slot even while the
+            // client still holds the connection open.
+            thread::sleep(Duration::from_millis(400));
+            let mut replacement = retry_until(TEST_TIMEOUT, || {
+                connect_tls_cartpole(addr.to_string(), 2, pem.clone(), None)
+            });
+            replacement.reset(Some(2)).unwrap();
+            drop(replacement);
+
+            // The idle batch learns why it was ended when it next tries to step.
+            let err = batch.step(Actions::Discrete(&[0, 1])).unwrap_err();
+            match &err {
+                BatchError::Connection(ConnectionError::Refused { code, message }) => {
+                    assert_eq!(*code, RefusalCode::Idle);
+                    assert!(message.contains("idle limit"), "{message}");
+                }
+                other => panic!("expected Idle refusal over TLS, got {other:?}"),
+            }
+            assert_eq!(batch.reset(None), Err(err));
+
+            // A large Step sent after idle timeout still recovers the waiting TLS Failed reply
+            // even if writing the large Step fails with a broken socket.
+            let mut registry = Registry::new();
+            registry.add::<LargeIoConfig>().unwrap();
+            let large_addr = start_tls_server(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    timeout: TEST_TIMEOUT,
+                    idle_timeout: Some(Duration::from_millis(200)),
+                    certificate: Some(cert_files("server.pem", "server.key")),
+                    ..ServerConfig::default()
+                },
+                registry,
+                LOGIN_TIMEOUT,
+                REFRESH_INTERVAL,
+            );
+            const LARGE_COUNT: usize = 8_192;
+            let spec = BatchSpec::new(LargeIoConfig {}, LARGE_COUNT);
+            let remote_spec = spec.prepare_remote().unwrap();
+            let cfg = RemoteConfig {
+                timeout: TEST_TIMEOUT,
+                tls: Tls::Certificate(pem),
+                ..RemoteConfig::new(large_addr.to_string())
+            };
+            let mut large_batch =
+                RemoteBatch::connect(&remote_spec, spec.count, spec.autoreset, &cfg).unwrap();
+            large_batch.reset(Some(1)).unwrap();
+            thread::sleep(Duration::from_millis(320));
+            let large_actions = vec![0.0f32; LARGE_COUNT * LargeIoEnv::ACTION_DIM];
+            let large_err = large_batch
+                .step(Actions::Continuous(&large_actions))
+                .unwrap_err();
+            match &large_err {
+                BatchError::Connection(ConnectionError::Refused { code, message }) => {
+                    assert_eq!(*code, RefusalCode::Idle);
+                    assert!(message.contains("idle limit"), "{message}");
+                }
+                other => panic!("expected Idle refusal on large TLS step, got {other:?}"),
+            }
         }
     }
 }

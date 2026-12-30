@@ -4,8 +4,12 @@ pub mod client;
 mod connection;
 pub(crate) mod protocol;
 pub mod server;
+#[cfg_attr(not(feature = "tls"), path = "tls_off.rs")]
+mod tls;
 #[cfg_attr(not(feature = "tls"), path = "users_off.rs")]
 pub mod users;
+#[cfg(feature = "tls")]
+mod watch;
 
 /// Reports whether `ip` stays on this machine, including IPv4 loopback addresses mapped into IPv6.
 pub(super) fn is_loopback(ip: IpAddr) -> bool {

@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -14,6 +14,8 @@ use std::{
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use aws_lc_rs::{digest, rand as crypto_rand};
+
+use crate::remote::watch::{Watch, warn};
 
 const MAX_USERS_FILE_LEN: usize = 16 * 1024 * 1024;
 const MAX_USER_NAME_LEN: usize = 64;
@@ -134,20 +136,11 @@ impl User {
     }
 }
 
-struct RefreshState {
-    active_bytes: Vec<u8>,
-    pending_bytes: Option<Vec<u8>>,
-    failed_bytes: Option<Vec<u8>>,
-    last_error: Option<String>,
-    #[cfg(test)]
-    parse_count: usize,
-}
-
 /// Live set of users shared by every connection on a server.
 pub(super) struct Users {
     path: PathBuf,
     by_hash: RwLock<HashMap<[u8; SHA256_BYTES], Arc<User>>>,
-    refresh: Mutex<RefreshState>,
+    watch: Watch<Vec<u8>>,
 }
 
 impl Users {
@@ -164,14 +157,7 @@ impl Users {
         Ok(Users {
             path,
             by_hash: RwLock::new(by_hash),
-            refresh: Mutex::new(RefreshState {
-                active_bytes: bytes,
-                pending_bytes: None,
-                failed_bytes: None,
-                last_error: None,
-                #[cfg(test)]
-                parse_count: 1,
-            }),
+            watch: Watch::new(bytes),
         })
     }
 
@@ -187,85 +173,36 @@ impl Users {
     /// once.
     pub(super) fn refresh(&self) {
         self.refresh_with(|reason| {
-            eprintln!("warning: users file not reloaded: {reason}");
+            warn(&format!("users file not reloaded: {reason}"));
         });
     }
 
-    fn refresh_with(&self, mut report: impl FnMut(&str)) {
-        let mut state = self.refresh.lock().unwrap_or_else(|err| err.into_inner());
-        let bytes = match read_file_limited(&self.path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                // A read failure breaks any consecutive pair of readings.
-                state.pending_bytes = None;
-                state.failed_bytes = None;
-                report_once(&mut state.last_error, err.to_string(), &mut report);
-                return;
-            }
-        };
-
-        if bytes == state.active_bytes {
-            state.pending_bytes = None;
-            state.failed_bytes = None;
-            state.last_error = None;
-            return;
-        }
-        if state.failed_bytes.as_deref() == Some(bytes.as_slice()) {
-            state.pending_bytes = None;
-            return;
-        }
-        if state.pending_bytes.as_deref() != Some(bytes.as_slice()) {
-            state.pending_bytes = Some(bytes);
-            return;
-        }
-
-        #[cfg(test)]
-        {
-            state.parse_count += 1;
-        }
-
-        let entries = match parse_users(&self.path, &bytes) {
-            Ok(entries) => entries,
-            Err(err) => {
-                state.pending_bytes = None;
-                state.failed_bytes = Some(bytes);
-                report_once(&mut state.last_error, err.to_string(), &mut report);
-                return;
-            }
-        };
-
-        {
-            let mut old_map = self.by_hash.write().unwrap_or_else(|err| err.into_inner());
-            let mut new_map = HashMap::with_capacity(entries.len());
-            for (name, hash) in entries {
-                let user = match old_map.get(&hash) {
-                    Some(existing) if existing.name == name => Arc::clone(existing),
-                    _ => Arc::new(User::new(name)),
-                };
-                new_map.insert(hash, user);
-            }
-            for (old_hash, old_user) in &*old_map {
-                let kept = new_map
-                    .get(old_hash)
-                    .is_some_and(|current| Arc::ptr_eq(current, old_user));
-                if !kept {
-                    old_user.mark_removed();
+    fn refresh_with(&self, report: impl FnMut(&str)) {
+        self.watch.refresh(
+            || read_file_limited(&self.path),
+            |bytes| parse_users(&self.path, bytes),
+            |entries| {
+                let mut old_map = self.by_hash.write().unwrap_or_else(|err| err.into_inner());
+                let mut new_map = HashMap::with_capacity(entries.len());
+                for (name, hash) in entries {
+                    let user = match old_map.get(&hash) {
+                        Some(existing) if existing.name == name => Arc::clone(existing),
+                        _ => Arc::new(User::new(name)),
+                    };
+                    new_map.insert(hash, user);
                 }
-            }
-            *old_map = new_map;
-        }
-
-        state.active_bytes = bytes;
-        state.pending_bytes = None;
-        state.failed_bytes = None;
-        state.last_error = None;
-    }
-}
-
-fn report_once(last_error: &mut Option<String>, message: String, report: &mut impl FnMut(&str)) {
-    if last_error.as_deref() != Some(message.as_str()) {
-        report(&message);
-        *last_error = Some(message);
+                for (old_hash, old_user) in &*old_map {
+                    let kept = new_map
+                        .get(old_hash)
+                        .is_some_and(|current| Arc::ptr_eq(current, old_user));
+                    if !kept {
+                        old_user.mark_removed();
+                    }
+                }
+                *old_map = new_map;
+            },
+            report,
+        );
     }
 }
 
@@ -850,7 +787,7 @@ mod tests {
         let bob_token = created[1].1.clone();
 
         let users = Users::load(path.clone()).unwrap();
-        assert_eq!(users.refresh.lock().unwrap().parse_count, 1);
+        assert_eq!(users.watch.parse_count(), 1);
 
         let alice_arc = users.find(&alice_token).unwrap();
         let bob_arc = users.find(&bob_token).unwrap();
@@ -861,7 +798,7 @@ mod tests {
         let mut errors = Vec::new();
         users.refresh_with(|msg| errors.push(msg.to_string()));
         users.refresh_with(|msg| errors.push(msg.to_string()));
-        assert_eq!(users.refresh.lock().unwrap().parse_count, 1);
+        assert_eq!(users.watch.parse_count(), 1);
         assert!(errors.is_empty());
 
         // Half-written file (truncated for one reading, then restored) removes nobody.
@@ -877,7 +814,7 @@ mod tests {
         users.refresh_with(|msg| errors.push(msg.to_string()));
         assert!(!alice_arc.is_removed());
         assert!(!bob_arc.is_removed());
-        assert_eq!(users.refresh.lock().unwrap().parse_count, 1);
+        assert_eq!(users.watch.parse_count(), 1);
         assert!(errors.is_empty());
 
         // Remove bob, add carol: takes two consecutive readings.
@@ -900,7 +837,7 @@ mod tests {
         let carol_arc = users.find(&carol_token).unwrap();
         assert_eq!(carol_arc.name, "carol");
         assert!(!carol_arc.is_removed());
-        assert_eq!(users.refresh.lock().unwrap().parse_count, 2);
+        assert_eq!(users.watch.parse_count(), 2);
 
         // Changing alice's hash marks the old Arc removed and installs a new one.
         let alice_new_token = "rgym_new_alice_token_0123456789abcdef";
@@ -928,15 +865,12 @@ mod tests {
         users.refresh_with(|msg| errors.push(msg.to_string()));
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains(":1:"));
-        let parses_after_error = users.refresh.lock().unwrap().parse_count;
+        let parses_after_error = users.watch.parse_count();
 
         // Same mistake does not report again or re-parse.
         users.refresh_with(|msg| errors.push(msg.to_string()));
         assert_eq!(errors.len(), 1);
-        assert_eq!(
-            users.refresh.lock().unwrap().parse_count,
-            parses_after_error
-        );
+        assert_eq!(users.watch.parse_count(), parses_after_error);
         assert!(!alice_replaced.is_removed());
         assert!(!carol_arc.is_removed());
 
