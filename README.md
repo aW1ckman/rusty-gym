@@ -483,7 +483,7 @@ The Rust and Python packages share one version number, written `0.y.z` until the
 - `y` rises when existing code may need a change, when a seed gives different episodes, or when a client and server of different versions no longer work together.
 - `z` rises for everything else, such as fixes and additions.
 
-A new `y` can therefore arrive often. To avoid surprises, allow only changes of `z`, as in `rusty-gym~=0.1.0` for Python. Cargo does this by itself.
+A new `y` can therefore arrive often. To avoid surprises, allow only changes of `z`, as in `rusty-gym~=0.1.0` for Python. Cargo does this by itself. The [changelog](https://github.com/aW1ckman/rusty-gym/blob/main/CHANGELOG.md) lists what changed in each release.
 
 ## Licence
 

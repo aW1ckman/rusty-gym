@@ -24,5 +24,6 @@ The README is the guide for now, and this page points to its parts.
 ## The project
 
 - [Versions](../README.md#versions), and what each number means
+- [Changelog](../CHANGELOG.md)
 - [Work on the project](../README.md#work-on-the-project)
 - [Licence](../README.md#licence)
