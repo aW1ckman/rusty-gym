@@ -66,3 +66,24 @@ jobs:
         if: ${{ !cancelled() }}
       - run: uvx ruff format --check --line-length 100 python
         if: ${{ !cancelled() }}
+      - name: Check that the library does not depend on Python
+        if: ${{ !cancelled() }}
+        run: |
+          tree=$(cargo tree --package rusty-gym --all-features --edges normal --prefix none)
+          if grep --ignore-case --extended-regexp '^(pyo3|numpy)' <<< "$tree"; then exit 1; fi
+
+  compat:
+    name: Compare with the last release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo run --manifest-path compat/Cargo.toml
+      - run: cargo test --manifest-path compat/Cargo.toml
+        if: ${{ !cancelled() }}
+      - run: cargo clippy --manifest-path compat/Cargo.toml --all-targets -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo fmt --manifest-path compat/Cargo.toml -- --check
+        if: ${{ !cancelled() }}

@@ -11,7 +11,7 @@ The first version leaves out the following. [Room for later changes](#room-for-l
 - Packages for ARM Linux, Intel Macs, Alpine Linux and Python without the global interpreter lock, which can all build from source
 - A Python class that starts a server inside a training script
 - A separate package for the server alone
-- New messages between client and server within one `0.y`
+- New messages between client and server within one `0.y`, and new settings for environments that exist already
 
 ## How a release is made
 
@@ -49,7 +49,7 @@ Every release with the same `y` works with every other as client and server, so 
 
 Releases with a different `y` also work together while the message version is the same, but nobody is promised that. When it differs, the server refuses the client as today. The refusal will name the release that the server needs, such as `0.2`, because the number of a message version means nothing to a user.
 
-This needs no new code in the messages. Fixes, new settings and new environments travel by name, and a client already keeps a refusal code that it does not know. The cost is that a new kind of message has to wait for the next `y`.
+This needs no new code in the messages. Environments travel by name, so a release can add one, and a client already keeps a refusal code that it does not know. The cost is that two kinds of addition have to wait for the next `y`. One is a new message. The other is a new setting for an environment that exists already, because a typed Rust client sends every setting it has, and an older server refuses one that it does not know.
 
 The alternative is a second, smaller version number that lets both ends agree on what they support. It cannot help 0.1.0, which is published and refuses any message version but 7. Reconsider it when a new message cannot wait for the next `y`. At that point, also consider letting a server accept the previous message version, so that users need not upgrade on the same day.
 
@@ -136,7 +136,7 @@ The Rust library never depends on Python, and nothing about the packages touches
 - The tests on GitHub fail if PyO3 or NumPy appears among the dependencies of the library.
 - `compat/` is a small Rust program that uses the last release from crates.io and the working copy side by side. It times both in turn, which cancels most of the noise of the machine. The owner runs it before each release. GitHub's machines vary too much to judge speed.
 
-The same program runs in the ordinary tests without the timing. It connects each version's client to the other's server, and compares every reward and episode length with an in-process run. A difference fails the test unless the changelog lists a breaking change under "Unreleased", so nobody can break the promise without noticing. A prototype did all of this for 0.1.0 and the current code. Their results were the same, and they took 63.0 and 64.2 µs for 4,096 CartPoles, within the usual noise.
+The same program runs in the ordinary tests without the timing. It connects each version's client to the other's server, and compares the settings of every environment and all the numbers of every step with the last release. A difference fails the test unless the changelog lists a breaking change under "Unreleased", so nobody can break the promise without noticing. A prototype did all of this for 0.1.0 and the current code. Their results were the same, and they took 63.0 and 64.2 µs for 4,096 CartPoles, within the usual noise.
 
 ## Changes to the other designs
 
@@ -170,4 +170,4 @@ A build for glibc 2.28 worked on the development machine, using Zig as the C com
 | Python without the global interpreter lock | Numba and Gymnasium supporting it well. It needs a second build for each system |
 | Starting a server from a script | Serving environments written in Python, which [their design](python-environments.md#room-for-later-changes) covers |
 | A package for the server alone | People who run servers on machines that never train |
-| New messages within one `y` | A message that cannot wait for the next `y` |
+| New messages or settings within one `y` | One that cannot wait for the next `y`. For a setting, a typed client could leave out those that hold their default |
