@@ -22,6 +22,7 @@ use crate::remote::{
     connection::{Connection, Deadline, ReceiveError},
     is_loopback,
     limits::{Budget, BudgetGuard, Lobby, LobbyGuard},
+    log::{ConnectionLog, Log, Reason},
     protocol::{
         ActionBuffer, BatchShape, HEADER_LEN, MessageError, MessageKind, OpenRequest, OpenedReply,
         Refusal, check_version, decode_list, decode_login, decode_open, decode_reset, decode_step,
@@ -43,6 +44,36 @@ pub struct CertificateFiles {
     pub key: PathBuf,
 }
 
+/// Where a [`Server`] writes its log.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum LogTarget {
+    /// Writes to stderr when the server has a list of users, and records nothing otherwise.
+    #[default]
+    Auto,
+    /// Records nothing. Refused users files and certificates still warn on stderr.
+    Off,
+    /// Writes every record to stderr.
+    Stderr,
+    /// Writes one file per UTC day in `path`, deleting files older than `days` days.
+    Directory { path: PathBuf, days: u32 },
+}
+
+/// Settings for the log of a [`Server`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogConfig {
+    pub target: LogTarget,
+    pub addresses: bool,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        LogConfig {
+            target: LogTarget::Auto,
+            addresses: true,
+        }
+    }
+}
+
 /// Settings and resource limits for a [`Server`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -56,6 +87,7 @@ pub struct ServerConfig {
     pub idle_timeout: Option<Duration>,
     pub users: Option<PathBuf>,
     pub certificate: Option<CertificateFiles>,
+    pub log: LogConfig,
 }
 
 impl Default for ServerConfig {
@@ -71,6 +103,7 @@ impl Default for ServerConfig {
             idle_timeout: Some(Duration::from_secs(3600)),
             users: None,
             certificate: None,
+            log: LogConfig::default(),
         }
     }
 }
@@ -126,16 +159,19 @@ pub struct Server {
     lobby: Arc<Lobby>,
     budgets: ServerBudgets,
     access: Access,
+    log: Log,
 }
 
 impl Server {
     /// Binds a server to `config.address` serving the environments in `registry`, without
     /// starting to accept connections.
     /// Fails with [`io::ErrorKind::InvalidInput`] if `config.timeout` is zero,
-    /// `config.idle_timeout` is `Some` of zero, the users or certificate files are invalid, or
-    /// `config.users` is set on a non-loopback address without `config.certificate`. Fails with
+    /// `config.idle_timeout` is `Some` of zero, the users or certificate files are invalid,
+    /// `config.users` is set on a non-loopback address without `config.certificate`, or the
+    /// directory for the log does not exist or keeps its files for zero days. Fails with
     /// [`io::ErrorKind::Unsupported`] if `config.users` or `config.certificate` is set without the
-    /// `tls` feature, or with any I/O error from reading those files or binding the TCP listener.
+    /// `tls` feature, or with any I/O error from reading those files, writing the log or binding
+    /// the TCP listener.
     pub fn bind(config: ServerConfig, registry: Registry) -> io::Result<Self> {
         if config.timeout.is_zero() {
             return Err(io::Error::new(
@@ -177,6 +213,7 @@ impl Server {
             ));
         }
 
+        let log = Log::open(&config.log, users.is_some())?;
         let budgets = ServerBudgets {
             connections: Arc::new(Budget::new(config.max_connections as u64)),
             batches: Arc::new(Budget::new(config.max_batches as u64)),
@@ -195,6 +232,7 @@ impl Server {
                 login_timeout: LOGIN_TIMEOUT,
                 refresh_interval: REFRESH_INTERVAL,
             },
+            log,
         })
     }
 
@@ -212,6 +250,7 @@ impl Server {
             let users = self.access.users.clone();
             let tls = self.access.tls.clone();
             let interval = self.access.refresh_interval;
+            let log = self.log.clone();
             // Without this thread, neither withdrawn access nor renewed certificates take effect.
             thread::Builder::new()
                 .name("rusty-gym-refresh".to_string())
@@ -219,20 +258,27 @@ impl Server {
                     loop {
                         thread::sleep(interval);
                         if let Some(users) = &users {
-                            users.refresh();
+                            users.refresh(&log);
                         }
                         if let Some(tls) = &tls {
-                            tls.refresh();
+                            tls.refresh(&log);
                         }
                     }
                 })
                 .expect("the system can start a thread to watch users and certificates");
         }
 
+        if let Ok(address) = self.local_addr() {
+            let users = self.access.users.as_ref().map(|users| users.count());
+            self.log
+                .server_started(address, users, self.access.tls.is_some());
+        }
+
         loop {
             let (stream, peer) = match self.listener.accept() {
                 Ok(pair) => pair,
-                Err(_) => {
+                Err(err) => {
+                    self.log.connection_failed(err.kind());
                     // Pause briefly so a persistent error such as running out of file descriptors
                     // neither stops the server nor spins a CPU core.
                     thread::sleep(Duration::from_millis(50));
@@ -240,9 +286,11 @@ impl Server {
                 }
             };
 
+            let log = self.log.connection(peer.ip());
             let entry = if self.access.users.is_some() {
                 let Some(lobby_guard) = self.lobby.enter(peer.ip()) else {
                     drop(stream);
+                    log.refused(Reason::NoPlace);
                     continue;
                 };
                 Entry::Lobby {
@@ -251,6 +299,7 @@ impl Server {
             } else {
                 let Some(conn_slot) = self.budgets.connections.try_claim(1) else {
                     drop(stream);
+                    log.refused(Reason::ServerConnections);
                     continue;
                 };
                 Entry::Anonymous {
@@ -263,11 +312,14 @@ impl Server {
             let budgets = self.budgets.clone();
             let access = self.access.clone();
 
-            let _ = thread::Builder::new()
+            let started = thread::Builder::new()
                 .name("rusty-gym-conn".to_string())
                 .spawn(move || {
-                    serve_connection(stream, &config, &registry, &budgets, &access, entry);
+                    serve_connection(stream, &config, &registry, &budgets, &access, entry, log);
                 });
+            if let Err(err) = started {
+                self.log.connection_failed(err.kind());
+            }
         }
     }
 }
@@ -281,30 +333,68 @@ fn enable_keepalive(stream: &TcpStream) -> io::Result<()> {
 
 /// Why a connection ends.
 enum Ending {
-    /// The client asked for something it cannot have, and is told so.
-    Refused(Refusal),
+    /// The client asked for something it cannot have, and is told so. The log gets the reason
+    /// only, because the message can repeat text that the client sent.
+    Refused(Refusal, Reason),
     /// The connection itself failed or was closed, so nothing more can be said.
-    Disconnected,
+    Disconnected(ConnectionError),
 }
 
 impl Ending {
     fn refused(code: RefusalCode, message: impl Into<String>) -> Self {
-        Ending::Refused(Refusal {
-            code,
-            message: message.into(),
-        })
+        Ending::refused_for(reason_for(code), code, message)
+    }
+
+    /// Refuses with a reason for the log that is more exact than `code`.
+    fn refused_for(reason: Reason, code: RefusalCode, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Ending::Refused(Refusal { code, message }, reason)
+    }
+
+    /// Says why an open batch ended.
+    fn reason(&self) -> Reason {
+        match self {
+            Ending::Refused(_, reason) => *reason,
+            Ending::Disconnected(ConnectionError::Lost(io::ErrorKind::UnexpectedEof)) => {
+                Reason::Closed
+            }
+            Ending::Disconnected(ConnectionError::TimedOut) => Reason::TimedOut,
+            Ending::Disconnected(_) => Reason::ConnectionLost,
+        }
+    }
+}
+
+/// Returns the usual reason for `code`. Limits on memory and connections, and withdrawn access,
+/// share a code with something else, so they give their own.
+fn reason_for(code: RefusalCode) -> Reason {
+    match code {
+        RefusalCode::WrongVersion => Reason::WrongVersion,
+        RefusalCode::UnknownEnvironment => Reason::UnknownEnvironment,
+        RefusalCode::InvalidSettings => Reason::InvalidSettings,
+        RefusalCode::BatchTooLarge => Reason::BatchTooLarge,
+        RefusalCode::ServerFull => Reason::ServerBatches,
+        RefusalCode::InvalidRequest | RefusalCode::Unknown(_) => Reason::InvalidRequest,
+        RefusalCode::UnknownSetting => Reason::UnknownSetting,
+        RefusalCode::WrongSettingType => Reason::WrongSettingType,
+        RefusalCode::WrongEnvironmentVersion => Reason::WrongEnvironmentVersion,
+        RefusalCode::Idle => Reason::Idle,
+        RefusalCode::LoginRequired => Reason::NoLogin,
+        RefusalCode::LoginRefused => Reason::UnknownToken,
+        RefusalCode::UserLimit => Reason::UserBatches,
     }
 }
 
 impl From<ConnectionError> for Ending {
-    fn from(_: ConnectionError) -> Self {
-        Ending::Disconnected
+    fn from(err: ConnectionError) -> Self {
+        Ending::Disconnected(err)
     }
 }
 
 impl From<MessageError> for Ending {
     fn from(err: MessageError) -> Self {
-        Ending::Refused(err.into())
+        let refusal = Refusal::from(err);
+        let reason = reason_for(refusal.code);
+        Ending::Refused(refusal, reason)
     }
 }
 
@@ -348,6 +438,7 @@ fn serve_connection(
     budgets: &ServerBudgets,
     access: &Access,
     mut entry: Entry,
+    mut log: ConnectionLog,
 ) {
     if enable_keepalive(&stream).is_err() {
         return;
@@ -355,8 +446,14 @@ fn serve_connection(
     let Ok(mut conn) = Connection::new(stream, config.timeout) else {
         return;
     };
-    let Err(ending) = serve_batch(&mut conn, config, registry, budgets, access, &mut entry);
-    if let Ending::Refused(refusal) = ending {
+    let served = serve_batch(
+        &mut conn, config, registry, budgets, access, &mut entry, &mut log,
+    );
+    if let Err(Ending::Refused(_, reason)) = &served {
+        log.refused(*reason);
+    }
+    let (Ok(ending) | Err(ending)) = served;
+    if let Ending::Refused(refusal, _) = ending {
         let mut wire_out = Vec::new();
         encode_failed(&refusal, &mut wire_out);
         // The connection closes next, whether or not the client gets this.
@@ -381,17 +478,24 @@ fn log_in(
     budgets: &ServerBudgets,
     access: &Access,
     entry: &mut Entry,
+    log: &mut ConnectionLog,
 ) -> Result<Option<Arc<User>>, Ending> {
     if access.tls.is_none() && access.users.is_none() {
         return Ok(None);
     }
     let deadline = Deadline::from_timeout(config.timeout.min(access.login_timeout));
     if let Some(tls) = &access.tls {
-        let session = tls.new_session().map_err(|_| Ending::Disconnected)?;
+        let session = tls
+            .new_session()
+            .map_err(|_| ConnectionError::Lost(io::ErrorKind::InvalidData))?;
         match conn.handshake_by(session, &deadline) {
             Ok(()) => {}
             Err(ConnectionError::Insecure { message }) => {
-                return Err(Ending::refused(RefusalCode::InvalidRequest, message));
+                return Err(Ending::refused_for(
+                    Reason::NoEncryption,
+                    RefusalCode::InvalidRequest,
+                    message,
+                ));
             }
             Err(err) => return Err(err.into()),
         }
@@ -414,12 +518,14 @@ fn log_in(
             "login refused; check your token",
         ));
     };
+    log.set_user(user.name());
     let user_conn = user
         .budgets()
         .connections()
         .try_claim_or_limit(1)
         .map_err(|limit| {
-            Ending::refused(
+            Ending::refused_for(
+                Reason::UserConnections,
                 RefusalCode::UserLimit,
                 format!(
                     "you already hold your limit of {limit} connections; close another connection or batch and try again"
@@ -427,7 +533,8 @@ fn log_in(
             )
         })?;
     let server_conn = budgets.connections.try_claim_or_limit(1).map_err(|limit| {
-        Ending::refused(
+        Ending::refused_for(
+            Reason::ServerConnections,
             RefusalCode::ServerFull,
             format!("server already holds its limit of {limit} connections; try again later"),
         )
@@ -435,6 +542,7 @@ fn log_in(
     let mut out = Vec::new();
     encode_logged_in(&mut out);
     conn.send_by(&out, &deadline)?;
+    log.login();
     // Leave the lobby only after `LoggedIn` has been sent.
     *entry = Entry::Authenticated {
         _user_conn: user_conn,
@@ -445,7 +553,8 @@ fn log_in(
 
 fn check_not_removed(user: Option<&User>) -> Result<(), Ending> {
     if user.is_some_and(User::is_removed) {
-        return Err(Ending::refused(
+        return Err(Ending::refused_for(
+            Reason::AccessWithdrawn,
             RefusalCode::LoginRefused,
             "access was withdrawn; ask the server owner for a new token",
         ));
@@ -466,7 +575,7 @@ fn receive_open(
     let allowed = [MessageKind::List, MessageKind::Open, MessageKind::Login];
     loop {
         if !wait_for_request(conn, &deadline, access, user)? {
-            return Err(Ending::Disconnected);
+            return Err(ConnectionError::TimedOut.into());
         }
         let kind = conn.receive_by(&allowed, None, &mut body, &deadline)?;
         check_not_removed(user)?;
@@ -633,7 +742,7 @@ fn claim_batch_guards(
                             "batch needs {needed} bytes, which does not fit in your memory limit of {limit} bytes; close another batch or request fewer environments"
                         )
                     };
-                    Ending::refused(RefusalCode::UserLimit, message)
+                    Ending::refused_for(Reason::UserMemory, RefusalCode::UserLimit, message)
                 })?,
         ),
         None => None,
@@ -648,7 +757,8 @@ fn claim_batch_guards(
         ));
     };
     let Some(server_memory) = budgets.memory.try_claim(needed) else {
-        return Err(Ending::refused(
+        return Err(Ending::refused_for(
+            Reason::ServerMemory,
             RefusalCode::ServerFull,
             format!(
                 "batch needs {needed} bytes, which does not fit in the server's {} byte memory limit; try again later or request fewer environments",
@@ -704,6 +814,8 @@ fn run_request(
     Ok(())
 }
 
+/// Serves a connection until it ends. Returns `Ok` if a batch was open, whose end is then in the
+/// log, and `Err` if the connection ended before that.
 fn serve_batch(
     conn: &mut Connection,
     config: &ServerConfig,
@@ -711,8 +823,18 @@ fn serve_batch(
     budgets: &ServerBudgets,
     access: &Access,
     entry: &mut Entry,
-) -> Result<Infallible, Ending> {
-    let user = log_in(conn, config, budgets, access, entry)?;
+    log: &mut ConnectionLog,
+) -> Result<Ending, Ending> {
+    let user = log_in(conn, config, budgets, access, entry, log).inspect_err(|ending| {
+        // Port scanners leave by themselves, and that is not worth a record.
+        match ending {
+            Ending::Disconnected(ConnectionError::TimedOut) => log.refused(Reason::TimedOut),
+            Ending::Disconnected(ConnectionError::Lost(io::ErrorKind::InvalidData)) => {
+                log.refused(Reason::HandshakeFailed);
+            }
+            _ => {}
+        }
+    })?;
     let user = user.as_deref();
     let req = receive_open(conn, registry, access, user)?;
     let (prepared, shape, needed) = prepare_open(&req, config, registry)?;
@@ -727,21 +849,37 @@ fn serve_batch(
         prepared.build(req.count, req.autoreset)?
     };
 
+    let name = desc.name.clone();
     send_opened(conn, desc, &*batch)?;
 
+    let mut batch_log = log.batch_opened(&name, req.count, needed);
+    let Err(ending) = serve_requests(conn, config, access, user, &shape, &mut *batch);
+    batch_log.end(ending.reason());
+    Ok(ending)
+}
+
+/// Answers every `Reset` and `Step` of an open batch until it ends.
+fn serve_requests(
+    conn: &mut Connection,
+    config: &ServerConfig,
+    access: &Access,
+    user: Option<&User>,
+    shape: &BatchShape,
+    batch: &mut dyn Batch,
+) -> Result<Infallible, Ending> {
     let mut wire_in = Vec::with_capacity(shape.largest_request());
     let mut wire_out = Vec::with_capacity(HEADER_LEN + shape.largest_reply());
-    let mut actions = ActionBuffer::new(&shape);
+    let mut actions = ActionBuffer::new(shape);
     loop {
         wait_for_next_request(conn, config.idle_timeout, access, user)?;
         let allowed = [MessageKind::Reset, MessageKind::Step];
-        let kind = conn.receive(&allowed, Some(&shape), &mut wire_in)?;
+        let kind = conn.receive(&allowed, Some(shape), &mut wire_in)?;
         run_request(
             kind,
             &wire_in,
-            &shape,
+            shape,
             &mut actions,
-            &mut *batch,
+            batch,
             user,
             &mut wire_out,
         )?;
@@ -804,8 +942,14 @@ mod tests {
         start_server_with(config, Registry::with_builtins())
     }
 
+    /// Keeps the log of a server with users out of the output of the tests.
+    fn without_log(mut config: ServerConfig) -> ServerConfig {
+        config.log.target = LogTarget::Off;
+        config
+    }
+
     fn start_server_with(config: ServerConfig, registry: Registry) -> SocketAddr {
-        let server = Server::bind(config, registry).unwrap();
+        let server = Server::bind(without_log(config), registry).unwrap();
         let addr = server.local_addr().unwrap();
         thread::spawn(move || server.run());
         addr
@@ -2487,7 +2631,7 @@ mod tests {
             ServerConfig {
                 address: "127.0.0.1:0".to_string(),
                 users: Some(PathBuf::from("users.txt")),
-                ..ServerConfig::default()
+                ..without_log(ServerConfig::default())
             },
             Registry::with_builtins(),
         )
@@ -2563,7 +2707,7 @@ mod tests {
             login_timeout: Duration,
             refresh_interval: Duration,
         ) -> SocketAddr {
-            let mut server = Server::bind(config, Registry::with_builtins()).unwrap();
+            let mut server = Server::bind(without_log(config), Registry::with_builtins()).unwrap();
             server.access.login_timeout = login_timeout;
             server.access.refresh_interval = refresh_interval;
             let addr = server.local_addr().unwrap();
@@ -2610,7 +2754,7 @@ mod tests {
                 ServerConfig {
                     address: "127.0.0.1:0".to_string(),
                     users: Some(bad_file),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
             )
@@ -2624,7 +2768,7 @@ mod tests {
                 ServerConfig {
                     address: "0.0.0.0:0".to_string(),
                     users: Some(good_file),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
             )
@@ -2645,7 +2789,7 @@ mod tests {
                     address: "127.0.0.1:0".to_string(),
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 LOGIN_TIMEOUT,
                 REFRESH_INTERVAL,
@@ -2770,7 +2914,7 @@ mod tests {
                     address: "127.0.0.1:0".to_string(),
                     timeout: Duration::from_secs(30),
                     users: Some(users_path.clone()),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Duration::from_millis(250),
                 REFRESH_INTERVAL,
@@ -2813,7 +2957,7 @@ mod tests {
                     address: "127.0.0.1:0".to_string(),
                     timeout: Duration::from_millis(200),
                     users: Some(users_path),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Duration::from_secs(10),
                 REFRESH_INTERVAL,
@@ -2872,7 +3016,7 @@ mod tests {
                         max_connections: 8,
                         timeout: TEST_TIMEOUT,
                         users: Some(users_path.clone()),
-                        ..ServerConfig::default()
+                        ..without_log(ServerConfig::default())
                     },
                     LOGIN_TIMEOUT,
                     Duration::from_millis(30),
@@ -2936,7 +3080,7 @@ mod tests {
                         timeout: TEST_TIMEOUT,
                         idle_timeout: Some(Duration::from_millis(600)),
                         users: Some(idle_path.clone()),
-                        ..ServerConfig::default()
+                        ..without_log(ServerConfig::default())
                     },
                     LOGIN_TIMEOUT,
                     Duration::from_millis(30),
@@ -3014,7 +3158,7 @@ mod tests {
                     address: "127.0.0.1:0".to_string(),
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path.clone()),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
             )
@@ -3030,16 +3174,16 @@ mod tests {
             // 1. Half-written file: empty for one reading, then restored before the second.
             let original = fs::read(&users_path).unwrap();
             fs::write(&users_path, "").unwrap();
-            users.refresh();
+            users.refresh(&Log::OFF);
             fs::write(&users_path, &original).unwrap();
-            users.refresh();
-            users.refresh();
+            users.refresh(&Log::OFF);
+            users.refresh(&Log::OFF);
             alice.step(Actions::Discrete(&[0, 1])).unwrap();
 
             // 2. Mistake in the file for two readings removes nobody.
             fs::write(&users_path, "alice bad_hash\n").unwrap();
-            users.refresh();
-            users.refresh();
+            users.refresh(&Log::OFF);
+            users.refresh(&Log::OFF);
             alice.step(Actions::Discrete(&[0, 1])).unwrap();
         }
 
@@ -3056,7 +3200,7 @@ mod tests {
                     address: "127.0.0.1:0".to_string(),
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path.clone()),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 LOGIN_TIMEOUT,
                 Duration::from_millis(30),
@@ -3166,7 +3310,7 @@ mod tests {
             login_timeout: Duration,
             refresh_interval: Duration,
         ) -> SocketAddr {
-            let mut server = Server::bind(config, registry).unwrap();
+            let mut server = Server::bind(without_log(config), registry).unwrap();
             server.access.login_timeout = login_timeout;
             server.access.refresh_interval = refresh_interval;
             let addr = server.local_addr().unwrap();
@@ -3316,7 +3460,7 @@ mod tests {
                 ServerConfig {
                     address: "0.0.0.0:0".to_string(),
                     users: Some(users_path.clone()),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
             )
@@ -3331,7 +3475,7 @@ mod tests {
                     address: "0.0.0.0:0".to_string(),
                     users: Some(users_path),
                     certificate: Some(cert_files("server.pem", "server.key")),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
             )
@@ -3355,7 +3499,7 @@ mod tests {
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path.clone()),
                     certificate: Some(cert_files("server.pem", "server.key")),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
                 LOGIN_TIMEOUT,
@@ -3402,7 +3546,7 @@ mod tests {
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path),
                     certificate: Some(cert_files("server.pem", "server.key")),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
             ) {
@@ -3443,7 +3587,7 @@ mod tests {
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path),
                     certificate: Some(cert_files("server.pem", "server.key")),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 registry,
                 LOGIN_TIMEOUT,
@@ -3605,7 +3749,7 @@ mod tests {
                 address: "127.0.0.1:0".to_string(),
                 timeout: TEST_TIMEOUT,
                 users: Some(users_path),
-                ..ServerConfig::default()
+                ..without_log(ServerConfig::default())
             });
 
             for (addr, maybe_token) in [(plain_addr, None), (plain_users_addr, Some(token))] {
@@ -3827,7 +3971,7 @@ mod tests {
                         timeout: Duration::from_secs(5),
                         users: Some(users_path),
                         certificate: Some(cert_files("server.pem", "server.key")),
-                        ..ServerConfig::default()
+                        ..without_log(ServerConfig::default())
                     },
                     Registry::with_builtins(),
                     Duration::from_millis(250),
@@ -3998,7 +4142,7 @@ mod tests {
             login_timeout: Duration,
             refresh_interval: Duration,
         ) -> (SocketAddr, Arc<Users>, Arc<Lobby>) {
-            let mut server = Server::bind(config, registry).unwrap();
+            let mut server = Server::bind(without_log(config), registry).unwrap();
             server.access.login_timeout = login_timeout;
             server.access.refresh_interval = refresh_interval;
             let addr = server.local_addr().unwrap();
@@ -4103,7 +4247,7 @@ mod tests {
                     max_memory: 32 * MIB,
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path.clone()),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
                 LOGIN_TIMEOUT,
@@ -4199,8 +4343,8 @@ mod tests {
 
             // 4. Batch that fits once in alice's memory, and a second that does not fit now.
             set_user_line_limits(&users_path, "alice", "batches=2 memory-mib=1");
-            users.refresh();
-            users.refresh();
+            users.refresh(&Log::OFF);
+            users.refresh(&Log::OFF);
 
             let half_plus_count = 2_500;
             let half_plus_needed = cartpole_memory_needed(half_plus_count);
@@ -4242,7 +4386,7 @@ mod tests {
                     max_memory: 2 * MIB,
                     timeout: TEST_TIMEOUT,
                     users: Some(small_server_path),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
                 LOGIN_TIMEOUT,
@@ -4423,7 +4567,7 @@ mod tests {
                     timeout: TEST_TIMEOUT,
                     idle_timeout: Some(Duration::from_millis(250)),
                     users: Some(users_path.clone()),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 registry,
                 LOGIN_TIMEOUT,
@@ -4535,7 +4679,7 @@ mod tests {
                     max_memory: heavy_needed,
                     timeout: TEST_TIMEOUT,
                     users: Some(withdraw_path.clone()),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
                 LOGIN_TIMEOUT,
@@ -4585,7 +4729,7 @@ mod tests {
                     address: "127.0.0.1:0".to_string(),
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path.clone()),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
                 LOGIN_TIMEOUT,
@@ -4681,7 +4825,7 @@ mod tests {
                     address: "127.0.0.1:0".to_string(),
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
                 Duration::from_millis(200),
@@ -4726,7 +4870,7 @@ mod tests {
                     address: "127.0.0.1:0".to_string(),
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path.clone()),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 Registry::with_builtins(),
                 LOGIN_TIMEOUT,
@@ -4749,8 +4893,8 @@ mod tests {
                 format!("* batches=2 memory-mib=2 steps-at-once=2\n{alice_line}"),
             )
             .unwrap();
-            users.refresh();
-            users.refresh();
+            users.refresh(&Log::OFF);
+            users.refresh(&Log::OFF);
 
             let mut second = connect_cartpole_with_token(addr, count, &alice_token).unwrap();
             second.reset(Some(2)).unwrap();
@@ -4761,8 +4905,8 @@ mod tests {
                 format!("* batches=1 memory-mib=1 steps-at-once=1\n{alice_line}"),
             )
             .unwrap();
-            users.refresh();
-            users.refresh();
+            users.refresh(&Log::OFF);
+            users.refresh(&Log::OFF);
 
             first.step(Actions::Discrete(&vec![0u32; count])).unwrap();
             second.step(Actions::Discrete(&vec![1u32; count])).unwrap();
@@ -4997,7 +5141,7 @@ mod tests {
                     address: "127.0.0.1:0".to_string(),
                     timeout: TEST_TIMEOUT,
                     users: Some(users_path),
-                    ..ServerConfig::default()
+                    ..without_log(ServerConfig::default())
                 },
                 registry,
                 LOGIN_TIMEOUT,
@@ -5145,6 +5289,757 @@ mod tests {
             );
             drop(stalled_client);
             drop(other_batch);
+        }
+    }
+
+    mod log_tests {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+
+        use super::*;
+        use crate::remote::{log::Sink, protocol::encode_login};
+
+        /// Passes every line to the test, without its time.
+        struct Lines(Sender<String>);
+
+        impl Sink for Lines {
+            fn write(&mut self, line: &str) -> io::Result<()> {
+                let (_time, line) = line.trim_end_matches('\n').split_once(' ').unwrap();
+                let _ = self.0.send(line.to_string());
+                Ok(())
+            }
+        }
+
+        struct Seen {
+            lines: Receiver<String>,
+            all: Vec<String>,
+        }
+
+        impl Seen {
+            /// Waits for a line that contains `text`, and keeps every line on the way.
+            fn wait_for(&mut self, text: &str) -> &str {
+                loop {
+                    let line = self.lines.recv_timeout(TEST_TIMEOUT);
+                    let line =
+                        line.unwrap_or_else(|_| panic!("no {text:?} in the log: {:#?}", self.all));
+                    self.all.push(line);
+                    if self.all.last().unwrap().contains(text) {
+                        return self.all.last().unwrap();
+                    }
+                }
+            }
+
+            fn next(&mut self) -> &str {
+                self.wait_for("")
+            }
+        }
+
+        /// Starts a server whose log goes to the test, after `change` was applied to it.
+        fn start(
+            config: ServerConfig,
+            registry: Registry,
+            change: impl FnOnce(&mut Server),
+        ) -> (SocketAddr, Seen) {
+            let has_users = config.users.is_some();
+            let mut server = Server::bind(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    ..without_log(config)
+                },
+                registry,
+            )
+            .unwrap();
+            let (sender, lines) = channel();
+            let hour = Duration::from_secs(3600);
+            server.log = Log::start(Lines(sender), has_users, true, hour).unwrap();
+            change(&mut server);
+            let address = server.local_addr().unwrap();
+            thread::spawn(move || server.run());
+            let mut seen = Seen { lines, all: vec![] };
+            seen.wait_for("server-started");
+            (address, seen)
+        }
+
+        fn start_open(config: ServerConfig) -> (SocketAddr, Seen) {
+            start(config, Registry::with_builtins(), |_| {})
+        }
+
+        fn send_open(conn: &mut Connection, change: impl FnOnce(&mut OpenRequest)) {
+            let mut request = cartpole_open_req(2);
+            change(&mut request);
+            let mut out = Vec::new();
+            encode_open(&request, &mut out).unwrap();
+            conn.send(&out).unwrap();
+        }
+
+        #[test]
+        fn test_a_batch_leaves_two_records_whatever_it_steps() {
+            let (address, mut seen) = start_open(ServerConfig::default());
+            let mut batch = connect_remote_cartpole(address, 2).unwrap();
+            batch.reset(Some(1)).unwrap();
+            for _ in 0..1_000 {
+                batch.step(Actions::Discrete(&[0, 1])).unwrap();
+            }
+            drop(batch);
+            seen.wait_for("batch-ended");
+            let version = env!("CARGO_PKG_VERSION");
+            assert_eq!(
+                seen.all[..2],
+                [
+                    format!("server-started address={address} version={version} encrypted=no"),
+                    "batch-opened connection=1 address=127.0.0.1 environment=CartPole count=2 memory-mib=1".to_string(),
+                ]
+            );
+            let ended = "batch-ended connection=1 address=127.0.0.1 environment=CartPole reason=closed seconds=";
+            assert!(seen.all[2].starts_with(ended), "{}", seen.all[2]);
+            assert_eq!(seen.all.len(), 3);
+        }
+
+        #[test]
+        fn test_refused_requests_are_recorded_without_text_from_the_client() {
+            let (address, mut seen) = start_open(ServerConfig {
+                max_envs_per_batch: 100,
+                ..ServerConfig::default()
+            });
+            let forged = "Pong\n2026-12-30T00:00:00Z login user=alice \u{1b}[2J";
+            type Change = Box<dyn FnOnce(&mut OpenRequest)>;
+            let cases: Vec<(&str, Change)> = vec![
+                (
+                    "unknown-environment",
+                    Box::new(move |open| open.name = forged.to_string()),
+                ),
+                (
+                    "wrong-environment-version",
+                    Box::new(|open| open.env_version = Some(99)),
+                ),
+                ("invalid-settings", Box::new(|open| open.count = 0)),
+                ("batch-too-large", Box::new(|open| open.count = 101)),
+                (
+                    "unknown-setting",
+                    Box::new(move |open| open.settings[0].0 = forged.to_string()),
+                ),
+                (
+                    "wrong-setting-type",
+                    Box::new(move |open| open.settings[0].1 = Value::Text(forged.to_string())),
+                ),
+            ];
+            let mut number = 0;
+            let mut expect = |seen: &mut Seen, reason: &str| {
+                number += 1;
+                assert_eq!(
+                    seen.next(),
+                    format!("refused connection={number} address=127.0.0.1 reason={reason}")
+                );
+            };
+            for (reason, change) in cases {
+                send_open(&mut raw_connect(address), change);
+                expect(&mut seen, reason);
+            }
+
+            let mut out = Vec::new();
+            encode_login("rgym_forged", &mut out);
+            raw_connect(address).send(&out).unwrap();
+            expect(&mut seen, "invalid-request");
+
+            encode_list(&mut out);
+            out[HEADER_LEN + 4] ^= 0x40; // the version follows a marker of four bytes
+            raw_connect(address).send(&out).unwrap();
+            expect(&mut seen, "wrong-version");
+        }
+
+        #[test]
+        fn test_limits_of_the_server_are_told_apart() {
+            let registry = Registry::with_builtins();
+            let prepared = registry.prepare_named("CartPole", &[]).unwrap();
+            let shape =
+                BatchShape::for_spaces(2, prepared.observation_space(), prepared.action_space())
+                    .unwrap();
+            let needed = batch_memory_needed(&*prepared, &shape);
+            for (reason, config) in [
+                (
+                    "server-connections",
+                    ServerConfig {
+                        max_connections: 1,
+                        ..ServerConfig::default()
+                    },
+                ),
+                (
+                    "server-batches",
+                    ServerConfig {
+                        max_batches: 1,
+                        ..ServerConfig::default()
+                    },
+                ),
+                (
+                    "server-memory",
+                    ServerConfig {
+                        max_memory: needed,
+                        ..ServerConfig::default()
+                    },
+                ),
+            ] {
+                let (address, mut seen) = start_open(config);
+                let _batch = connect_remote_cartpole(address, 2).unwrap();
+                seen.wait_for("batch-opened");
+                assert!(connect_remote_cartpole(address, 2).is_err());
+                assert_eq!(
+                    seen.next(),
+                    format!("refused connection=2 address=127.0.0.1 reason={reason}")
+                );
+            }
+        }
+
+        #[test]
+        fn test_the_end_of_a_batch_says_why() {
+            let mut registry = Registry::with_builtins();
+            registry.add::<PanickingConfig>().unwrap();
+            let (address, mut seen) = start(
+                ServerConfig {
+                    timeout: Duration::from_millis(300),
+                    idle_timeout: Some(Duration::from_millis(600)),
+                    ..ServerConfig::default()
+                },
+                registry,
+                |_| {},
+            );
+            let mut expect = |reason: &str| {
+                let ended = seen.wait_for("batch-ended").to_string();
+                assert!(ended.contains(&format!(" reason={reason} ")), "{ended}");
+            };
+
+            let (_idle, _) = open_raw_cartpole(address, 2);
+            expect("idle");
+
+            let (mut stalled, _) = open_raw_cartpole(address, 2);
+            let mut step = Vec::new();
+            encode_step(Actions::Discrete(&[0, 1]), &mut step);
+            stalled.send(&step[..step.len() - 1]).unwrap();
+            expect("timed-out");
+
+            let (mut wrong, _) = open_raw_cartpole(address, 2);
+            step[HEADER_LEN] = 9; // CartPole has the actions 0 and 1
+            wrong.send(&step).unwrap();
+            expect("invalid-request");
+
+            // A connection that is reset instead of closed, as when a machine is switched off.
+            let stream = TcpStream::connect(address).unwrap();
+            let handle = stream.try_clone().unwrap();
+            let mut reset = Connection::new(stream, TEST_TIMEOUT).unwrap();
+            send_open(&mut reset, |_| {});
+            let mut body = Vec::new();
+            reset.receive(ANY_KIND, None, &mut body).unwrap();
+            SockRef::from(&handle)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop((reset, handle));
+            expect("connection-lost");
+
+            let spec = BatchSpec::new(PanickingConfig::default(), 1);
+            let mut doomed = RemoteBatch::connect(
+                &spec.prepare_remote().unwrap(),
+                1,
+                Autoreset::SameStep,
+                &RemoteConfig::new(address.to_string()),
+            )
+            .unwrap();
+            assert!(doomed.step(Actions::Discrete(&[0])).is_err());
+            expect("panicked");
+        }
+
+        #[test]
+        fn test_a_server_without_users_has_no_log() {
+            let server = Server::bind(
+                ServerConfig {
+                    address: "127.0.0.1:0".to_string(),
+                    ..ServerConfig::default()
+                },
+                Registry::with_builtins(),
+            )
+            .unwrap();
+            assert!(!server.log.is_on());
+        }
+
+        #[test]
+        fn test_bind_explains_a_missing_log_directory() {
+            let config = ServerConfig {
+                address: "127.0.0.1:0".to_string(),
+                log: LogConfig {
+                    target: LogTarget::Directory {
+                        path: PathBuf::from("no-such-log-directory"),
+                        days: 14,
+                    },
+                    addresses: true,
+                },
+                ..ServerConfig::default()
+            };
+            let err = Server::bind(config, Registry::with_builtins())
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("no-such-log-directory"), "{err}");
+        }
+
+        #[cfg(feature = "tls")]
+        mod access {
+            use std::{
+                fs,
+                path::Path,
+                sync::{Mutex, atomic::AtomicU64},
+            };
+
+            use super::*;
+            use crate::remote::{
+                client::Tls,
+                users::{add_users, remove_user},
+            };
+
+            const TICK: Duration = Duration::from_millis(20);
+
+            struct TempDir(PathBuf);
+
+            impl TempDir {
+                fn new() -> Self {
+                    static COUNTER: AtomicU64 = AtomicU64::new(0);
+                    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                    let path = std::env::temp_dir().join(format!(
+                        "rusty-gym-server-log-test-{}-{id}",
+                        std::process::id()
+                    ));
+                    fs::create_dir_all(&path).unwrap();
+                    TempDir(path)
+                }
+
+                fn file(&self, name: &str) -> PathBuf {
+                    self.0.join(name)
+                }
+
+                /// Makes a list of users and returns their tokens.
+                fn users(&self, names: &[&str]) -> (PathBuf, Vec<String>) {
+                    let path = self.file("users.txt");
+                    let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+                    let users = add_users(&path, &names).unwrap();
+                    (path, users.into_iter().map(|(_, token)| token).collect())
+                }
+
+                fn certificate(&self) -> CertificateFiles {
+                    let files = CertificateFiles {
+                        chain: self.file("cert.pem"),
+                        key: self.file("key.pem"),
+                    };
+                    fs::copy(fixture("server.pem"), &files.chain).unwrap();
+                    fs::copy(fixture("server.key"), &files.key).unwrap();
+                    files
+                }
+            }
+
+            impl Drop for TempDir {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+
+            fn fixture(name: &str) -> PathBuf {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/data/tls")
+                    .join(name)
+            }
+
+            fn start_access(config: ServerConfig) -> (SocketAddr, Seen) {
+                start(config, Registry::with_builtins(), |server| {
+                    server.access.refresh_interval = TICK;
+                })
+            }
+
+            fn with_users(path: &Path) -> ServerConfig {
+                ServerConfig {
+                    users: Some(path.to_path_buf()),
+                    ..ServerConfig::default()
+                }
+            }
+
+            fn connect(
+                address: SocketAddr,
+                token: &str,
+                count: usize,
+            ) -> Result<RemoteBatch, ConnectionError> {
+                let spec = BatchSpec::new(CartPoleConfig::default(), count);
+                let config = RemoteConfig {
+                    timeout: TEST_TIMEOUT,
+                    token: Some(Token::new(token).unwrap()),
+                    ..RemoteConfig::new(address.to_string())
+                };
+                RemoteBatch::connect(
+                    &spec.prepare_remote().unwrap(),
+                    count,
+                    spec.autoreset,
+                    &config,
+                )
+            }
+
+            fn log_in(address: SocketAddr, token: &str) -> Connection {
+                let mut conn = raw_connect(address);
+                let mut out = Vec::new();
+                encode_login(token, &mut out);
+                conn.send(&out).unwrap();
+                conn.receive(ANY_KIND, None, &mut Vec::new()).unwrap();
+                conn
+            }
+
+            /// Changes the line of one user and leaves the rest of the file alone.
+            fn change_line(path: &Path, name: &str, change: impl Fn(&str) -> String) {
+                let text = fs::read_to_string(path).unwrap();
+                let lines: Vec<_> = text
+                    .lines()
+                    .map(|line| match line.starts_with(name) {
+                        true => change(line),
+                        false => line.to_string(),
+                    })
+                    .collect();
+                fs::write(path, lines.join("\n")).unwrap();
+            }
+
+            #[test]
+            fn test_logins_and_limits_name_the_user() {
+                let dir = TempDir::new();
+                let (path, tokens) = dir.users(&["alice", "bob"]);
+                change_line(&path, "alice", |line| format!("{line} batches=1"));
+                change_line(&path, "bob", |line| format!("{line} memory-mib=1"));
+                let (address, mut seen) = start_access(with_users(&path));
+                assert!(seen.all[0].contains(" users=2 encrypted=no"));
+
+                assert!(connect(address, "rgym_wrong", 2).is_err());
+                assert_eq!(
+                    seen.next(),
+                    "login-refused connection=1 address=127.0.0.1 reason=unknown-token"
+                );
+                send_open(&mut raw_connect(address), |_| {});
+                assert_eq!(
+                    seen.next(),
+                    "login-refused connection=2 address=127.0.0.1 reason=no-login"
+                );
+
+                let _alice = connect(address, &tokens[0], 2).unwrap();
+                assert_eq!(
+                    seen.next(),
+                    "login connection=3 user=alice address=127.0.0.1"
+                );
+                assert_eq!(
+                    seen.next(),
+                    "batch-opened connection=3 user=alice address=127.0.0.1 environment=CartPole count=2 memory-mib=1"
+                );
+                assert!(connect(address, &tokens[0], 2).is_err());
+                assert_eq!(
+                    seen.wait_for("refused"),
+                    "refused connection=4 user=alice address=127.0.0.1 reason=user-batches"
+                );
+                assert!(connect(address, &tokens[1], 20_000).is_err());
+                assert_eq!(
+                    seen.wait_for("refused"),
+                    "refused connection=5 user=bob address=127.0.0.1 reason=user-memory"
+                );
+                // Alice has room for four connections besides the one with her batch.
+                let _held: Vec<_> = (0..4).map(|_| log_in(address, &tokens[0])).collect();
+                log_in(address, &tokens[0]);
+                assert_eq!(
+                    seen.wait_for("refused"),
+                    "refused connection=10 user=alice address=127.0.0.1 reason=user-connections"
+                );
+            }
+
+            #[test]
+            fn test_a_full_server_is_recorded_for_a_user() {
+                let dir = TempDir::new();
+                let (path, tokens) = dir.users(&["alice", "bob"]);
+                let (address, mut seen) = start_access(ServerConfig {
+                    max_connections: 1,
+                    ..with_users(&path)
+                });
+                let _alice = log_in(address, &tokens[0]);
+                log_in(address, &tokens[1]);
+                assert_eq!(
+                    seen.wait_for("refused"),
+                    "refused connection=2 user=bob address=127.0.0.1 reason=server-connections"
+                );
+            }
+
+            #[test]
+            fn test_withdrawn_access_is_recorded_for_that_user_only() {
+                let dir = TempDir::new();
+                let (path, tokens) = dir.users(&["alice", "bob"]);
+                let (address, mut seen) = start_access(with_users(&path));
+                let _alice = connect(address, &tokens[0], 2).unwrap();
+                let mut bob = connect(address, &tokens[1], 2).unwrap();
+                remove_user(&path, "alice").unwrap();
+                assert_eq!(
+                    seen.wait_for("access-withdrawn"),
+                    "access-withdrawn user=alice reason=removed"
+                );
+                let ended = seen.wait_for("batch-ended");
+                assert!(ended.contains("user=alice"), "{ended}");
+                assert!(ended.contains("reason=access-withdrawn"), "{ended}");
+                bob.reset(Some(1)).unwrap();
+
+                add_users(&path, &["carol".to_string()]).unwrap();
+                assert_eq!(seen.next(), "user-added user=carol");
+
+                change_line(&path, "bob", |line| {
+                    let last = if line.ends_with('0') { "1" } else { "0" };
+                    format!("{}{last}", &line[..line.len() - 1])
+                });
+                // Bob's connection may notice before the change is recorded.
+                seen.wait_for("user-added user=bob");
+                seen.wait_for("batch-ended");
+                assert!(
+                    seen.all
+                        .contains(&"access-withdrawn user=bob reason=new-token".to_string())
+                );
+                let ended: Vec<_> = seen.all.iter().filter(|l| l.contains("ended")).collect();
+                assert_eq!(ended.len(), 2);
+
+                fs::write(&path, "bob").unwrap();
+                seen.wait_for("users-file-refused reason=");
+            }
+
+            #[test]
+            fn test_failures_before_login_say_why() {
+                let dir = TempDir::new();
+                let (path, _) = dir.users(&["alice"]);
+                let (address, mut seen) = start(
+                    ServerConfig {
+                        certificate: Some(dir.certificate()),
+                        ..with_users(&path)
+                    },
+                    Registry::with_builtins(),
+                    |server| {
+                        server.access.refresh_interval = TICK;
+                        server.access.login_timeout = Duration::from_millis(400);
+                        server.lobby = Arc::new(Lobby::new(1, 1));
+                    },
+                );
+                let refused = |number: u32, reason: &str| {
+                    format!("login-refused connection={number} address=127.0.0.1 reason={reason}")
+                };
+                // Each one waits for its record, and then for the only place to come back.
+                let send = |bytes: &[u8]| {
+                    let mut stream = TcpStream::connect(address).unwrap();
+                    stream.write_all(bytes).unwrap();
+                    stream
+                };
+                let mut hello = Vec::new();
+                encode_list(&mut hello);
+                let _plain = send(&hello);
+                assert_eq!(seen.next(), refused(1, "no-encryption"));
+
+                let first = seen.all.len();
+                retry_until(TEST_TIMEOUT, || {
+                    let _alert = send(&[21, 3, 3, 0, 2, 2, 40]); // a fatal alert
+                    match seen.next().split("reason=").nth(1) {
+                        Some("handshake-failed") => Ok(()),
+                        other => Err(format!("{other:?}")),
+                    }
+                });
+
+                // Whoever leaves without a word is not recorded.
+                let quiet = seen.all.len();
+                retry_until(TEST_TIMEOUT, || {
+                    let _silent = send(&[]);
+                    let turned_away = send(&[]);
+                    seen.wait_for("login-refused");
+                    drop(turned_away);
+                    match seen.all.last().unwrap().contains("no-place") {
+                        true => Ok(()),
+                        false => Err("the only place was free"),
+                    }
+                });
+                assert!(
+                    seen.all[first..quiet]
+                        .iter()
+                        .all(|line| line.contains("handshake-failed") || line.contains("no-place"))
+                );
+                retry_until(TEST_TIMEOUT, || {
+                    let _stalled = send(&[]);
+                    match seen.next().contains("timed-out") {
+                        true => Ok(()),
+                        false => Err("turned away"),
+                    }
+                });
+
+                fs::copy(fixture("renewed.key"), dir.file("key.pem")).unwrap();
+                seen.wait_for("certificate-refused reason=");
+                fs::copy(fixture("renewed.pem"), dir.file("cert.pem")).unwrap();
+                assert_eq!(seen.next(), "certificate-renewed");
+            }
+
+            #[test]
+            fn test_no_token_hash_or_key_reaches_the_log() {
+                let dir = TempDir::new();
+                let (path, tokens) = dir.users(&["alice"]);
+                let certificate = dir.certificate();
+                let token = &tokens[0];
+                let hash_of = |path: &Path| {
+                    let text = fs::read_to_string(path).unwrap();
+                    let line = text.lines().find(|line| line.starts_with("alice")).unwrap();
+                    line.split_whitespace().nth(1).unwrap().to_string()
+                };
+                let hash = hash_of(&path);
+                let logs = dir.file("logs");
+                fs::create_dir(&logs).unwrap();
+                let mut server = Server::bind(
+                    ServerConfig {
+                        address: "127.0.0.1:0".to_string(),
+                        certificate: Some(certificate.clone()),
+                        log: LogConfig {
+                            target: LogTarget::Directory {
+                                path: logs.clone(),
+                                days: 14,
+                            },
+                            addresses: true,
+                        },
+                        ..with_users(&path)
+                    },
+                    Registry::with_builtins(),
+                )
+                .unwrap();
+                server.access.refresh_interval = TICK;
+                let address = server.local_addr().unwrap();
+                thread::spawn(move || server.run());
+
+                let read_log = || {
+                    let files = fs::read_dir(&logs).unwrap();
+                    files
+                        .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+                        .collect::<String>()
+                };
+                let wait_for = |text: &str| {
+                    retry_until(TEST_TIMEOUT, || {
+                        let log = read_log();
+                        match log.contains(text) {
+                            true => Ok(()),
+                            false => Err(log),
+                        }
+                    });
+                };
+                let config = |token: &str| RemoteConfig {
+                    timeout: TEST_TIMEOUT,
+                    tls: Tls::Certificate(fs::read(fixture("server.pem")).unwrap()),
+                    token: Some(Token::new(token).unwrap()),
+                    ..RemoteConfig::new(address.to_string())
+                };
+                let open = |spec: BatchSpec| {
+                    crate::open::open(&spec, &crate::open::Location::Remote(config(token)))
+                };
+
+                let mut batch = open(BatchSpec::named("CartPole", 2)).unwrap();
+                batch.reset(Some(1)).unwrap();
+                wait_for("batch-opened");
+                let mistyped = format!("{token}x");
+                assert!(list_environments(&config(&mistyped)).is_err());
+                wait_for("reason=unknown-token");
+                assert!(open(BatchSpec::named(token.clone(), 2)).is_err());
+                wait_for("reason=unknown-environment");
+                let setting = BatchSpec::named("CartPole", 2).set(token.clone(), 1.0);
+                assert!(open(setting).is_err());
+                wait_for("reason=unknown-setting");
+
+                // Files with a secret in the wrong place.
+                for (line, text) in [
+                    format!("{token} {hash}\n"),
+                    format!("alice {token}\n"),
+                    format!("{hash} alice\n"),
+                    format!("alice {hash} {token}\n"),
+                    format!("alice {hash} batches={token}\n"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let before = read_log().matches("users-file-refused").count();
+                    // The server reports the same mistake in the same line only once.
+                    fs::write(&path, "\n".repeat(line) + &text).unwrap();
+                    retry_until(TEST_TIMEOUT, || {
+                        match read_log().matches("users-file-refused").count() > before {
+                            true => Ok(()),
+                            false => Err(text.replace(token, "TOKEN").replace(&hash, "HASH")),
+                        }
+                    });
+                }
+                let key = fs::read_to_string(&certificate.key).unwrap();
+                fs::write(&certificate.key, key.replace("-----END", "----END")).unwrap();
+                wait_for("certificate-refused");
+
+                let log = read_log();
+                let secret_line = key.lines().nth(1).unwrap();
+                for secret in [&token[5..], &hash, secret_line] {
+                    assert!(secret.len() > 30);
+                    assert!(!log.contains(secret), "a secret is in the log");
+                }
+                assert!(!log.contains("rgym_"), "{log}");
+            }
+
+            /// Writes nothing until the test lets go of the lock.
+            struct Blocked(Arc<Mutex<()>>);
+
+            impl Sink for Blocked {
+                fn write(&mut self, _line: &str) -> io::Result<()> {
+                    drop(self.0.lock());
+                    Ok(())
+                }
+            }
+
+            #[test]
+            fn test_a_blocked_log_stops_nobody() {
+                let dir = TempDir::new();
+                let (path, tokens) = dir.users(&["alice", "bob"]);
+                let gate = Arc::new(Mutex::new(()));
+                let _blocked = gate.lock().unwrap();
+                let hour = Duration::from_secs(3600);
+                let log = Log::start(Blocked(Arc::clone(&gate)), true, true, hour).unwrap();
+                let mut server = Server::bind(
+                    ServerConfig {
+                        address: "127.0.0.1:0".to_string(),
+                        ..without_log(with_users(&path))
+                    },
+                    Registry::with_builtins(),
+                )
+                .unwrap();
+                server.access.refresh_interval = TICK;
+                // The queue is full from the start, so every record of this test is lost.
+                for _ in 0..2_000 {
+                    log.certificate_renewed();
+                }
+                server.log = log;
+                let address = server.local_addr().unwrap();
+                thread::spawn(move || server.run());
+
+                let mut bob = connect(address, &tokens[1], 2).unwrap();
+                for _ in 0..3 {
+                    let mut alice = connect(address, &tokens[0], 2).unwrap();
+                    alice.reset(Some(1)).unwrap();
+                    alice.step(Actions::Discrete(&[0, 1])).unwrap();
+                    bob.reset(Some(1)).unwrap();
+                }
+                remove_user(&path, "bob").unwrap();
+                retry_until(TEST_TIMEOUT, || match bob.reset(Some(1)) {
+                    Err(_) => Ok(()),
+                    Ok(_) => Err("Bob is still there"),
+                });
+            }
+
+            #[test]
+            fn test_a_server_with_users_has_a_log() {
+                let dir = TempDir::new();
+                let (path, _) = dir.users(&["alice"]);
+                let bind = |target| {
+                    let config = ServerConfig {
+                        address: "127.0.0.1:0".to_string(),
+                        log: LogConfig {
+                            target,
+                            addresses: true,
+                        },
+                        ..with_users(&path)
+                    };
+                    Server::bind(config, Registry::with_builtins()).unwrap()
+                };
+                assert!(bind(LogTarget::Auto).log.is_on());
+                assert!(!bind(LogTarget::Off).log.is_on());
+            }
         }
     }
 }

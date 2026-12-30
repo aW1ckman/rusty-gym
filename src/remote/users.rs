@@ -17,7 +17,8 @@ use aws_lc_rs::{digest, rand as crypto_rand};
 
 use crate::remote::{
     limits::{UserBudgets, UserLimits},
-    watch::{Watch, warn},
+    log::Log,
+    watch::Watch,
 };
 
 const MAX_USERS_FILE_LEN: usize = 16 * 1024 * 1024;
@@ -119,7 +120,7 @@ impl std::error::Error for UsersError {}
 
 /// One user loaded from the users file.
 pub(super) struct User {
-    pub(super) name: String,
+    name: String,
     removed: AtomicBool,
     budgets: UserBudgets,
 }
@@ -138,6 +139,10 @@ impl User {
         self.removed.load(Ordering::Relaxed)
     }
 
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Returns the resource budgets and step gate for this user.
     pub(super) fn budgets(&self) -> &UserBudgets {
         &self.budgets
@@ -152,6 +157,13 @@ struct UserEntry {
     name: String,
     hash: [u8; SHA256_BYTES],
     limits: UserLimits,
+}
+
+/// Users whose token began or stopped working with a new version of the file.
+#[derive(Default)]
+struct Changes {
+    added: Vec<Arc<User>>,
+    withdrawn: Vec<Arc<User>>,
 }
 
 /// Live set of users shared by every connection on a server.
@@ -186,16 +198,28 @@ impl Users {
         map.get(&hash).map(Arc::clone)
     }
 
-    /// Re-reads the users file and applies new contents once two readings in a row agree.
-    /// Keeps existing users on any read or syntax error and writes each distinct reason to stderr
-    /// once.
-    pub(super) fn refresh(&self) {
-        self.refresh_with(|reason| {
-            warn(&format!("users file not reloaded: {reason}"));
-        });
+    /// Returns how many users there are.
+    pub(super) fn count(&self) -> usize {
+        let map = self.by_hash.read().unwrap_or_else(|err| err.into_inner());
+        map.len()
     }
 
-    fn refresh_with(&self, report: impl FnMut(&str)) {
+    /// Re-reads the users file and applies new contents once two readings in a row agree.
+    /// Keeps existing users on any read or syntax error. Records in `log` who was added or
+    /// withdrawn, and each distinct reason for an error once.
+    pub(super) fn refresh(&self, log: &Log) {
+        let changes = self.refresh_with(|reason| log.users_file_refused(reason));
+        for user in &changes.withdrawn {
+            let has_new_token = changes.added.iter().any(|added| added.name == user.name);
+            log.access_withdrawn(&user.name, has_new_token);
+        }
+        for user in &changes.added {
+            log.user_added(&user.name);
+        }
+    }
+
+    fn refresh_with(&self, report: impl FnMut(&str)) -> Changes {
+        let mut changes = Changes::default();
         self.watch.refresh(
             || read_file_limited(&self.path),
             |bytes| parse_users(&self.path, bytes),
@@ -208,7 +232,11 @@ impl Users {
                             existing.budgets.set_limits(entry.limits);
                             Arc::clone(existing)
                         }
-                        _ => Arc::new(User::new(entry.name, entry.limits)),
+                        _ => {
+                            let user = Arc::new(User::new(entry.name, entry.limits));
+                            changes.added.push(Arc::clone(&user));
+                            user
+                        }
                     };
                     new_map.insert(entry.hash, user);
                 }
@@ -218,12 +246,14 @@ impl Users {
                         .is_some_and(|current| Arc::ptr_eq(current, old_user));
                     if !kept {
                         old_user.mark_removed();
+                        changes.withdrawn.push(Arc::clone(old_user));
                     }
                 }
                 *old_map = new_map;
             },
             report,
         );
+        changes
     }
 }
 
