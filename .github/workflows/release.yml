@@ -22,24 +22,34 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # A pull request runs these by itself.
-  tests:
-    name: Tests
-    if: github.ref_type == 'tag'
-    uses: ./.github/workflows/test.yml
-
   check:
     name: Version, crate and licences
     # The jobs that build need this one, so they are skipped with it.
     if: github.ref_type == 'tag' || contains(github.event.pull_request.labels.*.name, 'release')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - if: github.ref_type == 'tag'
         run: python3 .github/release/check.py "$GITHUB_REF_NAME"
+      # Running the tests again would need a second macOS machine, and those are hard to get. Only
+      # a push to main or to a branch for urgent fixes counts, because it always includes macOS.
+      - name: Check that all tests passed for this commit
+        if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh run list --workflow test.yml --commit "$GITHUB_SHA" --event push \
+            --status success --json databaseId --jq length)
+          if [ "$passed" = 0 ]; then
+            echo "::error::the tests have not passed for this commit; wait for them on its branch, then run this job again"
+            exit 1
+          fi
       - run: cargo publish --dry-run --locked
       - run: cargo install cargo-about --version 0.9.3 --locked --features cli
       - run: >-
@@ -130,7 +140,7 @@ jobs:
   trial:
     name: Publish to TestPyPI
     if: github.ref_type == 'tag' && contains(github.ref_name, '-')
-    needs: [tests, package, source]
+    needs: [package, source]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: trial
@@ -152,7 +162,7 @@ jobs:
   pypi:
     name: Publish to PyPI
     if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
-    needs: [tests, package, source]
+    needs: [package, source]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -172,7 +182,7 @@ jobs:
   crates-io:
     name: Publish to crates.io
     if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
-    needs: [tests, package, source]
+    needs: [package, source]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release

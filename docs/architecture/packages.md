@@ -106,13 +106,13 @@ A pushed tag such as `v0.1.1` starts the release workflow.
 4. It waits for the owner to approve in GitHub.
 5. It publishes to PyPI and to crates.io, in two separate jobs.
 
-The ordinary tests of the project run beside these steps, and nothing is published unless they pass too.
+The first step of a release also checks that the ordinary tests have passed for the same commit, on `main` or on a branch for urgent fixes. Those runs include macOS. Running them again would need a second macOS machine, and those are hard to get. A trial skips this check, because its commit is on no branch.
 
 A tag for a trial, such as `v0.1.1-rc.1`, goes to TestPyPI only and never to crates.io. A pull request with the label `release` runs the same builds and tests, and publishes nothing. Use it when a change touches the packages or their dependencies.
 
 Both sites trust this one workflow by name, so no password or token is stored anywhere. Only the publishing jobs get that permission. They upload files that earlier jobs built and tested, and compile nothing, so no code from a dependency runs beside it.
 
-Neither site lets anyone replace a published version. If one job fails, the owner runs only that job again. If a published file turns out to be faulty, the owner withdraws it and releases the next `z`. A macOS machine sometimes never arrives. The workflow then stops before anything is published, and the owner runs the missing job again.
+Neither site lets anyone replace a published version. If one job fails, the owner runs only that job again. If a published file turns out to be faulty, the owner withdraws it and releases the next `z`. A macOS machine sometimes never arrives. The workflow then stops before anything is published, and the owner runs the missing job again. A machine tends to come within seconds or after 5 or 10 minutes, so cancelling a job that has waited for a minute and running it again is often quicker.
 
 `main` may hold breaking changes when an urgent fix is needed. The fix then starts from the last tag, on a branch such as `release/0.1`, which GitHub tests like `main`, and is released from there. Fixes for the Python package alone also publish a new crate, because the two share a number.
 
