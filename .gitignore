@@ -34,3 +34,6 @@ __pycache__
 
 # Claude Code
 .claude/worktrees
+
+# Always the newest dependencies, as a new user of the library gets
+compat/Cargo.lock

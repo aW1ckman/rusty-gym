@@ -1,0 +1,13 @@
+[package]
+name = "compat"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+current = { package = "rusty-gym", path = "..", features = ["tls"] }
+# The last release. Raise it after each one.
+released = { package = "rusty-gym", version = "=0.1.0", features = ["tls"] }
+
+# Keeps this program out of the library's workspace, whose lock file it would change.
+[workspace]

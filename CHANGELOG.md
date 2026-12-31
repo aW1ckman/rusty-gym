@@ -4,7 +4,8 @@ This file lists what changes for people who use rusty-gym, with the newest relea
 
 ## [Unreleased]
 
-Nothing yet.
+- The Python package has the command `rusty-gym`, which starts the server.
+- One build of the Python package works on every Python version from 3.11.
 
 ## [0.1.0] (2026-12-30)
 

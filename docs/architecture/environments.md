@@ -222,7 +222,7 @@ The server describes the spaces, so a client no longer builds an environment to 
 
 There are now two kinds of version.
 
-- The message version covers the layout of the messages, and becomes 5. Client and server must still match exactly.
+- The message version covers the layout of the messages, and becomes 5. Client and server must still have the same one.
 - Each environment has its own version, which its author raises when its spaces, defaults or behaviour change. A typed Rust client sends the version it was built with, and the server refuses a different one. A client that opens by name accepts what the server has, and can read it from `batch.env_version`.
 
 A new environment or setting therefore no longer changes the message version. That removes most of the reasons why clients and servers would need upgrading together, which matters once there are ready-built Python packages.

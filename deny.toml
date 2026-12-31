@@ -1,0 +1,26 @@
+# Read by `cargo deny`, which the weekly workflow runs.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Permissive licences that ask for nothing but their text, which each ready-built package carries.
+# Ask before adding one of another kind.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+# The list covers builds for every system, and some licences appear on only one.
+unused-allowed-license = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

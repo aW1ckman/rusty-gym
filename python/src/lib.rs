@@ -5,7 +5,9 @@ mod compiled;
 mod spaces;
 
 use std::{
+    ffi::OsString,
     io,
+    process::ExitCode,
     sync::{Mutex, MutexGuard, TryLockError},
 };
 
@@ -31,6 +33,7 @@ use rusty_gym::{
         spec::BatchSpecError,
     },
     open::{self, Location, OpenError, open},
+    program,
     remote::client::{self, Tls, TokenError},
 };
 
@@ -778,6 +781,15 @@ fn wrong_continuous_actions_type() -> PyErr {
     )
 }
 
+/// Runs the server program with `args`, and returns whether it succeeded.
+///
+/// Serves until the process ends, unless `args` ask for something else. Python handles no signal
+/// meanwhile, so the caller must first give Ctrl-C its default meaning.
+#[pyfunction]
+fn run_program(py: Python<'_>, args: Vec<OsString>) -> bool {
+    py.detach(|| program::run(args.into_iter()) == ExitCode::SUCCESS)
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Batch>()?;
@@ -787,5 +799,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Token>()?;
     module.add_class::<CompiledEnvironment>()?;
     module.add("MAX_OBSERVATION_PARTS", compiled::MAX_OBSERVATION_PARTS)?;
+    module.add_function(wrap_pyfunction!(run_program, module)?)?;
     module.add_function(wrap_pyfunction!(environments, module)?)
 }

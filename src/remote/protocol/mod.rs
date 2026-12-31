@@ -182,7 +182,9 @@ impl fmt::Display for MessageError {
         match self {
             MessageError::WrongVersion { got } => write!(
                 f,
-                "protocol version mismatch: got version {got}, expected version {VERSION}; use a matching client and server"
+                "this server needs a rusty-gym {}.{} client, and yours is from a release with other messages (version {got}, not {VERSION}); install that release of rusty-gym",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                env!("CARGO_PKG_VERSION_MINOR"),
             ),
             MessageError::Malformed(msg) => write!(f, "{msg}"),
         }
@@ -1346,6 +1348,13 @@ mod tests {
         }
 
         let version_text = MessageError::WrongVersion { got: 9 }.to_string();
+        assert!(version_text.contains(concat!(
+            "rusty-gym ",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            ".",
+            env!("CARGO_PKG_VERSION_MINOR"),
+            " client"
+        )));
         assert!(version_text.contains('9'));
         assert!(version_text.contains(&VERSION.to_string()));
     }

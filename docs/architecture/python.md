@@ -10,8 +10,7 @@ The bindings wrap the interface in [the server design](server.md) and use its Ru
 
 - `gymnasium.make_vec` and single Gymnasium environments
 - Resetting only some of the environments in a batch
-- Starting a server from Python
-- Ready-built packages on PyPI
+- Starting a server inside a Python program. The package has a command for it, which [the packages design](packages.md#the-server) covers
 
 ## Structure
 
@@ -234,7 +233,7 @@ The bindings are a second crate in a Cargo workspace. The root package stays the
 pip install "rusty-gym[gymnasium] @ git+https://github.com/aW1ckman/rusty-gym"
 ```
 
-Without `[gymnasium]`, only NumPy is installed with it. `[numba]` adds what environments written in Python need. The package needs Python 3.11 or later, and Gymnasium 1.1 or later for `VectorEnv`. Before version 1.4, Gymnasium's `RecordEpisodeStatistics` miscounts episodes in same-step mode. The same layout can build ready-made packages later. At that point people will upgrade clients and servers at different times, so the exact version match in the messages should be reconsidered.
+Without `[gymnasium]`, only NumPy is installed with it. `[numba]` adds what environments written in Python need. The package needs Python 3.11 or later, and Gymnasium 1.1 or later for `VectorEnv`. Before version 1.4, Gymnasium's `RecordEpisodeStatistics` miscounts episodes in same-step mode. [The packages design](packages.md) covers ready-built packages.
 
 ## Measured cost
 
