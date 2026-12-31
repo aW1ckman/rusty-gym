@@ -3,14 +3,21 @@ import re
 import pytest
 from conftest import ROOT
 
-README = (ROOT / "README.md").read_text(encoding="utf-8")
-EXAMPLES = re.findall(r"^```python\n(.*?)^```", README, flags=re.DOTALL | re.MULTILINE)
+EXAMPLES = [
+    (path, code)
+    for path in ("README.md", "docs/guide.md")
+    for code in re.findall(
+        r"^```python\n(.*?)^```",
+        (ROOT / path).read_text(encoding="utf-8"),
+        flags=re.DOTALL | re.MULTILINE,
+    )
+]
 
 
-def test_readme_has_examples():
-    assert len(EXAMPLES) == 6
+def test_documents_have_examples():
+    assert [path for path, _ in EXAMPLES] == ["README.md"] * 4 + ["docs/guide.md"] * 6
 
 
-@pytest.mark.parametrize("code", EXAMPLES, ids=lambda code: code.splitlines()[1])
-def test_readme_examples_run(code):
+@pytest.mark.parametrize("path, code", EXAMPLES)
+def test_examples_run(path, code):
     exec(code, {})

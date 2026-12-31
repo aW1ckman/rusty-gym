@@ -108,7 +108,7 @@ These limits protect against mistakes and forgotten clients. They do not stop a 
 
 [The access design](server-access.md) adds login, encryption and limits for each user, which build on the budgets here. An owner has to turn them on.
 
-The README and the server's warning say this. The README also says that every user of a shared machine can reach a server on `127.0.0.1`, and that a client should connect only to a server it trusts.
+The guide and the server's warning say this. The guide also says that every user of a shared machine can reach a server on `127.0.0.1`, and that a client should connect only to a server it trusts.
 
 ## Testing
 

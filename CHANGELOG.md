@@ -1,10 +1,10 @@
 # Changelog
 
-This file lists what changes for people who use rusty-gym, with the newest release first. [Versions](README.md#versions) explains the numbers.
+This file lists what changes for people who use rusty-gym, with the newest release first. [The guide](docs/guide.md#versions) explains the numbers.
 
 ## [Unreleased]
 
-Nothing yet.
+- A form to report security faults in private, and [a policy](SECURITY.md) that says what happens next
 
 ## [0.1.1] (2026-12-31)
 
