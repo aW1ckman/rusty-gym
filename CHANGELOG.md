@@ -4,7 +4,8 @@ This file lists what changes for people who use rusty-gym, with the newest relea
 
 ## [Unreleased]
 
-- A rewritten [guide](docs/guide.md), and [a page](docs/environments.md) with every action, observation and setting of the built-in environments
+- A rewritten [guide](docs/guide.md), with pages of their own for [servers](docs/server.md) and for environments that you write in [Python](docs/python-environments.md) or [Rust](docs/rust-environments.md)
+- [A page](docs/environments.md) with every action, observation and setting of the built-in environments
 - A form to report security faults in private, and [a policy](SECURITY.md) that says what happens next
 
 ## [0.1.1] (2026-12-31)

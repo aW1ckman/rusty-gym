@@ -152,6 +152,11 @@ impl Environment for Maze {
         ])
     }
 
+    // Everything that a maze keeps on the heap. A server counts it towards its memory limit.
+    fn heap_size(&self) -> usize {
+        self.walls.capacity() * size_of::<bool>()
+    }
+
     fn reset_into(&mut self, seed: Option<u64>, observation: (&mut [u8], &mut u32)) {
         // Without a seed, the generator carries on, so the next maze differs.
         if let Some(seed) = seed {
@@ -280,5 +285,15 @@ mod tests {
             ..MazeConfig::default()
         };
         assert_eq!(check_environment(&crowded), Ok(()));
+    }
+
+    #[test]
+    fn test_heap_size_covers_the_walls() {
+        let config = MazeConfig {
+            size: 12,
+            ..MazeConfig::default()
+        };
+        let maze = config.build().unwrap();
+        assert!(maze.heap_size() >= size_of_val(maze.walls.as_slice()));
     }
 }

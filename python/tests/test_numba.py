@@ -177,7 +177,7 @@ def test_space_rejects_invalid_arguments(call, error, message):
 
 
 def load_gem_grid_from_docs():
-    text = (ROOT / "docs/guide.md").read_text(encoding="utf-8")
+    text = (ROOT / "docs/python-environments.md").read_text(encoding="utf-8")
     blocks = re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
     gem_block = next(block for block in blocks if 'Environment(\n    "GemGrid"' in block)
     # Leaves out the batch that the example opens, so that nothing is compiled yet.

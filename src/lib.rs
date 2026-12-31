@@ -1,9 +1,15 @@
 #![doc = include_str!("../README.md")]
 
-// Compiles the examples in the guide, which is not part of the published crate.
+// Compiles the examples in the guide and its pages, which are not part of the published crate.
 #[cfg(doctest)]
-#[doc = include_str!("../docs/guide.md")]
-mod guide {}
+mod documents {
+    #[doc = include_str!("../docs/guide.md")]
+    mod guide {}
+    #[doc = include_str!("../docs/rust-environments.md")]
+    mod rust_environments {}
+    #[doc = include_str!("../docs/server.md")]
+    mod server {}
+}
 
 pub mod core;
 pub mod envs;
