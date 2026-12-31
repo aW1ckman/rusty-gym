@@ -1,16 +1,19 @@
 """Tests the command `rusty-gym` that the package installs."""
 
+import shutil
 import signal
 import subprocess
 import sys
 import sysconfig
-from pathlib import Path
+from contextlib import contextmanager
+from functools import partial
 
 import numpy as np
 import pytest
 from rusty_gym import Batch
 
-COMMAND = str(Path(sysconfig.get_path("scripts")) / "rusty-gym")
+# Its name ends in .exe on Windows.
+COMMAND = shutil.which("rusty-gym", path=sysconfig.get_path("scripts"))
 
 # Windows sends Ctrl-C to every program of a console, so the server gets a console of its own with
 # this program, which ignores the signal once the server has started.
@@ -27,12 +30,16 @@ finally:
 """
 
 
-@pytest.fixture
-def server():
-    process = subprocess.Popen([COMMAND, "127.0.0.1:0"], stdout=subprocess.PIPE, text=True)
-    yield process
-    process.kill()
-    process.communicate()
+@contextmanager
+def running_server(**options):
+    server = subprocess.Popen(
+        [COMMAND, "127.0.0.1:0"], stdout=subprocess.PIPE, text=True, **options
+    )
+    try:
+        yield server, server.stdout.readline().split()[-1]
+    finally:
+        server.kill()
+        server.communicate()
 
 
 def play(address):
@@ -42,16 +49,27 @@ def play(address):
         return np.stack([step.observations for step in steps])
 
 
-def test_command_serves_batches(server):
-    address = server.stdout.readline().split()[-1]
-    np.testing.assert_array_equal(play(address), play(None))
+def test_command_serves_batches():
+    with running_server() as (_, address):
+        np.testing.assert_array_equal(play(address), play(None))
 
 
+# A shell makes programs in the background ignore Ctrl-C, which would pass on from the tests to the
+# server. These two therefore set what the server starts with.
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has a test of its own")
-def test_ctrl_c_stops_the_command(server):
-    assert "listening on" in server.stdout.readline()
-    server.send_signal(signal.SIGINT)
-    assert server.wait(timeout=20) == -signal.SIGINT
+def test_ctrl_c_stops_the_command():
+    normal = partial(signal.signal, signal.SIGINT, signal.SIG_DFL)
+    with running_server(preexec_fn=normal) as (server, _):
+        server.send_signal(signal.SIGINT)
+        assert server.wait(timeout=20) == -signal.SIGINT
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no signals to ignore")
+def test_ignored_ctrl_c_stays_ignored():
+    ignored = partial(signal.signal, signal.SIGINT, signal.SIG_IGN)
+    with running_server(preexec_fn=ignored) as (server, address):
+        server.send_signal(signal.SIGINT)
+        np.testing.assert_array_equal(play(address), play(None))
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="only Windows needs its own console")

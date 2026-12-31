@@ -20,6 +20,8 @@ def problem(tag, version, changelog):
     if "-" in version:
         return None
     sections = re.split(r"^## \[", changelog, flags=re.MULTILINE)[1:]
+    if any(section.startswith("Unreleased]") and "\n- " in section for section in sections):
+        return f'CHANGELOG.md still has changes under "Unreleased"; move them to {version}'
     releases = [
         (match[1], section)
         for section in sections

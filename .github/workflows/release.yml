@@ -22,6 +22,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A pull request runs these by itself.
+  tests:
+    name: Tests
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/test.yml
+
   check:
     name: Version, crate and licences
     runs-on: ubuntu-latest
@@ -71,7 +77,13 @@ jobs:
           # Only Linux reads this. It decides how old a system may be.
           manylinux: "2_28"
           args: --release --locked --out dist
+      - name: Check that the package carries the licence texts
+        run: |
+          uv run --no-project python -m zipfile --list dist/*.whl | grep THIRD-PARTY-LICENSES.md
       - name: Test the package on the oldest and the newest Python
+        env:
+          # On Linux the build ran in a container, whose files belong to another user.
+          CARGO_TARGET_DIR: ../tested
         run: |
           for python in 3.11 3.14; do
             uv venv --python "$python" "../python-$python"
@@ -116,7 +128,7 @@ jobs:
   trial:
     name: Publish to TestPyPI
     if: github.ref_type == 'tag' && contains(github.ref_name, '-')
-    needs: [package, source]
+    needs: [tests, package, source]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: trial
@@ -138,7 +150,7 @@ jobs:
   pypi:
     name: Publish to PyPI
     if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
-    needs: [package, source]
+    needs: [tests, package, source]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -158,7 +170,7 @@ jobs:
   crates-io:
     name: Publish to crates.io
     if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
-    needs: [package, source]
+    needs: [tests, package, source]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release

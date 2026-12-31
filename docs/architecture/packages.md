@@ -100,11 +100,13 @@ A separate package for the server would need neither NumPy nor Python's extra me
 
 A pushed tag such as `v0.1.1` starts the release workflow.
 
-1. It checks that the tag, the version in `Cargo.toml` and the newest entry in the changelog agree, and that breaking changes come with a new `y`.
+1. It checks that the tag, the version in `Cargo.toml` and the newest entry in the changelog agree, that nothing is left under "Unreleased", and that breaking changes come with a new `y`.
 2. It collects the licence texts and builds the files on the three systems.
 3. It installs each file into an empty environment with the oldest and the newest Python, where nothing may be built, and runs all Python tests on it. They include the server command. Each system builds and tests on one machine, because macOS machines are hard to get.
 4. It waits for the owner to approve in GitHub.
 5. It publishes to PyPI and to crates.io, in two separate jobs.
+
+The ordinary tests of the project run beside these steps, and nothing is published unless they pass too.
 
 A tag for a trial, such as `v0.1.1-rc.1`, goes to TestPyPI only and never to crates.io. A pull request that changes the packages or their dependencies runs the same builds and tests, and publishes nothing.
 
@@ -136,7 +138,9 @@ The Rust library never depends on Python, and nothing about the packages touches
 - The tests on GitHub fail if PyO3 or NumPy appears among the dependencies of the library.
 - `compat/` is a small Rust program that uses the last release from crates.io and the working copy side by side. It times both in turn, which cancels most of the noise of the machine. The owner runs it before each release. GitHub's machines vary too much to judge speed.
 
-The same program runs in the ordinary tests without the timing. It connects each version's client to the other's server, and compares the settings of every environment and all the numbers of every step with the last release. A difference fails the test unless the changelog lists a breaking change under "Unreleased", so nobody can break the promise without noticing. A prototype did all of this for 0.1.0 and the current code. Their results were the same, and they took 63.0 and 64.2 µs for 4,096 CartPoles, within the usual noise.
+The same program runs in the ordinary tests without the timing. It connects each version's client to the other's server, with and without a login, and compares the spaces and settings of every environment, all the numbers of every step and the codes of refusals with the last release. It opens each environment by name, with a changed setting and by type. A difference fails the test unless the changelog announces a breaking change since the last release, so nobody can break the promise without noticing.
+
+The current code and 0.1.0 agree in all of this. In two runs of nine timings each, from 1 to 32,768 environments and with and without a server, they differed by at most 1.9% in either direction, which is within the usual noise.
 
 ## Changes to the other designs
 
