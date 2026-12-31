@@ -51,11 +51,13 @@ The same seed and actions repeat a run exactly on the same build and platform.
 
 ## Step a batch from Python
 
-The package is built from source, so it needs [Rust](https://rustup.rs) as well as Python 3.11 or later. Leave out `[gymnasium]` if you only want the NumPy interface.
+The package needs Python 3.11 or later. Leave out `[gymnasium]` if you only want the NumPy interface.
 
 ```bash
-pip install "rusty-gym[gymnasium] @ git+https://github.com/aW1ckman/rusty-gym"
+pip install "rusty-gym[gymnasium]"
 ```
+
+It is ready built for Linux and Windows on Intel and AMD processors, and for Macs with Apple silicon. Elsewhere, pip builds it from source, which needs [Rust](https://rustup.rs) and a C compiler.
 
 `Batch` takes and returns NumPy arrays, with one row for each environment.
 
@@ -241,7 +243,7 @@ Clients open it by name and need none of its code, as in `Batch("Repeat", 1024, 
 [Numba](https://numba.pydata.org) compiles an environment written in Python, so it runs at about 60% of the speed of a built-in one. Install it with the package.
 
 ```bash
-pip install "rusty-gym[numba] @ git+https://github.com/aW1ckman/rusty-gym"
+pip install "rusty-gym[numba]"
 ```
 
 This is the same environment as above. `state` lists what one environment remembers, and starts at zero in every episode.
@@ -350,10 +352,16 @@ uv run --with "jax[cuda13]" python/examples/train.py CartPole --envs 4096 --step
 
 ## Use a server
 
-Start the server from a copy of this repository.
+The Python package brings the server as the command `rusty-gym`. Without Python, install it with Cargo, which needs a C compiler.
 
 ```bash
-cargo run --release
+cargo install rusty-gym --features tls
+```
+
+Either way, this starts it.
+
+```bash
+rusty-gym
 ```
 
 It listens on `127.0.0.1:7450`, which only the same machine can reach. To use the server from the example above, change only the location.
@@ -380,7 +388,7 @@ In Python, pass the address as `Batch("CartPole", 1024, address="127.0.0.1:7450"
 To accept other machines, give an address.
 
 ```bash
-cargo run --release -- 0.0.0.0:7450
+rusty-gym 0.0.0.0:7450
 ```
 
 Started like this, the server has no login or encryption, so do it only on a network where you trust everyone. Anyone who can reach the server can use it, and one client can take all of its places. That includes the other users of a shared machine, even when the server listens only on `127.0.0.1`. In turn, connect only to servers you trust.
@@ -388,21 +396,21 @@ Started like this, the server has no login or encryption, so do it only on a net
 The server refuses a batch when all of its batches together would need more than 4 GiB of memory, and it ends a batch that has had no request for an hour. Change these limits with options.
 
 ```bash
-cargo run --release -- 0.0.0.0:7450 --max-memory-mib 8192 --idle-minutes 120
+rusty-gym 0.0.0.0:7450 --max-memory-mib 8192 --idle-minutes 120
 ```
 
 ### Ask for a login
 
-A server can give each person a token and encrypt every connection. This needs a build with the `tls` feature, which needs a C compiler. First add the people who may use it.
+A server can give each person a token and encrypt every connection. First add the people who may use it.
 
 ```bash
-cargo run --release --features tls -- add-user users.txt alice bob
+rusty-gym add-user users.txt alice bob
 ```
 
 This prints a token for each of them, once. Give each person theirs in private. Then start the server with the list and a certificate for its name.
 
 ```bash
-cargo run --release --features tls -- 0.0.0.0:7450 --users users.txt --cert cert.pem --key key.pem
+rusty-gym 0.0.0.0:7450 --users users.txt --cert cert.pem --key key.pem
 ```
 
 [The access design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/server-access.md#certificates) explains where the certificate comes from, with a command that makes one if the server has no domain name. In Python, a user passes the token and turns on `tls`.
@@ -421,7 +429,7 @@ batch = Batch(
 
 In Rust, set `tls` and `token` in `RemoteConfig`, and turn on the `tls` feature of the library. Keep tokens out of scripts and command lines, where others can see them.
 
-`remove-user users.txt alice` takes access away within about 15 seconds and ends that user's batches. Each user may have 4 batches, 1 GiB of memory and 2 steps at once. Change these limits in `users.txt`, for one user at the end of their line, or for everyone on a line that starts with `*`.
+`rusty-gym remove-user users.txt alice` takes access away within about 15 seconds and ends that user's batches. Each user may have 4 batches, 1 GiB of memory and 2 steps at once. Change these limits in `users.txt`, for one user at the end of their line, or for everyone on a line that starts with `*`.
 
 ```text
 * batches=8 memory-mib=2048 steps-at-once=4
@@ -430,7 +438,7 @@ In Rust, set `tls` and `token` in `RemoteConfig`, and turn on the `tls` feature 
 A server with a list of users also keeps a log of logins, refusals and batches, so that you can see who uses it and whose access to withdraw. It goes to stderr. To keep it in files instead, name a directory that exists.
 
 ```bash
-cargo run --release --features tls -- 0.0.0.0:7450 --users users.txt --cert cert.pem --key key.pem --log logs
+rusty-gym 0.0.0.0:7450 --users users.txt --cert cert.pem --key key.pem --log logs
 ```
 
 The server writes one file a day and deletes each after 14 days, because the log holds the addresses of clients. Change that with `--log-days`, or leave the addresses out with `--log-without-addresses`. [The log design](https://github.com/aW1ckman/rusty-gym/blob/main/docs/architecture/server-log.md) lists what is recorded, and what never is.
@@ -439,7 +447,7 @@ This is not yet enough for a server that is open to the whole internet. [The acc
 
 ### Versions and lost connections
 
-Build the client and server from the same version of rusty-gym, because the server refuses a client whose message version differs.
+A client and a server work together if the middle number of their versions is the same, such as 0.1.1 and 0.1.4. Otherwise the server may refuse the client, and says which version it needs.
 
 If the connection fails, the batch ends and every later call returns the same error, which is a `ConnectionError` in Python. Open a new batch to carry on.
 
@@ -496,10 +504,10 @@ The MiniGrid environments are the exception, and are under the Apache License 2.
 rusty-gym = { version = "0.1", default-features = false }
 ```
 
-The download still holds their source files, but none of their code goes into your program. The Python package includes them unless you build it like this.
+The download still holds their source files, but none of their code goes into your program. The Python package includes them unless you build it from source like this.
 
 ```bash
-pip install "rusty-gym @ git+https://github.com/aW1ckman/rusty-gym" --config-settings build-args="--no-default-features"
+pip install rusty-gym --no-binary rusty-gym --config-settings build-args="--no-default-features"
 ```
 
 Pendulum follows the rules of the version in [Gymnasium](https://github.com/Farama-Foundation/Gymnasium), which is under the MIT licence.

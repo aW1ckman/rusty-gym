@@ -227,13 +227,13 @@ A failed connection ends the batch, and later calls raise the same error, as in 
 
 The bindings are a second crate in a Cargo workspace. The root package stays the default, so `cargo test` and `cargo run` do not need Python, and the Rust library gains no dependency. The new crate uses PyO3 for the bindings and `numpy` for the arrays, and maturin builds the package.
 
-`pyproject.toml` is at the root of the repository, so this command is enough on a machine with Rust and a C compiler. The compiler is for the encryption library, and most installations of Rust already have one.
+[The packages design](packages.md) covers the ready-built packages on PyPI. `pyproject.toml` is at the root of the repository, so this command builds the newest code instead, on a machine with Rust and a C compiler. The compiler is for the encryption library, and most installations of Rust already have one.
 
 ```bash
 pip install "rusty-gym[gymnasium] @ git+https://github.com/aW1ckman/rusty-gym"
 ```
 
-Without `[gymnasium]`, only NumPy is installed with it. `[numba]` adds what environments written in Python need. The package needs Python 3.11 or later, and Gymnasium 1.1 or later for `VectorEnv`. Before version 1.4, Gymnasium's `RecordEpisodeStatistics` miscounts episodes in same-step mode. [The packages design](packages.md) covers ready-built packages.
+Without `[gymnasium]`, only NumPy is installed with it. `[numba]` adds what environments written in Python need. The package needs Python 3.11 or later, and Gymnasium 1.1 or later for `VectorEnv`. Before version 1.4, Gymnasium's `RecordEpisodeStatistics` miscounts episodes in same-step mode.
 
 ## Measured cost
 

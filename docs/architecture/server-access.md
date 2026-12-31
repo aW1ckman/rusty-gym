@@ -123,7 +123,7 @@ The client and server speak TLS 1.3 themselves, through `rustls`.
 
 A proxy does not avoid the dependency, because the client must speak TLS to reach it. Once the client has `rustls`, the server can use it at no further cost. This leaves a tunnel as the real alternative. It needs no code at all and suits a small team well, so the documentation keeps recommending it for one.
 
-The main trade-off is what the dependency brings. It takes the library from 8 crates to 25, and the owner of a public server has to keep up with its security fixes. It is therefore a Cargo feature, `tls`, which the server also needs for its list of users. It is off by default in Rust. The Python package always has it, since Python users cannot choose features. Installing that package from source then needs a C compiler, until there are ready-built packages. Most installations of Rust already have one. A server built without the feature refuses `--users` and `--cert`, and says how to build it.
+The main trade-off is what the dependency brings. It takes the library from 8 crates to 25, and the owner of a public server has to keep up with its security fixes. It is therefore a Cargo feature, `tls`, which the server also needs for its list of users. It is off by default in Rust. The Python package always has it, since Python users cannot choose features. Only building that package from source needs a C compiler, and most installations of Rust already have one. A server built without the feature refuses `--users` and `--cert`, and says how to build it.
 
 `rustls` can use two cryptography libraries. This design uses `aws-lc-rs`. The other, `ring`, brings fewer crates, but `rustls` marked it as deprecated in version 0.23.48 because it lacks post-quantum algorithms.
 

@@ -1,8 +1,8 @@
 # Ready-built Python packages
 
-Status: built, except for the first release. [Not checked yet](#not-checked-yet) lists what only that can show.
+Status: built. A trial release went to TestPyPI on 2026-12-31.
 
-`pip install rusty-gym` will install a ready-built package in seconds, without Rust or a C compiler. It includes the server. The same release goes to crates.io under the same number, and the Rust library does not change for it.
+`pip install rusty-gym` installs a ready-built package in seconds, without Rust or a C compiler. It includes the server. The same release goes to crates.io under the same number, and the Rust library does not change for it.
 
 ## Scope
 
@@ -92,7 +92,7 @@ The server's code is already in the compiled module, because the client and the 
 | Step of 4,096 | 131 µs | 128 µs |
 | Memory at rest | 4 MB | 15 MB |
 
-The server runs outside the interpreter, which explains why the speed is the same. These figures come from a prototype on the same machine. Ctrl-C ended both at once there, and Windows has not been tried.
+The server runs outside the interpreter, which explains why the speed is the same. These figures come from a prototype on the same machine. Ctrl-C ends both at once, and the tests check this on all three systems.
 
 A separate package for the server would need neither NumPy nor Python's extra memory. It would also be a second name and a second set of files to publish. Reconsider it if people run servers from Python on machines that never train.
 
@@ -148,13 +148,7 @@ The current code and 0.1.0 agree in all of this. In two runs of nine timings eac
 - [Python](python.md) left out ready-built packages and starting a server, and points here now.
 - [Access](server-access.md) left the match of versions to this design, and asked for an automatic check of dependencies before a public server opens. The weekly check is that.
 
-## Steps
-
-1. Move the server program into the library, add the Python command, and switch to one build for all Python versions.
-2. Add `compat/`, the check for PyO3 and the new text of the refusal.
-3. Add the weekly check and the list of accepted licences.
-4. Add the release workflow, and try it on TestPyPI.
-5. Update the README and the designs, and release 0.1.1.
+## Setting up
 
 The owner sets up the following once.
 
@@ -165,13 +159,9 @@ The owner sets up the following once.
 | TestPyPI, pending publisher | The same with environment `trial` |
 | crates.io, settings of `rusty-gym`, trusted publishing | Owner `aW1ckman`, repository `rusty-gym`, workflow `release.yml`, environment `release` |
 
-## Not checked yet
+## Trial
 
-- The Windows and macOS builds with `abi3`, and the build in the official image for old Linux systems
-- Ctrl-C for the Python command on Windows
-- Publishing itself, which step 4 tries on TestPyPI
-
-A build for glibc 2.28 with Zig as the C compiler passed all Python tests on the development machine.
+The trial `v0.1.1-rc.1` built and tested all packages on the three systems, with Python 3.11 and 3.14. The files then installed from TestPyPI with pip, without Rust, on Linux and on Windows. In-process and on its own server, each gave the same results.
 
 ## Room for later changes
 
