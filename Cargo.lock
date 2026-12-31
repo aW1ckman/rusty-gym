@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-gym"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "aws-lc-rs",
  "rand",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-gym-python"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "numpy",
  "pyo3",
