@@ -1,6 +1,5 @@
 # Builds and tests the packages. A tag such as v0.1.1 then publishes them to PyPI and crates.io,
 # once the owner approves. A tag such as v0.1.1-rc.1 is a trial, and goes to TestPyPI only.
-# docs/architecture/packages.md holds the design.
 name: Release
 
 on:

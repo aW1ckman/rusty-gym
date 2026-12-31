@@ -56,7 +56,7 @@ The Python package needs Python 3.11 or later. It is ready built for Linux and W
 
 ## Environments
 
-CartPole, GridWorld, Pong, Pendulum, MiniGridEmpty and MiniGridDoorKey.
+[CartPole, GridWorld, Pong, Pendulum, MiniGridEmpty and MiniGridDoorKey](https://github.com/aW1ckman/rusty-gym/blob/main/docs/environments.md).
 
 Rewards, sizes, speeds and step limits are all settings.
 

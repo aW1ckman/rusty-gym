@@ -34,7 +34,7 @@ members = ["python"]
 
 # The Python package takes its version from here too.
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 
 [[example]]
 name = "maze"

@@ -1,4 +1,4 @@
-//! Python classes over the `rusty_gym` library. `docs/architecture/python.md` holds the design.
+//! Python classes over the `rusty_gym` library.
 
 mod arguments;
 mod compiled;
