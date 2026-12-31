@@ -16,13 +16,16 @@ from rusty_gym import Batch
 COMMAND = shutil.which("rusty-gym", path=sysconfig.get_path("scripts"))
 
 # Windows sends Ctrl-C to every program of a console, so the server gets a console of its own with
-# this program, which ignores the signal once the server has started.
+# this program, which ignores the signal once the server has started. Before that it accepts the
+# signal, because Git Bash starts programs with Ctrl-C switched off and the server would inherit that.
 STOP_ON_WINDOWS = """
 import ctypes, signal, subprocess, sys
+kernel32 = ctypes.windll.kernel32
+kernel32.SetConsoleCtrlHandler(None, False)
 server = subprocess.Popen([sys.argv[1], "127.0.0.1:0"], stdout=subprocess.PIPE, text=True)
 assert "listening on" in server.stdout.readline()
-ctypes.windll.kernel32.SetConsoleCtrlHandler(None, True)
-ctypes.windll.kernel32.GenerateConsoleCtrlEvent(signal.CTRL_C_EVENT, 0)
+kernel32.SetConsoleCtrlHandler(None, True)
+kernel32.GenerateConsoleCtrlEvent(signal.CTRL_C_EVENT, 0)
 try:
     server.wait(timeout=20)
 finally:
@@ -78,7 +81,7 @@ def test_ctrl_c_stops_the_command_on_windows():
         [sys.executable, "-c", STOP_ON_WINDOWS, COMMAND],
         check=True,
         timeout=60,
-        creationflags=subprocess.CREATE_NEW_CONSOLE,
+        creationflags=subprocess.CREATE_NO_WINDOW,
     )
 
 
