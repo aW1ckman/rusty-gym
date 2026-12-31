@@ -6,20 +6,20 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  # Tries the builds when something that they depend on changes. Publishes nothing.
+  # Builds and tests the packages of a pull request that has the "release" label. Publishes nothing.
   pull_request:
-    paths:
-      - .github/release/**
-      - .github/workflows/release.yml
-      - Cargo.lock
-      - "**/Cargo.toml"
-      - pyproject.toml
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+
+# A new push to a pull request replaces the run before it. A release is never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # A pull request runs these by itself.
@@ -30,6 +30,8 @@ jobs:
 
   check:
     name: Version, crate and licences
+    # The jobs that build need this one, so they are skipped with it.
+    if: github.ref_type == 'tag' || contains(github.event.pull_request.labels.*.name, 'release')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

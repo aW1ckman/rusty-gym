@@ -108,7 +108,7 @@ A pushed tag such as `v0.1.1` starts the release workflow.
 
 The ordinary tests of the project run beside these steps, and nothing is published unless they pass too.
 
-A tag for a trial, such as `v0.1.1-rc.1`, goes to TestPyPI only and never to crates.io. A pull request that changes the packages or their dependencies runs the same builds and tests, and publishes nothing.
+A tag for a trial, such as `v0.1.1-rc.1`, goes to TestPyPI only and never to crates.io. A pull request with the label `release` runs the same builds and tests, and publishes nothing. Use it when a change touches the packages or their dependencies.
 
 Both sites trust this one workflow by name, so no password or token is stored anywhere. Only the publishing jobs get that permission. They upload files that earlier jobs built and tested, and compile nothing, so no code from a dependency runs beside it.
 
